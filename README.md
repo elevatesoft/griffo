@@ -1,6 +1,17 @@
-# Griffo
+<h1 align="center">Griffo</h1>
 
-A 6 MB document viewer for macOS, written in Rust. It opens PDF, Word, RTF, Markdown and plain text, completely local.
+<p align="center">
+  PDF, Word, RTF, Markdown and plain text, in one 6 MB Mac app.<br>
+  Nothing to sign in to. Nothing leaves your Mac.
+</p>
+
+<p align="center">
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#get-griffo">Get Griffo</a> ·
+  <a href="#completely-local">Privacy</a> ·
+  <a href="#under-the-hood">Under the hood</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
 <p align="center">
   <picture>
@@ -9,26 +20,54 @@ A 6 MB document viewer for macOS, written in Rust. It opens PDF, Word, RTF, Mark
   </picture>
 </p>
 
-- **The window is your document.** One button opens the sidebar, another switches between light and dark. Everything else is in the menus.
-- **Dark mode reaches the page.** Griffo recolors the paper and ink of a PDF and leaves most photos alone.
-- **Your files stay on your Mac.** There are no accounts, analytics or update checks, and images a document links to are never fetched.
-- **One small executable.** It's built with [hayro](https://github.com/LaurenzV/hayro), [quick-xml](https://github.com/tafia/quick-xml), [zip](https://github.com/zip-rs/zip2) and [objc2](https://github.com/madsmtm/objc2) on Apple's own frameworks, with no web view inside.
+A PDF opens in one app, a Word file in another, and a Markdown file often lands in a code editor. Griffo opens them all in the same quiet window, with a sidebar you can close, a switch for dark mode and no toolbar. It's free, with no account, ads or subscription.
 
-## Formats
+## What it does
 
-| Format | What you see |
-| --- | --- |
-| **PDF** | The original pages, with thumbnails, contents, zoom and password support |
-| **Word** `.docx` | One continuous column, with tables, images and footnotes |
-| **RTF** | One continuous column, with basic tables and images |
-| **Markdown** | Headings, lists, quotes, code and links, formatted |
-| **Plain text** | Exactly as written |
+### Read
 
-Find and copy work in all of them. Scanned pages need a text layer.
+- **PDFs keep their pages.** The original layout stays as it is, in one long scroll. Pinch to zoom, and type the password if the file has one.
+- **Word files fit the window.** Text, tables, images and footnotes run in one continuous column, with no page breaks in the way.
+- **Markdown loses its symbols.** Headings, lists, quotes, code and links appear formatted.
+- **Dark mode reaches the paper.** Griffo darkens the page itself, not only the frame around it, and usually leaves photos alone.
 
-## Build and run
+### Find your place
 
-You need a Mac with Apple silicon, macOS 14 or later, the Xcode Command Line Tools and [rustup](https://rustup.rs), which picks the right Rust version for you.
+- **Pages and contents.** Flip through thumbnails of a PDF, or jump to a heading when the document has them.
+- **Search as you type.** Every match is marked, and the top of the window counts them.
+- **Copy.** Select the text you need and paste it anywhere.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/griffo-word-dark.webp">
+    <img src="docs/images/griffo-word-light.webp" width="49%" alt="A Word document in Griffo as one continuous column, with its headings listed in the sidebar.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/griffo-find-dark.webp">
+    <img src="docs/images/griffo-find-light.webp" width="49%" alt="A search in a PDF, with matches in yellow and the current match in blue.">
+  </picture>
+</p>
+
+### Make it yours
+
+- **Colors.** Pick the accent and the highlight, or type any hex code. Griffo adjusts a color that would be hard to read.
+- **Font.** Set Griffo's own text in a font from your Mac. Your documents keep theirs.
+
+## Completely local
+
+Griffo has no analytics and no update checks, and it contains no code for sending your documents anywhere. If a document links to an image online, Griffo doesn't fetch it. It keeps your settings, but no list of the files you've opened.
+
+## Get Griffo
+
+There's no ready-made download yet, so you build the app on your own Mac. It takes a few commands in Terminal.
+
+You need:
+
+- A Mac with Apple silicon and macOS 14 Sonoma or later
+- Apple's command line tools, which `xcode-select --install` adds
+- Rust, from [rustup.rs](https://rustup.rs)
+
+Then paste this into Terminal:
 
 ```sh
 git clone https://github.com/elevatesoft/griffo.git
@@ -37,7 +76,7 @@ sh scripts/bundle-macos.sh
 open target/bundle/Griffo.app
 ```
 
-Move `Griffo.app` to your Applications folder to keep it.
+To keep Griffo, move it from `target/bundle` to your Applications folder. After that, Control-click a file in Finder and choose **Open With > Griffo**, or drag the file onto the window.
 
 | Shortcut | Action |
 | --- | --- |
@@ -45,11 +84,31 @@ Move `Griffo.app` to your Applications folder to keep it.
 | <kbd>⌘F</kbd> | Find |
 | <kbd>⌥⌘S</kbd> | Show or hide the sidebar |
 | <kbd>⌘+</kbd> <kbd>⌘−</kbd> <kbd>⌘0</kbd> | Zoom a PDF in, out, or back to fit |
-| <kbd>⌘,</kbd> | Change the appearance, colors and interface font |
+| <kbd>⌘,</kbd> | Settings |
 
-## Make it yours
+## When something looks off
 
-Settings covers the colors and the font. For anything deeper, change the code and run it on a document of your own:
+- **Search finds nothing in a PDF.** It may be a scan, which is a picture of text. Griffo can't read text in pictures.
+- **A Word file looks different.** Griffo leaves out page breaks, headers and footers, so it won't match Word page for page.
+- **A file won't open.** Older Word files (`.doc`), Pages, EPUB and spreadsheets aren't supported. Export a PDF and open that.
+
+For anything else, [open an issue](https://github.com/elevatesoft/griffo/issues). Issues are public, so leave private documents out.
+
+## Under the hood
+
+Griffo is a native Mac app written in Rust, with no web view. It builds on four open source projects and Apple's own frameworks:
+
+| Part | Handled by |
+| --- | --- |
+| PDF pages | [hayro](https://github.com/LaurenzV/hayro), as a [lightly patched copy](vendor/hayro/GRIFFO-PATCH.md) |
+| Word files | [zip](https://github.com/zip-rs/zip2) and [quick-xml](https://github.com/tafia/quick-xml), with Griffo's own reader on top |
+| RTF, Markdown and plain text | Griffo's own readers |
+| Window, menus and flowing text | AppKit, through [objc2](https://github.com/madsmtm/objc2) |
+| A PDF's contents list | PDFKit, used for nothing else |
+
+### Change it
+
+Run the app from source with a document of your own:
 
 ```sh
 cargo run -- /path/to/document.pdf
@@ -62,8 +121,8 @@ cargo run -- /path/to/document.pdf
 | How each format is read | [`src/document/`](src/document) |
 | How Word, RTF, Markdown and text are laid out | [`src/view/flow.rs`](src/view/flow.rs) |
 
-Rust code reads every format and draws PDF pages. AppKit provides the window and lays out flowing text, and PDFKit is used only to read a PDF's contents list. The checks, and the limits that keep the app small, are in [CONTRIBUTING.md](CONTRIBUTING.md).
+[CONTRIBUTING.md](CONTRIBUTING.md) covers the checks to run before a pull request, including the caps on app size and dependencies that keep Griffo small.
 
 ---
 
-<sub>Pictured: <a href="https://homotopytypetheory.org/book/">Homotopy Type Theory</a>, <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>.</sub>
+<p align="center"><sub>Pictured: <a href="https://homotopytypetheory.org/book/">Homotopy Type Theory</a>, <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>, and NIST Special Publication 800-53A.</sub></p>
