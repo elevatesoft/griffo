@@ -7,8 +7,12 @@ pub(super) fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
 }
 
 pub(super) fn fit(page: Page, available: NSSize) -> NSSize {
+    let minimum_width = available.width.min(220.0);
     let factor = (available.width / page.width).min(available.height / page.height);
-    NSSize::new(page.width * factor, page.height * factor)
+    let width = (page.width * factor).max(minimum_width);
+    let height =
+        (width * page.height / page.width).clamp(64.0_f64.min(available.height), available.height);
+    NSSize::new(width, height)
 }
 
 pub(super) struct Layout {
@@ -74,6 +78,15 @@ impl Layout {
         let scale = self.width / slot.page.width;
         NSPoint::new(at.x / scale, (at.y - slot.top) / scale)
     }
+
+    pub fn anchor(&self, y: f64) -> Option<(usize, f64)> {
+        let index = self
+            .slots
+            .partition_point(|slot| slot.top <= y)
+            .saturating_sub(1);
+        let slot = self.slots.get(index)?;
+        Some((index, ((y - slot.top) / slot.height).clamp(0.0, 1.0)))
+    }
 }
 
 #[cfg(test)]
@@ -113,5 +126,31 @@ mod tests {
         assert_eq!(layout.visible(rect(0., 180., 100., 50.)), 0..2);
         assert_eq!(layout.page_at(200.5), None);
         assert_eq!(layout.page_at(201.0), Some(1));
+    }
+
+    #[test]
+    fn anchor_keeps_the_same_page_fraction_after_resize() {
+        let pages = [
+            Page {
+                index: 2,
+                width: 200.,
+                height: 400.,
+            },
+            Page {
+                index: 0,
+                width: 100.,
+                height: 100.,
+            },
+        ];
+        let before = Layout::new(&pages, 200.);
+        let after = Layout::new(&pages, 400.);
+        let (slot, fraction) = before.anchor(501.).unwrap();
+        let frame = after.frame(slot);
+        assert_eq!((slot, fraction), (1, 0.5));
+        assert_eq!(frame.origin.y + fraction * frame.size.height, 1001.);
+        assert_eq!(
+            fit(pages[0], NSSize::new(900., 300.)),
+            NSSize::new(220., 300.)
+        );
     }
 }

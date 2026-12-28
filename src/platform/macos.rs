@@ -42,7 +42,6 @@ struct Reader {
     pending: Option<(PathBuf, Option<String>)>,
     opening: Option<PathBuf>,
     working: bool,
-    modal: bool,
     problem_path: Option<PathBuf>,
 }
 
@@ -207,7 +206,7 @@ impl App {
 
     fn pump(&self) {
         let mut s = self.ivars().reader.borrow_mut();
-        if s.working || s.modal {
+        if s.working {
             return;
         }
         let request = if let Some((path, password)) = s.pending.take() {
@@ -222,22 +221,27 @@ impl App {
     }
 
     fn receive(&self, response: Response) {
-        self.ivars().reader.borrow_mut().working = false;
         match response {
             Response::Opened(path, Ok(pages)) => {
                 self.ivars().reader.borrow_mut().opening = None;
                 self.show(Some(&path), pages, None);
             }
             Response::Opened(path, Err(error)) => {
-                self.ivars().reader.borrow_mut().opening = None;
-                if matches!(error, OpenError::Password | OpenError::WrongPassword) {
+                let newer = {
+                    let mut s = self.ivars().reader.borrow_mut();
+                    s.opening = None;
+                    s.pending.is_some()
+                };
+                if !newer && matches!(error, OpenError::Password | OpenError::WrongPassword) {
                     self.ensure_empty();
-                    self.ivars().reader.borrow_mut().modal = true;
-                    if let Some(password) = self.password(&path, &error) {
+                    let password = self.password(&path, &error);
+                    let newer = self.ivars().reader.borrow().pending.is_some();
+                    if let Some(password) = password
+                        && !newer
+                    {
                         self.queue_open(path, Some(password));
                     }
-                    self.ivars().reader.borrow_mut().modal = false;
-                } else {
+                } else if !newer {
                     self.show(Some(&path), Vec::new(), Some(&error));
                 }
             }
@@ -251,9 +255,7 @@ impl App {
                     if let Some(error) = failure
                         && canvas.render_failed(key)
                     {
-                        self.ivars().reader.borrow_mut().modal = true;
                         self.alert("Couldn’t draw this page", &error.to_string());
-                        self.ivars().reader.borrow_mut().modal = false;
                     }
                 }
             }
@@ -263,6 +265,7 @@ impl App {
                 }
             }
         }
+        self.ivars().reader.borrow_mut().working = false;
         self.pump();
     }
 
@@ -275,6 +278,11 @@ impl App {
     fn show(&self, path: Option<&Path>, pages: Vec<Page>, error: Option<&OpenError>) {
         let mtm = self.mtm();
         let existing = self.ivars().reader.borrow().window.clone();
+        let fullscreen_size = existing
+            .as_ref()
+            .filter(|window| window.styleMask().contains(NSWindowStyleMask::FullScreen))
+            .and_then(|window| window.contentView())
+            .map(|root| root.bounds().size);
         let screen = existing
             .as_ref()
             .and_then(|window| window.screen())
@@ -295,7 +303,8 @@ impl App {
                 )
             },
         );
-        let size = NSSize::new(body.width, body.height + STRIP);
+        let size = fullscreen_size.unwrap_or(NSSize::new(body.width, body.height + STRIP));
+        let body = NSSize::new(size.width, size.height - STRIP);
         let frame = rect(
             available.origin.x + (available.size.width - size.width) / 2.0,
             available.origin.y + (available.size.height - size.height) / 2.0,
@@ -321,6 +330,7 @@ impl App {
             }
             window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
             window.setTitlebarAppearsTransparent(true);
+            window.setContentMinSize(NSSize::new(220.0, 96.0));
             window.setDelegate(Some(ProtocolObject::from_ref(self)));
             window
         });
@@ -380,8 +390,11 @@ impl App {
         ));
         window.setRepresentedURL(path.map(file_url).as_deref());
         window.setContentView(Some(&root));
-        window.setFrame_display(frame, false);
+        if fullscreen_size.is_none() {
+            window.setFrame_display(frame, false);
+        }
         canvas.resize(scroll.bounds().size);
+        canvas.watch_clip(&scroll.contentView());
         window.makeKeyAndOrderFront(None);
         window.makeFirstResponder(Some(&canvas));
     }
@@ -501,9 +514,15 @@ fn menus(app: &NSApplication, delegate: &App) {
     add(&file, "Open…", sel!(openDocument:), "o", true);
     add(&file, "Close", sel!(performClose:), "w", false);
     let edit = add_menu("Edit");
+    add(&edit, "Cut", sel!(cut:), "x", false);
     add(&edit, "Copy", sel!(copy:), "c", false);
+    add(&edit, "Paste", sel!(paste:), "v", false);
+    add(&edit, "Select All", sel!(selectAll:), "a", false);
     let view = add_menu("View");
     add(&view, "Zoom In", sel!(zoomIn:), "+", true);
+    let equals = add(&view, "Zoom In", sel!(zoomIn:), "=", true);
+    equals.setHidden(true);
+    equals.setAllowsKeyEquivalentWhenHidden(true);
     add(&view, "Zoom Out", sel!(zoomOut:), "-", true);
     add(&view, "Fit Width", sel!(resetZoom:), "0", true);
     let windows = add_menu("Window");
