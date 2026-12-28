@@ -22,6 +22,7 @@ pub(super) enum Request {
 }
 
 pub(super) enum Response {
+    FlowPreview(PathBuf, FlowDoc),
     Opened(PathBuf, Result<Opened, OpenError>),
     Rendered(RenderKey, Result<Raster, OpenError>),
     Text(usize, Vec<Glyph>),
@@ -42,10 +43,15 @@ pub(super) fn start() -> Sender<Request> {
                 let response = match request {
                     Request::Open(path, password) => {
                         let opened = if let Some(format) = Format::for_path(&path) {
-                            guarded(|| FlowDoc::open(&path, format)).map(|flow| {
-                                document = None;
-                                Opened::Flow(flow)
-                            })
+                            let mut preview = |flow| {
+                                send(Response::FlowPreview(path.clone(), flow));
+                            };
+                            guarded(|| FlowDoc::open(&path, format, Some(&mut preview))).map(
+                                |flow| {
+                                    document = None;
+                                    Opened::Flow(flow)
+                                },
+                            )
                         } else {
                             guarded(|| FixedPdf::open(&path, password.as_deref())).map(|pdf| {
                                 let pages = pdf.pages().to_vec();
@@ -70,11 +76,15 @@ pub(super) fn start() -> Sender<Request> {
                             .unwrap_or_default(),
                     ),
                 };
-                dispatch2::DispatchQueue::main().exec_async(move || super::receive(response));
+                send(response);
             }
         })
         .expect("could not start reader worker");
     tx
+}
+
+fn send(response: Response) {
+    dispatch2::DispatchQueue::main().exec_async(move || super::receive(response));
 }
 
 fn guarded<T>(work: impl FnOnce() -> Result<T, OpenError>) -> Result<T, OpenError> {

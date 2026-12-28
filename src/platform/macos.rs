@@ -7,6 +7,7 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     sync::mpsc::Sender,
+    time::Duration,
 };
 
 use objc2::{
@@ -25,11 +26,17 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSNotification, NSSize, NSString, NSURL, ns_string};
 
 use crate::document::{OpenError, Page};
-use crate::{document::flow::FlowDoc, view::flow::FlowView};
+use crate::{
+    document::flow::{Block, FlowDoc},
+    view::flow::FlowView,
+};
 use canvas::Canvas;
 use layout::{fit, rect};
 use paper::{Notice, STRIP, TitleStrip};
 use worker::{Opened, Request, Response};
+
+const FLOW_APPEND_BLOCKS: usize = 192;
+const FLOW_APPEND_DELAY: Duration = Duration::from_millis(12);
 
 thread_local! {
     static DELEGATE: RefCell<Option<Retained<App>>> = const { RefCell::new(None) };
@@ -41,8 +48,11 @@ struct Reader {
     scroll: Option<Retained<NSScrollView>>,
     canvas: Option<Retained<Canvas>>,
     flow: Option<FlowView>,
+    flow_tail: Option<std::vec::IntoIter<Block>>,
+    flow_tail_scheduled: bool,
     pending: Option<(PathBuf, Option<String>)>,
     opening: Option<PathBuf>,
+    flow_preview: bool,
     working: bool,
     problem_path: Option<PathBuf>,
 }
@@ -193,6 +203,18 @@ fn receive(response: Response) {
     with_app(|app| app.receive(response));
 }
 
+fn schedule_flow_tail() {
+    let queue = dispatch2::DispatchQueue::main();
+    if let Ok(when) = FLOW_APPEND_DELAY.try_into()
+        && queue
+            .after(when, || with_app(App::append_flow_tail))
+            .is_ok()
+    {
+        return;
+    }
+    queue.exec_async(|| with_app(App::append_flow_tail));
+}
+
 impl App {
     fn queue_open(&self, path: PathBuf, password: Option<String>) {
         let path = std::path::absolute(&path).unwrap_or(path);
@@ -205,6 +227,7 @@ impl App {
         {
             return;
         }
+        s.flow_tail = None;
         s.pending = Some((path, password));
         drop(s);
         self.pump();
@@ -228,17 +251,45 @@ impl App {
 
     fn receive(&self, response: Response) {
         match response {
+            Response::FlowPreview(path, flow) => {
+                if self.ivars().reader.borrow().pending.is_none() {
+                    self.show(Some(&path), Vec::new(), Some(flow), None);
+                    let window = {
+                        let mut reader = self.ivars().reader.borrow_mut();
+                        reader.flow_preview = true;
+                        reader.window.clone()
+                    };
+                    if let Some(window) = window {
+                        window.displayIfNeeded();
+                    }
+                }
+                return;
+            }
             Response::Opened(path, Ok(opened)) => {
-                self.ivars().reader.borrow_mut().opening = None;
-                match opened {
-                    Opened::Pdf(pages) => self.show(Some(&path), pages, None, None),
-                    Opened::Flow(flow) => self.show(Some(&path), Vec::new(), Some(flow), None),
+                let (preview, newer) = {
+                    let mut s = self.ivars().reader.borrow_mut();
+                    s.opening = None;
+                    let preview = std::mem::take(&mut s.flow_preview) && s.flow.is_some();
+                    (preview, s.pending.is_some())
+                };
+                if !newer {
+                    match opened {
+                        Opened::Pdf(pages) => self.show(Some(&path), pages, None, None),
+                        Opened::Flow(flow) => {
+                            if preview {
+                                self.queue_flow_tail(flow.blocks);
+                            } else {
+                                self.show(Some(&path), Vec::new(), Some(flow), None);
+                            }
+                        }
+                    }
                 }
             }
             Response::Opened(path, Err(error)) => {
                 let newer = {
                     let mut s = self.ivars().reader.borrow_mut();
                     s.opening = None;
+                    s.flow_preview = false;
                     s.pending.is_some()
                 };
                 if !newer && matches!(error, OpenError::Password | OpenError::WrongPassword) {
@@ -276,6 +327,41 @@ impl App {
         }
         self.ivars().reader.borrow_mut().working = false;
         self.pump();
+    }
+
+    fn queue_flow_tail(&self, blocks: Vec<Block>) {
+        if blocks.is_empty() {
+            return;
+        }
+        let mut reader = self.ivars().reader.borrow_mut();
+        reader.flow_tail = Some(blocks.into_iter());
+        if !std::mem::replace(&mut reader.flow_tail_scheduled, true) {
+            schedule_flow_tail();
+        }
+    }
+
+    fn append_flow_tail(&self) {
+        let (flow, blocks, more) = {
+            let mut reader = self.ivars().reader.borrow_mut();
+            reader.flow_tail_scheduled = false;
+            let Some(mut tail) = reader.flow_tail.take() else {
+                return;
+            };
+            let blocks = tail.by_ref().take(FLOW_APPEND_BLOCKS).collect();
+            let more = tail.len() > 0;
+            reader.flow_tail = more.then_some(tail);
+            reader.flow_tail_scheduled = more;
+            (reader.flow.clone(), blocks, more)
+        };
+        if let Some(flow) = flow {
+            flow.append(FlowDoc {
+                blocks,
+                width: None,
+            });
+        }
+        if more {
+            schedule_flow_tail();
+        }
     }
 
     fn ensure_empty(&self) {

@@ -24,6 +24,8 @@ const MAX_UNPACKED: usize = 64 * 1024 * 1024;
 const MAX_XML: usize = 24 * 1024 * 1024;
 const MAX_IMAGE: usize = 8 * 1024 * 1024;
 const MAX_COLUMNS: usize = 64;
+const PROGRESSIVE_XML_BYTES: usize = 512 * 1024;
+const PREVIEW_CHILDREN: usize = 40;
 
 struct Package<'a> {
     zip: ZipArchive<Cursor<&'a [u8]>>,
@@ -187,6 +189,13 @@ fn relative(part: &str, target: &str) -> Option<String> {
 }
 
 pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
+    read(data, None)
+}
+
+pub(super) fn read(
+    data: &[u8],
+    mut preview: Option<&mut dyn FnMut(FlowDoc)>,
+) -> Result<FlowDoc, OpenError> {
     let mut package = Package::new(data)?;
     let root = Relations::read(&mut package, "")?;
     let part = root.part("officeDocument").unwrap_or("word/document.xml");
@@ -199,13 +208,15 @@ pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
         .part("footnotes")
         .unwrap_or("word/footnotes.xml")
         .to_owned();
-    let foot_source = package.xml(&foot_part)?;
-    let document = Xml::parse(&document)?;
     let style_xml = style_source.as_deref().map(Xml::parse).transpose()?;
     let number_xml = number_source.as_deref().map(Xml::parse).transpose()?;
     let theme_xml = theme_source.as_deref().map(Xml::parse).transpose()?;
-    let foot_xml = foot_source.as_deref().map(Xml::parse).transpose()?;
-    let body = document.root().child("body").ok_or(OpenError::Damaged)?;
+    let progressive = preview.is_some() && document.len() >= PROGRESSIVE_XML_BYTES;
+    let prefix = if progressive {
+        Xml::prefix(&document)?
+    } else {
+        None
+    };
     let mut reader = Document {
         package,
         styles: Styles::new(
@@ -219,22 +230,62 @@ pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
         count: 0,
         notes: HashMap::new(),
     };
-    let width = body
-        .children()
-        .filter_map(|n| {
-            if n.name() == "sectPr" {
-                Some(n)
-            } else {
-                n.child("pPr")?.child("sectPr")
-            }
-        })
-        .find_map(column_width);
-    let mut blocks = reader.blocks(body, None)?;
-    if let Some(notes) = foot_xml {
+    let mut consumed = 0;
+    let mut cap = None;
+    if let Some(body) = prefix.as_ref().and_then(|xml| xml.root().child("body"))
+        && let Some(width) = body_width(body)
+    {
+        consumed = send_preview(&mut reader, body, Some(width), &mut cap, &mut preview)?;
+    }
+    let full = Xml::parse(&document)?;
+    let body = full.root().child("body").ok_or(OpenError::Damaged)?;
+    let width = body_width(body);
+    if progressive && consumed == 0 {
+        consumed = send_preview(&mut reader, body, width, &mut cap, &mut preview)?;
+    }
+    let mut blocks = Vec::new();
+    reader.append_blocks(body.children().skip(consumed), None, &mut blocks, &mut cap)?;
+    blocks.extend(cap.map(Block::Paragraph));
+    if let Some(notes) = reader.package.xml(&foot_part)? {
         reader.relations = Relations::read(&mut reader.package, &foot_part)?;
-        reader.footnotes(notes.root(), &mut blocks)?;
+        reader.footnotes(Xml::parse(&notes)?.root(), &mut blocks)?;
     }
     Ok(FlowDoc { blocks, width })
+}
+
+fn send_preview<'x>(
+    reader: &mut Document<'_, 'x>,
+    body: Node<'x>,
+    width: Option<f64>,
+    cap: &mut Option<Paragraph>,
+    preview: &mut Option<&mut dyn FnMut(FlowDoc)>,
+) -> Result<usize, OpenError> {
+    let mut blocks = Vec::new();
+    let mut read = 0;
+    reader.append_blocks(
+        body.children()
+            .take(PREVIEW_CHILDREN)
+            .inspect(|_| read += 1),
+        None,
+        &mut blocks,
+        cap,
+    )?;
+    if !blocks.is_empty()
+        && let Some(preview) = preview.take()
+    {
+        preview(FlowDoc { blocks, width });
+    }
+    Ok(read)
+}
+
+fn body_width(body: Node<'_>) -> Option<f64> {
+    body.children()
+        .filter_map(|n| match n.name() {
+            "sectPr" => Some(n),
+            "p" => n.child("pPr")?.child("sectPr"),
+            _ => None,
+        })
+        .find_map(column_width)
 }
 
 fn column_width(section: Node<'_>) -> Option<f64> {
@@ -262,39 +313,45 @@ struct Document<'p, 'x> {
 impl<'x> Document<'_, 'x> {
     fn blocks(&mut self, root: Node<'x>, table: Option<Node<'x>>) -> Result<Vec<Block>, OpenError> {
         let mut blocks = Vec::new();
-        self.append_blocks(root, table, &mut blocks)?;
+        let mut cap = None;
+        self.append_blocks(root.children(), table, &mut blocks, &mut cap)?;
+        blocks.extend(cap.map(Block::Paragraph));
         Ok(blocks)
     }
 
     fn append_blocks(
         &mut self,
-        root: Node<'x>,
+        nodes: impl Iterator<Item = Node<'x>>,
         table: Option<Node<'x>>,
         blocks: &mut Vec<Block>,
+        drop_cap: &mut Option<Paragraph>,
     ) -> Result<(), OpenError> {
-        let mut drop_cap = None::<Paragraph>;
-        for n in root.children() {
+        for n in nodes {
             let block = match n.name() {
                 "p" => {
                     let mut p = self.paragraph(n, table);
-                    if let Some(mut cap) = drop_cap.take() {
-                        if let Some(first) = p.runs.first() {
-                            for r in &mut cap.runs {
-                                r.style.size = first.style.size;
-                            }
-                            cap.runs.append(&mut p.runs);
-                            p.runs = cap.runs;
-                            p.anchors.append(&mut cap.anchors);
-                        } else {
-                            blocks.push(Block::Paragraph(cap));
-                        }
-                    }
                     if n.child("pPr")
                         .and_then(|n| n.child("framePr"))
                         .is_some_and(|n| matches!(n.attr("dropCap"), Some("drop" | "margin")))
                     {
-                        drop_cap = Some(p);
+                        self.count += 1;
+                        if self.count > MAX_BLOCKS {
+                            return Err(OpenError::TooLarge);
+                        }
+                        if let Some(cap) = drop_cap.replace(p) {
+                            blocks.push(Block::Paragraph(cap));
+                        }
                         continue;
+                    }
+                    if let Some(first) = p.runs.first()
+                        && let Some(mut cap) = drop_cap.take()
+                    {
+                        for r in &mut cap.runs {
+                            r.style.size = first.style.size;
+                        }
+                        cap.runs.append(&mut p.runs);
+                        p.runs = cap.runs;
+                        p.anchors.append(&mut cap.anchors);
                     }
                     Block::Paragraph(p)
                 }
@@ -306,10 +363,7 @@ impl<'x> Document<'_, 'x> {
                 }
                 _ => {
                     if let Some(content) = wrapper(n) {
-                        if let Some(cap) = drop_cap.take() {
-                            blocks.push(Block::Paragraph(cap));
-                        }
-                        self.append_blocks(content, table, blocks)?;
+                        self.append_blocks(content.children(), table, blocks, drop_cap)?;
                     }
                     continue;
                 }
@@ -319,9 +373,6 @@ impl<'x> Document<'_, 'x> {
                 return Err(OpenError::TooLarge);
             }
             blocks.push(block);
-        }
-        if let Some(cap) = drop_cap {
-            blocks.push(Block::Paragraph(cap));
         }
         Ok(())
     }

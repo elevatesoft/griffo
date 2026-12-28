@@ -116,6 +116,7 @@ struct State {
     heading: Option<u8>,
     legacy: bool,
     in_table: bool,
+    embedded: bool,
     link: Option<Link>,
 }
 
@@ -170,6 +171,18 @@ fn groups<'a, 'b>(
             }
         }
         None
+    })
+}
+
+fn shape_text<'a, 'b>(tokens: &'b [Token<'a>], name: &[u8]) -> Option<&'b [Token<'a>]> {
+    groups(tokens, 0, tokens.len()).find_map(|(kind, group)| {
+        if kind == name {
+            Some(group)
+        } else if matches!(kind, b"shpinst" | b"shprslt" | b"do" | b"shp") {
+            shape_text(group, name)
+        } else {
+            None
+        }
     })
 }
 
@@ -455,13 +468,26 @@ impl Reader {
                         }
                         Some((b"pn", _)) => s.legacy = true,
                         Some((b"field", content)) => self.field(content, s)?,
+                        Some((b"footnote", content)) => {
+                            self.embedded(content, s, " [", "]")?;
+                        }
+                        Some((b"shp" | b"do", content)) => {
+                            if let Some(text) = shape_text(content, b"shptxt")
+                                .or_else(|| shape_text(content, b"dptxbxtext"))
+                            {
+                                self.embedded(text, s, "\u{2028}", "\u{2028}")?;
+                            }
+                        }
+                        Some((b"shptxt" | b"dptxbxtext", content)) => {
+                            self.embedded(content, s, "\u{2028}", "\u{2028}")?;
+                        }
                         Some((
                             b"fonttbl" | b"colortbl" | b"stylesheet" | b"info" | b"listtable"
-                            | b"listoverridetable" | b"generator" | b"object" | b"objdata" | b"shp"
+                            | b"listoverridetable" | b"generator" | b"object" | b"objdata"
                             | b"nonshppict" | b"filetbl" | b"datastore" | b"themedata"
                             | b"xmlnstbl" | b"header" | b"headerl" | b"headerr" | b"headerf"
-                            | b"footer" | b"footerl" | b"footerr" | b"footerf" | b"footnote"
-                            | b"annotation" | b"fldinst",
+                            | b"footer" | b"footerl" | b"footerr" | b"footerf" | b"annotation"
+                            | b"fldinst",
                             _,
                         )) => {}
                         Some((b"shppict" | b"fldrslt", content)) => {
@@ -576,6 +602,16 @@ impl Reader {
     }
 
     fn control(&mut self, word: &[u8], arg: Option<i32>, s: &mut State) -> Result<(), OpenError> {
+        if s.embedded {
+            match word {
+                b"par" | b"row" | b"cell" => {
+                    self.write(if word == b"cell" { "\t" } else { "\u{2028}" }, s);
+                    return Ok(());
+                }
+                b"intbl" | b"trowd" => return Ok(()),
+                _ => {}
+            }
+        }
         let n = arg.unwrap_or(0);
         let active = arg != Some(0);
         let color = |n: i32| {
@@ -614,6 +650,7 @@ impl Reader {
             b"ulnone" => s.run.underline = false,
             b"strike" | b"striked" => s.run.strike = active,
             b"scaps" => s.run.small_caps = active,
+            b"caps" => s.run.all_caps = active,
             b"super" => s.run.script = 1,
             b"sub" => s.run.script = -1,
             b"nosupersub" => s.run.script = 0,
@@ -787,6 +824,44 @@ impl Reader {
             self.walk(content, &mut child)?;
             self.flush(&child);
         }
+        Ok(())
+    }
+
+    fn embedded(
+        &mut self,
+        content: &[Token<'_>],
+        parent: &State,
+        before: &str,
+        after: &str,
+    ) -> Result<(), OpenError> {
+        let mut child = parent.clone();
+        child.embedded = true;
+        child.run.script = 0;
+        if before != "\u{2028}" || !self.paragraph.runs.is_empty() {
+            self.write(before, &child);
+        }
+        let original_end = self.paragraph.runs.last().map(|r| match &r.content {
+            Inline::Text(text) => text.len(),
+            Inline::Image(_) => 0,
+        });
+        let original_runs = self.paragraph.runs.len();
+        self.walk(content, &mut child)?;
+        self.flush(&child);
+        let added_runs = self.paragraph.runs.len() > original_runs;
+        if let Some(Run {
+            content: Inline::Text(text),
+            ..
+        }) = self.paragraph.runs.last_mut()
+            && text.ends_with('\u{2028}')
+            && (added_runs || Some(text.len()) > original_end)
+        {
+            text.pop();
+        }
+        child.para = parent.para.clone();
+        child.heading = parent.heading;
+        child.run = parent.run.clone();
+        child.run.script = 0;
+        self.write(after, &child);
         Ok(())
     }
 
@@ -1005,6 +1080,20 @@ mod tests {
         let p = paragraph(&doc, 3);
         assert_eq!(text(p), "Before  after");
         assert!(matches!(&p.runs[1].content, Inline::Image(i) if i.width == 10.0));
+    }
+
+    #[test]
+    fn retains_footnotes_and_one_copy_of_shape_text_in_source_order() {
+        let doc = parse(br"{\rtf1{\header ignored}Text{\super\chftn{\footnote \chftn note\par more}} after{\shp{\*\shpinst{\shptxt modern\par}}{\shprslt{\*\do{\dptxbxtext duplicate\par}}}} end\par{\*\do{\dptxbxtext legacy\par}}{\caps Caps} {\scaps Small}\par}").unwrap();
+        let p = paragraph(&doc, 0);
+        assert_eq!(
+            text(p),
+            "Text [note\u{2028}more] after\u{2028}modern\u{2028} end"
+        );
+        let p = paragraph(&doc, 1);
+        assert_eq!(text(p), "legacy\u{2028}Caps Small");
+        assert!(p.runs.iter().any(|r| r.style.all_caps));
+        assert!(p.runs.iter().any(|r| r.style.small_caps));
     }
 
     #[test]

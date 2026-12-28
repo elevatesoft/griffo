@@ -142,3 +142,50 @@ fn damaged_documents_and_archive_boundaries() {
         Some("word/media/a b.png")
     );
 }
+
+#[test]
+fn stage_keeps_numbering_caps_and_drop_cap_across_the_preview_boundary() {
+    let numbering = br#"<numbering>
+        <abstractNum abstractNumId="1"><lvl ilvl="0"><numFmt val="decimal"/><lvlText val="%1."/></lvl></abstractNum>
+        <num numId="1"><abstractNumId val="1"/></num>
+    </numbering>"#;
+    let numbered = r#"<p><pPr><numPr><numId val="1"/></numPr></pPr><r><rPr><smallCaps/></rPr><t>Mixed</t></r></p>"#;
+    let mut source = String::from(
+        r#"<document><body><p><pPr><sectPr><pgSz w="12000"/><pgMar left="1000" right="1000"/></sectPr></pPr><r><t>Start</t></r></p>"#,
+    );
+    source.push_str(&numbered.repeat(38));
+    source.push_str(r#"<p><pPr><framePr dropCap="drop"/></pPr><r><rPr><sz val="96"/></rPr><t>T</t></r></p><sdt><sdtContent><p/><p><pPr><numPr><numId val="1"/></numPr></pPr><r><rPr><caps/></rPr><t>oday</t></r></p></sdtContent></sdt>"#);
+    source.push_str(&"<!-- padding -->".repeat(5_000));
+    source.push_str("<ignored></ignored>");
+    source.push_str(&"<!-- padding -->".repeat(29_000));
+    source.push_str("</body></document>");
+    assert!(Xml::prefix(&source).unwrap().is_some());
+    let data = package(&[
+        ("word/document.xml", source.as_bytes()),
+        ("word/numbering.xml", numbering),
+    ]);
+    let mut preview = None;
+    let rest = read(
+        &data,
+        Some(&mut |part| {
+            assert!(preview.is_none());
+            preview = Some(part);
+        }),
+    )
+    .unwrap();
+    let preview = preview.unwrap();
+    assert_eq!(preview.width, Some(500.0));
+    assert_eq!(preview.blocks.len(), 39);
+    let Block::Paragraph(p) = &preview.blocks[38] else {
+        panic!();
+    };
+    assert_eq!(p.marker.as_deref(), Some("38.\t"));
+    assert!(p.runs[0].style.small_caps);
+    let [Block::Paragraph(_), Block::Paragraph(p)] = rest.blocks.as_slice() else {
+        panic!();
+    };
+    assert_eq!(p.marker.as_deref(), Some("39.\t"));
+    assert_eq!(text(p), "Today");
+    assert_eq!(p.runs[0].style.size, p.runs[1].style.size);
+    assert!(p.runs[1].style.all_caps);
+}

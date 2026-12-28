@@ -42,13 +42,23 @@ pub(crate) struct FlowDoc {
 }
 
 impl FlowDoc {
-    pub(crate) fn open(path: &Path, format: Format) -> Result<Self, OpenError> {
+    pub(crate) fn open(
+        path: &Path,
+        format: Format,
+        preview: Option<&mut dyn FnMut(FlowDoc)>,
+    ) -> Result<Self, OpenError> {
         let mut data = Vec::new();
         File::open(path)
             .map_err(OpenError::Io)?
             .take(MAX_FILE as u64 + 1)
             .read_to_end(&mut data)
             .map_err(OpenError::Io)?;
+        if matches!(format, Format::Docx) && preview.is_some() {
+            if data.len() > MAX_FILE {
+                return Err(OpenError::TooLarge);
+            }
+            return docx::read(&data, preview);
+        }
         Self::parse(format, &data)
     }
 
@@ -134,6 +144,7 @@ pub(crate) struct RunStyle {
     pub underline: bool,
     pub strike: bool,
     pub small_caps: bool,
+    pub all_caps: bool,
     pub color: Option<u32>,
     pub background: Option<u32>,
     pub script: i8,
@@ -151,6 +162,7 @@ impl Default for RunStyle {
             underline: false,
             strike: false,
             small_caps: false,
+            all_caps: false,
             color: None,
             background: None,
             script: 0,

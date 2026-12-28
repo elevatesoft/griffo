@@ -9,6 +9,8 @@ use quick_xml::{
 use super::super::{MAX_DEPTH, OpenError};
 
 const MAX_NODES: usize = 900_000;
+const PREVIEW_TARGET_BYTES: usize = 72 * 1024;
+const PREVIEW_SCAN_LIMIT: usize = 512 * 1024;
 
 struct Element<'a> {
     tag: &'a str,
@@ -27,12 +29,23 @@ pub(super) struct Node<'a> {
 
 impl<'a> Xml<'a> {
     pub(super) fn parse(source: &'a str) -> Result<Self, OpenError> {
+        Self::read(source, false)?.ok_or(OpenError::Damaged)
+    }
+
+    pub(super) fn prefix(source: &'a str) -> Result<Option<Self>, OpenError> {
+        Self::read(source, true)
+    }
+
+    fn read(source: &'a str, prefix: bool) -> Result<Option<Self>, OpenError> {
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let mut r = Reader::from_str(source);
         let mut elements: Vec<Element<'a>> = Vec::new();
         let mut stack = Vec::<(usize, usize)>::new();
         loop {
             let from = r.buffer_position() as usize;
+            if prefix && from > PREVIEW_SCAN_LIMIT {
+                return Ok(None);
+            }
             match r.read_event().map_err(|_| OpenError::Damaged)? {
                 Event::Start(e) | Event::Empty(e) => {
                     let to = r.buffer_position() as usize;
@@ -74,6 +87,16 @@ impl<'a> Xml<'a> {
                         }
                     }
                     elements[index].end = end;
+                    if prefix
+                        && from >= PREVIEW_TARGET_BYTES
+                        && let [(root, _), (body, _)] = stack.as_slice()
+                        && local(&elements[*root].tag[..elements[*root].name_len]) == "document"
+                        && local(&elements[*body].tag[..elements[*body].name_len]) == "body"
+                    {
+                        elements[*root].end = end;
+                        elements[*body].end = end;
+                        return Ok(Some(Self(elements)));
+                    }
                 }
                 Event::DocType(_) => return Err(OpenError::Damaged),
                 Event::Text(e) if stack.is_empty() && !e.iter().all(u8::is_ascii_whitespace) => {
@@ -91,7 +114,7 @@ impl<'a> Xml<'a> {
                     }
                 }
                 Event::Eof if stack.is_empty() && !elements.is_empty() => {
-                    return Ok(Self(elements));
+                    return Ok(Some(Self(elements)));
                 }
                 Event::Eof => return Err(OpenError::Damaged),
                 _ => {}

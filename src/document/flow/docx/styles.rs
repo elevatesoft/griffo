@@ -212,6 +212,7 @@ impl<'a> Styles<'a> {
                 "i" => toggle(&mut r.italic),
                 "strike" | "dstrike" => toggle(&mut r.strike),
                 "smallCaps" => toggle(&mut r.small_caps),
+                "caps" => toggle(&mut r.all_caps),
                 "u" => r.underline = on,
                 "sz" => {
                     if let Some(size) = num(n.value()) {

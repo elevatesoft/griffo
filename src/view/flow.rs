@@ -1,4 +1,8 @@
-use std::{cell::Cell, collections::HashMap, path::PathBuf};
+use std::{
+    cell::{Cell, Ref, RefCell},
+    collections::HashMap,
+    path::PathBuf,
+};
 
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
@@ -12,7 +16,7 @@ use objc2_app_kit::{
     NSFont, NSFontAttributeName, NSFontFeatureSelectorIdentifierKey,
     NSFontFeatureSettingsAttribute, NSFontFeatureTypeIdentifierKey, NSFontManager, NSFontTraitMask,
     NSForegroundColorAttributeName, NSImage, NSKernAttributeName, NSLayoutManager,
-    NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
+    NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSPasteboard,
     NSPasteboardTypeFileURL, NSScrollView, NSStrikethroughStyleAttributeName, NSTextAlignment,
     NSTextAttachment, NSTextAttachmentCell, NSTextBlock, NSTextBlockDimension, NSTextBlockLayer,
     NSTextBlockValueType, NSTextContainer, NSTextStorage, NSTextTab, NSTextTable, NSTextTableBlock,
@@ -20,7 +24,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSMutableAttributedString, NSNumber, NSPoint, NSRange, NSRect,
-    NSSize, NSString, NSURL,
+    NSSize, NSString, NSURL, ns_string,
 };
 
 use crate::document::flow::{
@@ -47,11 +51,21 @@ pub(crate) struct Heading {
 
 struct TextState {
     storage: Retained<NSTextStorage>,
+    content: RefCell<TextContent>,
+    dark: Cell<Option<bool>>,
+    open: fn(PathBuf),
+}
+
+struct TextContent {
     headings: Vec<Heading>,
     anchors: HashMap<String, usize>,
     paint: Paint,
-    dark: Cell<Option<bool>>,
-    open: fn(PathBuf),
+    case_edits: Vec<CaseEdit>,
+}
+
+struct CaseEdit {
+    display: NSRange,
+    original: char,
 }
 
 #[derive(Default)]
@@ -90,9 +104,26 @@ define_class!(
         #[unsafe(method(clickedOnLink:atIndex:))]
         fn activate_link(&self, link: &AnyObject, _: usize) {
             if let Some(anchor) = link.downcast_ref::<NSString>()
-                && let Some(&offset) = self.ivars().anchors.get(&anchor.to_string()) {
-                    self.scrollRangeToVisible(NSRange::new(offset, 0));
-                }
+                && let Some(offset) = self.ivars().content.borrow().anchors.get(&anchor.to_string()).copied() {
+                self.scrollRangeToVisible(NSRange::new(offset, 0));
+            }
+        }
+
+        #[unsafe(method(writeSelectionToPasteboard:type:))]
+        fn write_selection(&self, pasteboard: &NSPasteboard, kind: &NSString) -> bool {
+            if let Some(text) = self.copy_view() {
+                text.writeSelectionToPasteboard_type(pasteboard, kind)
+            } else {
+                unsafe { objc2::msg_send![super(self), writeSelectionToPasteboard: pasteboard, type: kind] }
+            }
+        }
+
+        #[unsafe(method(writeSelectionToPasteboard:types:))]
+        fn write_selection_types(&self, pasteboard: &NSPasteboard, kinds: &NSArray<NSString>) -> bool {
+            let Some(text) = self.copy_view() else {
+                return unsafe { objc2::msg_send![super(self), writeSelectionToPasteboard: pasteboard, types: kinds] };
+            };
+            text.writeSelectionToPasteboard_types(pasteboard, kinds)
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
@@ -104,6 +135,66 @@ define_class!(
 );
 
 impl ReaderText {
+    fn copy_view(&self) -> Option<Retained<NSTextView>> {
+        let original = self.original_selection()?;
+        let text = NSTextView::initWithFrame(self.mtm().alloc(), NSRect::ZERO);
+        text.setRichText(true);
+        unsafe { text.textStorage() }?.setAttributedString(&original);
+        text.setSelectedRange(NSRange::new(0, original.length()));
+        Some(text)
+    }
+
+    fn original_selection(&self) -> Option<Retained<NSMutableAttributedString>> {
+        let state = self.ivars();
+        let content = state.content.borrow();
+        if content.case_edits.is_empty() {
+            return None;
+        }
+        let selections = self.selectedRanges();
+        let selected: Vec<_> = (0..selections.count())
+            .map(|i| unsafe { selections.objectAtIndex(i).rangeValue() })
+            .collect();
+        let edits = |range: NSRange| {
+            let start = content
+                .case_edits
+                .partition_point(|e| end(e.display) <= range.location);
+            let tail = &content.case_edits[start..];
+            &tail[..tail.partition_point(|e| e.display.location < end(range))]
+        };
+        if !selected
+            .iter()
+            .any(|&range| range.length != 0 && !edits(range).is_empty())
+        {
+            return None;
+        }
+        let original = NSMutableAttributedString::new();
+        for range in selected
+            .into_iter()
+            .filter(|r| r.length > 0 && end(*r) <= state.storage.length())
+        {
+            let fragment = NSMutableAttributedString::initWithAttributedString(
+                NSMutableAttributedString::alloc(),
+                &state.storage.attributedSubstringFromRange(range),
+            );
+            for edit in edits(range).iter().rev() {
+                let start = range.location.max(edit.display.location);
+                let count = end(range).min(end(edit.display)) - start;
+                fragment.replaceCharactersInRange_withString(
+                    NSRange::new(start - range.location, count),
+                    &NSString::from_str(edit.original.encode_utf8(&mut [0; 4])),
+                );
+            }
+            if original.length() > 0 {
+                original.replaceCharactersInRange_withString(
+                    NSRange::new(original.length(), 0),
+                    ns_string!("\n"),
+                );
+            }
+            original.appendAttributedString(&fragment);
+        }
+        Some(original)
+    }
+
     fn refresh_colors(&self) {
         let dark = self
             .effectiveAppearance()
@@ -120,33 +211,37 @@ impl ReaderText {
             scroll.setBackgroundColor(&gray(if dark { 0x1a } else { 0xff }));
         }
         let state = self.ivars();
+        state.content.borrow().paint.apply(&state.storage, dark);
+    }
+}
+
+fn end(range: NSRange) -> usize {
+    range.location.saturating_add(range.length)
+}
+
+impl Paint {
+    fn apply(&self, storage: &NSMutableAttributedString, dark: bool) {
         let mut colors = HashMap::new();
-        state.storage.beginEditing();
-        for &(range, fg, bg) in &state.paint.ranges {
+        storage.beginEditing();
+        for &(range, fg, bg) in &self.ranges {
             let fg = colors
                 .entry((fg, bg.is_none()))
                 .or_insert_with(|| ink(fg, dark, bg.is_none()));
             unsafe {
-                state
-                    .storage
-                    .addAttribute_value_range(NSForegroundColorAttributeName, fg, range);
+                storage.addAttribute_value_range(NSForegroundColorAttributeName, fg, range);
             }
             if let Some(bg) = bg {
                 let bg = colors
                     .entry((Some(bg), false))
                     .or_insert_with(|| ink(Some(bg), dark, false));
                 unsafe {
-                    state.storage.addAttribute_value_range(
-                        NSBackgroundColorAttributeName,
-                        bg,
-                        range,
-                    );
+                    storage.addAttribute_value_range(NSBackgroundColorAttributeName, bg, range);
                 }
             }
         }
-        state.storage.endEditing();
+        storage.endEditing();
         let border = gray(if dark { 0x3d } else { 0xda });
-        for block in &state.paint.borders {
+        for block in &self.borders {
             block.setBorderColor(Some(&border));
         }
     }
@@ -175,20 +270,13 @@ impl FlowView {
         );
         container.setLineFragmentPadding(0.0);
         manager.addTextContainer(&container);
-        let layout = Layout::new(doc);
-        let attributed = NSMutableAttributedString::initWithString(
-            NSMutableAttributedString::alloc(),
-            &NSString::from_str(&layout.string),
-        );
-        let paint = layout.apply(mtm, &attributed, fit_width(size.width, width));
+        let (attributed, content) = Layout::new(doc, mtm).styled(mtm, fit_width(size.width, width));
         storage.setAttributedString(&attributed);
         let text: Retained<ReaderText> = unsafe {
             objc2::msg_send![
                 super(mtm.alloc::<ReaderText>().set_ivars(TextState {
                     storage,
-                    headings: layout.headings,
-                    anchors: layout.anchors,
-                    paint,
+                    content: RefCell::new(content),
                     dark: Cell::new(None),
                     open,
                 })),
@@ -224,6 +312,54 @@ impl FlowView {
         &self.text
     }
 
+    pub(crate) fn append(&self, doc: FlowDoc) {
+        if doc.blocks.is_empty() {
+            return;
+        }
+        let mtm = self.text.mtm();
+        let (attributed, mut next) = Layout::new(doc, mtm).styled(mtm, self.container.size().width);
+        let state = self.text.ivars();
+        if let Some(dark) = state.dark.get() {
+            next.paint.apply(&attributed, dark);
+        }
+        let start = state.storage.length();
+        {
+            let mut current = state.content.borrow_mut();
+            for (anchor, offset) in next.anchors {
+                current.anchors.entry(anchor).or_insert(start + offset);
+            }
+            for h in &mut next.headings {
+                h.offset += start;
+            }
+            current.headings.append(&mut next.headings);
+            for edit in &mut next.case_edits {
+                edit.display.location += start;
+            }
+            current.case_edits.append(&mut next.case_edits);
+            for (range, _, _) in &mut next.paint.ranges {
+                range.location += start;
+            }
+            current.paint.ranges.append(&mut next.paint.ranges);
+            current.paint.borders.append(&mut next.paint.borders);
+        }
+        let selection = self.text.selectedRanges();
+        let clip = self.text.enclosingScrollView().map(|scroll| {
+            let clip = scroll.contentView();
+            let origin = clip.bounds().origin;
+            (scroll, clip, origin)
+        });
+        state.storage.appendAttributedString(&attributed);
+        if selection != self.text.selectedRanges() {
+            self.text.setSelectedRanges(&selection);
+        }
+        if let Some((scroll, clip, origin)) = clip
+            && clip.bounds().origin != origin
+        {
+            clip.scrollToPoint(origin);
+            scroll.reflectScrolledClipView(&clip);
+        }
+    }
+
     pub(crate) fn resize(&self, viewport: NSSize) {
         let width = fit_width(viewport.width, self.width);
         let inset = NSSize::new((viewport.width - width).max(0.0) / 2.0, TOP_INSET);
@@ -237,8 +373,10 @@ impl FlowView {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn headings(&self) -> &[Heading] {
-        &self.text.ivars().headings
+    pub(crate) fn headings(&self) -> Ref<'_, [Heading]> {
+        Ref::map(self.text.ivars().content.borrow(), |content| {
+            content.headings.as_slice()
+        })
     }
 
     #[allow(dead_code)]
@@ -318,6 +456,8 @@ struct Layout {
     units: usize,
     headings: Vec<Heading>,
     anchors: HashMap<String, usize>,
+    case_edits: Vec<CaseEdit>,
+    has_small_caps: HashMap<FontKey, bool>,
     paragraphs: Vec<ParagraphRange>,
     runs: Vec<(NSRange, RunStyle, Option<Link>, Option<Image>)>,
     tables: Vec<(usize, Vec<f64>, Option<TableWidth>)>,
@@ -341,23 +481,42 @@ struct TextCell {
 
 type FontKey = (Option<std::sync::Arc<str>>, u64, bool, bool, bool, bool);
 
+fn font_size(run: &RunStyle) -> f64 {
+    run.size * SCALE * if run.script != 0 { 0.73 } else { 1.0 }
+}
+
+fn font_key(run: &RunStyle, size: f64) -> FontKey {
+    (
+        run.font.clone(),
+        size.to_bits(),
+        run.bold,
+        run.italic,
+        run.monospace,
+        run.small_caps,
+    )
+}
+
 impl Layout {
-    fn new(doc: FlowDoc) -> Self {
+    fn new(doc: FlowDoc, mtm: MainThreadMarker) -> Self {
         let mut layout = Self::default();
-        layout.blocks(doc.blocks, &mut Vec::new());
+        layout.blocks(
+            doc.blocks,
+            &mut Vec::new(),
+            &NSFontManager::sharedFontManager(mtm),
+        );
         layout
     }
 
-    fn blocks(&mut self, blocks: Vec<Block>, cells: &mut Vec<usize>) {
+    fn blocks(&mut self, blocks: Vec<Block>, cells: &mut Vec<usize>, fonts: &NSFontManager) {
         for block in blocks {
             match block {
-                Block::Paragraph(p) => self.paragraph(p, cells),
-                Block::Table(t) => self.table(t, cells),
+                Block::Paragraph(p) => self.paragraph(p, cells, fonts),
+                Block::Table(t) => self.table(t, cells, fonts),
             }
         }
     }
 
-    fn table(&mut self, table: Table, cells: &mut Vec<usize>) {
+    fn table(&mut self, table: Table, cells: &mut Vec<usize>, fonts: &NSFontManager) {
         let id = self.tables.len();
         self.tables
             .push((table.columns.max(1), table.grid, table.width));
@@ -372,15 +531,15 @@ impl Layout {
             });
             cells.push(cell_id);
             if cell.blocks.is_empty() {
-                self.paragraph(Paragraph::default(), cells);
+                self.paragraph(Paragraph::default(), cells, fonts);
             } else {
-                self.blocks(cell.blocks, cells);
+                self.blocks(cell.blocks, cells, fonts);
             }
             cells.pop();
         }
     }
 
-    fn paragraph(&mut self, p: Paragraph, cells: &[usize]) {
+    fn paragraph(&mut self, p: Paragraph, cells: &[usize], fonts: &NSFontManager) {
         let start = self.units;
         for anchor in p.anchors {
             self.anchors.entry(anchor).or_insert(start);
@@ -390,17 +549,16 @@ impl Layout {
             first = r.style.clone();
         }
         if let Some(marker) = &p.marker {
-            let range = self.append(marker);
-            self.runs.push((range, first.clone(), None, None));
+            self.text_run(marker, first.clone(), None, fonts);
         }
         let text_start = self.string.len();
         for r in p.runs {
-            let (range, image) = match r.content {
-                Inline::Text(text) => (self.append(&text), None),
-                Inline::Image(image) => (self.append("\u{fffc}"), Some(image)),
-            };
-            if range.length > 0 {
-                self.runs.push((range, r.style, r.link, image));
+            match r.content {
+                Inline::Text(text) => self.text_run(&text, r.style, r.link, fonts),
+                Inline::Image(image) => {
+                    let range = self.append("\u{fffc}");
+                    self.runs.push((range, r.style, r.link, Some(image)));
+                }
             }
         }
         if let Some(level) = p.heading {
@@ -414,6 +572,8 @@ impl Layout {
             }
         }
         let end = self.append("\n");
+        first.small_caps = false;
+        first.all_caps = false;
         self.runs.push((end, first, None, None));
         self.paragraphs.push(ParagraphRange {
             range: NSRange::new(start, self.units - start),
@@ -423,11 +583,104 @@ impl Layout {
         });
     }
 
+    fn text_run(
+        &mut self,
+        text: &str,
+        mut style: RunStyle,
+        link: Option<Link>,
+        fonts: &NSFontManager,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if style.small_caps && !style.all_caps {
+            let size = font_size(&style);
+            if *self
+                .has_small_caps
+                .entry(font_key(&style, size))
+                .or_insert_with(|| supports_small_caps(&native_font(fonts, &style, size)))
+            {
+                let range = self.append(text);
+                self.runs.push((range, style, link, None));
+                return;
+            }
+        } else if !style.all_caps {
+            let range = self.append(text);
+            self.runs.push((range, style, link, None));
+            return;
+        }
+
+        let small = !style.all_caps;
+        style.small_caps = false;
+        style.all_caps = false;
+        let mut segment = self.units;
+        let mut previous_small = None;
+        for ch in text.chars() {
+            let upper = ch.to_uppercase();
+            let change = !upper.clone().eq([ch]);
+            let reduced = small && change;
+            if let Some(was_small) = previous_small
+                && was_small != reduced
+                && self.units > segment
+            {
+                self.case_run(segment, was_small, &style, &link);
+                segment = self.units;
+            }
+            previous_small = Some(reduced);
+            let start = self.units;
+            for glyph in upper {
+                self.string.push(glyph);
+                self.units += glyph.len_utf16();
+            }
+            if change {
+                self.case_edits.push(CaseEdit {
+                    display: NSRange::new(start, self.units - start),
+                    original: ch,
+                });
+            }
+        }
+        self.case_run(segment, previous_small.unwrap_or(false), &style, &link);
+    }
+
+    fn case_run(&mut self, start: usize, reduced: bool, style: &RunStyle, link: &Option<Link>) {
+        let mut style = style.clone();
+        if reduced {
+            style.size *= 0.75;
+        }
+        self.runs.push((
+            NSRange::new(start, self.units - start),
+            style,
+            link.clone(),
+            None,
+        ));
+    }
+
     fn append(&mut self, text: &str) -> NSRange {
         let start = self.units;
         self.units += text.encode_utf16().count();
         self.string.push_str(text);
         NSRange::new(start, self.units - start)
+    }
+
+    fn styled(
+        self,
+        mtm: MainThreadMarker,
+        width: f64,
+    ) -> (Retained<NSMutableAttributedString>, TextContent) {
+        let attributed = NSMutableAttributedString::initWithString(
+            NSMutableAttributedString::alloc(),
+            &NSString::from_str(&self.string),
+        );
+        let paint = self.apply(mtm, &attributed, width);
+        (
+            attributed,
+            TextContent {
+                headings: self.headings,
+                anchors: self.anchors,
+                paint,
+                case_edits: self.case_edits,
+            },
+        )
     }
 
     fn apply(&self, mtm: MainThreadMarker, text: &NSMutableAttributedString, width: f64) -> Paint {
@@ -440,18 +693,17 @@ impl Layout {
                 table.setNumberOfColumns(*columns);
                 table.setLayoutAlgorithm(NSTextTableLayoutAlgorithm::FixedLayoutAlgorithm);
                 table.setCollapsesBorders(true);
-                if let Some(preferred) = preferred {
-                    let (value, kind) = match preferred {
-                        TableWidth::Points(p) => (
-                            (p * SCALE).min(width),
-                            NSTextBlockValueType::AbsoluteValueType,
-                        ),
-                        TableWidth::Fraction(f) => {
-                            (f * 100.0, NSTextBlockValueType::PercentageValueType)
-                        }
-                    };
-                    table.setValue_type_forDimension(value, kind, NSTextBlockDimension::Width);
-                }
+                let (value, kind) = match preferred {
+                    Some(TableWidth::Points(p)) if p * SCALE < width * 0.99 => {
+                        (p * SCALE, NSTextBlockValueType::AbsoluteValueType)
+                    }
+                    Some(TableWidth::Fraction(f)) => (
+                        (f * 100.0).min(99.0),
+                        NSTextBlockValueType::PercentageValueType,
+                    ),
+                    _ => (99.0, NSTextBlockValueType::PercentageValueType),
+                };
+                table.setValue_type_forDimension(value, kind, NSTextBlockDimension::Width);
                 table
             })
             .collect();
@@ -502,24 +754,15 @@ impl Layout {
         text.beginEditing();
         for (range, r, link, image) in &self.runs {
             autoreleasepool(|_| {
-                let size = r.size * SCALE * if r.script != 0 { 0.73 } else { 1.0 };
-                let font = fonts
-                    .entry((
-                        r.font.clone(),
-                        size.to_bits(),
-                        r.bold,
-                        r.italic,
-                        r.monospace,
-                        r.small_caps,
-                    ))
-                    .or_insert_with(|| {
-                        let font = native_font(&manager, r, size);
-                        if r.small_caps {
-                            small_caps(&font, size).unwrap_or(font)
-                        } else {
-                            font
-                        }
-                    });
+                let size = font_size(r);
+                let font = fonts.entry(font_key(r, size)).or_insert_with(|| {
+                    let font = native_font(&manager, r, size);
+                    if r.small_caps {
+                        small_caps(&font, size).unwrap_or(font)
+                    } else {
+                        font
+                    }
+                });
                 unsafe {
                     text.addAttribute_value_range(NSFontAttributeName, font, *range);
                     if r.underline || link.is_some() {
@@ -698,6 +941,45 @@ fn native_font(manager: &NSFontManager, run: &RunStyle, size: f64) -> Retained<N
         manager.convertFont_toHaveTrait(&font, NSFontTraitMask::ItalicFontMask)
     } else {
         font
+    }
+}
+
+type FontFeature = NSDictionary<NSString, AnyObject>;
+
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    fn CTFontCopyFeatures(font: &NSFont) -> *mut NSArray<FontFeature>;
+    static kCTFontFeatureTypeIdentifierKey: &'static NSString;
+    static kCTFontFeatureTypeSelectorsKey: &'static NSString;
+    static kCTFontFeatureSelectorIdentifierKey: &'static NSString;
+}
+
+fn supports_small_caps(font: &NSFont) -> bool {
+    unsafe {
+        Retained::from_raw(CTFontCopyFeatures(font)).is_some_and(|features| {
+            (0..features.count()).any(|i| {
+                let feature = features.objectAtIndex(i);
+                feature
+                    .objectForKey(kCTFontFeatureTypeIdentifierKey)
+                    .and_then(|n| n.downcast::<NSNumber>().ok())
+                    .is_some_and(|id| id.intValue() == 37)
+                    && feature
+                        .objectForKey(kCTFontFeatureTypeSelectorsKey)
+                        .and_then(|list| list.downcast::<NSArray>().ok())
+                        .is_some_and(|list| {
+                            (0..list.count()).any(|i| {
+                                let value = list.objectAtIndex(i);
+                                value
+                                    .downcast_ref::<NSDictionary>()
+                                    .and_then(|s| {
+                                        s.objectForKey(kCTFontFeatureSelectorIdentifierKey)
+                                    })
+                                    .and_then(|id| id.downcast::<NSNumber>().ok())
+                                    .is_some_and(|id| id.intValue() == 1)
+                            })
+                        })
+            })
+        })
     }
 }
 
