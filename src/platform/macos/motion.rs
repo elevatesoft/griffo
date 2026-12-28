@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 
-use objc2::{MainThreadMarker, Message, class, msg_send, rc::Retained, runtime::AnyObject, sel};
+use objc2::{MainThreadMarker, Message, msg_send, rc::Retained, runtime::AnyObject, sel};
 use objc2_app_kit::NSScreen;
-use objc2_foundation::{NSObject, ns_string};
+use objc2_foundation::{NSObject, NSRunLoop, NSRunLoopCommonModes};
 
 use super::{
     control::{cancel_later, later},
@@ -109,8 +109,8 @@ fn link() -> Option<Retained<AnyObject>> {
         let link: Option<Retained<AnyObject>> =
             msg_send![&*screen, displayLinkWithTarget: app, selector: sel!(motionFrame:)];
         if let Some(link) = &link {
-            let main: Retained<AnyObject> = msg_send![class!(NSRunLoop), mainRunLoop];
-            let _: () = msg_send![&**link, addToRunLoop: &*main, forMode: ns_string!("kCFRunLoopCommonModes")];
+            let main = NSRunLoop::mainRunLoop();
+            let _: () = msg_send![&**link, addToRunLoop: &*main, forMode: NSRunLoopCommonModes];
         }
         watch(app);
         made = link;
