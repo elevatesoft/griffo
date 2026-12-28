@@ -7,12 +7,17 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSBitmapImageRep, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace, NSDragOperation,
-    NSDraggingDestination, NSDraggingInfo, NSEvent, NSImage, NSImageCacheMode, NSMenuItem,
-    NSMenuItemValidation, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
-    NSRectFill, NSView,
+    NSBitmapImageRep, NSClipView, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace,
+    NSDownArrowFunctionKey, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
+    NSEndFunctionKey, NSEvent, NSEventModifierFlags, NSHomeFunctionKey, NSImage, NSImageCacheMode,
+    NSLeftArrowFunctionKey, NSMenuItem, NSMenuItemValidation, NSPageDownFunctionKey,
+    NSPageUpFunctionKey, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill,
+    NSRightArrowFunctionKey, NSUpArrowFunctionKey, NSView, NSViewBoundsDidChangeNotification,
 };
-use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize, NSString,
+    NSURL,
+};
 
 use crate::document::{Glyph, Page, Raster, Theme, raster_bytes};
 
@@ -83,6 +88,19 @@ define_class!(
                 notice.tint(theme(self));
             }
             self.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(clipDidScroll:))]
+        fn clip_did_scroll(&self, _: &NSNotification) {
+            self.setNeedsDisplayInRect(self.visibleRect());
+            super::pump();
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if !self.scroll_key(event) {
+                unsafe { objc2::msg_send![super(self), keyDown: event] }
+            }
         }
 
         #[unsafe(method(mouseDown:))]
@@ -173,14 +191,82 @@ impl Canvas {
     }
 
     pub fn resize(&self, size: NSSize) {
+        let origin = self.visibleRect().origin;
         let mut s = self.ivars().borrow_mut();
+        let mut restore = None;
         if s.layout.width != size.width {
+            let anchor = s.layout.anchor(origin.y);
+            let x = origin.x * size.width / s.layout.width.max(1.0);
             s.layout = Layout::new(&s.pages, size.width);
+            if let Some((slot, fraction)) = anchor {
+                let frame = s.layout.frame(slot);
+                restore = Some(NSPoint::new(
+                    x,
+                    frame.origin.y + frame.size.height * fraction,
+                ));
+            }
         }
         let height = s.layout.height.max(size.height);
         drop(s);
         self.setFrameSize(NSSize::new(size.width, height));
+        if let Some(point) = restore {
+            self.scrollPoint(point);
+        }
         self.setNeedsDisplay(true);
+    }
+
+    pub fn watch_clip(&self, clip: &NSClipView) {
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self,
+                sel!(clipDidScroll:),
+                Some(NSViewBoundsDidChangeNotification),
+                Some(clip),
+            );
+        }
+        clip.setPostsBoundsChangedNotifications(true);
+    }
+
+    #[allow(non_upper_case_globals)]
+    fn scroll_key(&self, event: &NSEvent) -> bool {
+        let modifiers = event.modifierFlags();
+        if modifiers.intersects(
+            NSEventModifierFlags::Command
+                | NSEventModifierFlags::Option
+                | NSEventModifierFlags::Control,
+        ) {
+            return false;
+        }
+        let Some(character) = event
+            .charactersIgnoringModifiers()
+            .and_then(|s| s.to_string().chars().next())
+        else {
+            return false;
+        };
+        let visible = self.visibleRect();
+        let mut origin = visible.origin;
+        let page = visible.size.height * 0.92;
+        let line = 36.0;
+        match character as u32 {
+            NSUpArrowFunctionKey => origin.y -= line,
+            NSDownArrowFunctionKey => origin.y += line,
+            NSLeftArrowFunctionKey => origin.x -= line,
+            NSRightArrowFunctionKey => origin.x += line,
+            NSPageUpFunctionKey => origin.y -= page,
+            NSPageDownFunctionKey => origin.y += page,
+            NSHomeFunctionKey => origin.y = 0.0,
+            NSEndFunctionKey => origin.y = self.bounds().size.height,
+            code if code == u32::from(' ') => {
+                origin.y += if modifiers.contains(NSEventModifierFlags::Shift) {
+                    -page
+                } else {
+                    page
+                }
+            }
+            _ => return false,
+        }
+        self.scrollPoint(origin);
+        true
     }
 
     pub fn set_notice(&self, notice: Notice) {
@@ -444,4 +530,28 @@ fn dropped_file(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> 
         .filter(|url| url.isFileURL())?
         .path()
         .map(|path| PathBuf::from(path.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_rasters_share_one_cache_budget() {
+        let page = Page {
+            index: 0,
+            width: 600.,
+            height: 600.,
+        };
+        let layout = Layout::new(&[page; 4], 200.);
+        let (width, slots) = raster_plan(&layout, 0..3, 8192);
+        assert!(width < 8192);
+        assert!(slots.end >= 3);
+        assert!(
+            slots
+                .map(|slot| raster_bytes(layout.page(slot), width))
+                .sum::<usize>()
+                <= CACHE_BYTES
+        );
+    }
 }
