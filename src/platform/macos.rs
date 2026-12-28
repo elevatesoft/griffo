@@ -39,7 +39,7 @@ use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL,
 
 use crate::{
     colors::Appearance,
-    document::{OpenError, Page, Theme},
+    document::{OpenError, Page, SaveError, Theme},
     edits::Edits,
 };
 use canvas::Canvas;
@@ -48,7 +48,7 @@ use layout::{fit, rect};
 use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
 use reveal::Outgoing;
 use sidebar::Sidebar;
-use worker::{Request, Response, Save};
+use worker::{Request, Response};
 
 thread_local! {
     static DELEGATE: RefCell<Option<Retained<App>>> = const { RefCell::new(None) };
@@ -77,11 +77,18 @@ struct Reader {
     edits: Edits,
     save: Option<Save>,
     saving: Option<PathBuf>,
+    replacing: Option<(PathBuf, PathBuf)>,
     after_save: Option<Leave>,
     restore: Option<Restore>,
 }
 
-const PAGE_DELETION: bool = false;
+const PAGE_DELETION: bool = true;
+
+struct Save {
+    path: PathBuf,
+    copy: bool,
+    keep: Vec<usize>,
+}
 
 enum Leave {
     Close,
@@ -674,31 +681,54 @@ impl App {
             self.save();
             return;
         }
-        if target.exists() {
-            self.alert(
-                "Choose a new name",
-                &format!(
-                    "{} already exists. Griffo doesn’t replace other files.",
-                    file_name(&target)
-                ),
-            );
-            return;
-        }
-        self.ivars().reader.borrow_mut().save = Some(Save {
-            path: target,
-            copy: true,
-            keep: canvas.page_indices(),
+        let staged = target.exists().then(|| {
+            target.with_file_name(format!(
+                ".{}.{}.griffo",
+                file_name(&target),
+                std::process::id()
+            ))
         });
-        self.pump();
+        let written = staged.clone().unwrap_or_else(|| target.clone());
+        let edited = {
+            let mut s = self.ivars().reader.borrow_mut();
+            s.replacing = staged.map(|staged| (staged, target.clone()));
+            if s.edits.edited() {
+                s.save = Some(Save {
+                    path: written.clone(),
+                    copy: true,
+                    keep: canvas.page_indices(),
+                });
+            } else {
+                s.saving = Some(target);
+            }
+            s.edits.edited()
+        };
+        if edited {
+            self.pump();
+        } else {
+            let copied = std::fs::copy(&path, &written);
+            self.saved(copied.map(|_| ()).map_err(SaveError::Io));
+        }
     }
 
-    fn saved(&self, result: Result<(), String>) {
-        let (path, leave) = {
+    fn saved(&self, result: Result<(), SaveError>) {
+        let (path, leave, replacing) = {
             let mut s = self.ivars().reader.borrow_mut();
-            (s.saving.take(), s.after_save.take())
+            (s.saving.take(), s.after_save.take(), s.replacing.take())
+        };
+        let (path, result) = match replacing {
+            Some((staged, target)) => {
+                let result =
+                    result.and_then(|()| std::fs::rename(&staged, &target).map_err(SaveError::Io));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&staged);
+                }
+                (Some(target), result)
+            }
+            None => (path, result),
         };
         if let Err(error) = result {
-            self.alert("The PDF wasn’t saved", &error);
+            self.alert("The PDF wasn’t saved", &refusal(&error));
             return;
         }
         let place = self.parts().canvas.map(|canvas| canvas.place());
@@ -922,9 +952,13 @@ impl App {
         let request = if let Some((path, password)) = s.pending.take() {
             s.opening = Some(path.clone());
             Some(Request::Open(path, password))
-        } else if let Some(save) = s.save.take() {
-            s.saving = Some(save.path.clone());
-            Some(Request::Save(s.document, save))
+        } else if let Some(Save { path, copy, keep }) = s.save.take() {
+            s.saving = Some(path.clone());
+            Some(if copy {
+                Request::SaveCopy(s.document, path, keep)
+            } else {
+                Request::SaveInPlace(s.document, keep)
+            })
         } else {
             self.background(&mut s)
         };
@@ -1006,7 +1040,9 @@ impl App {
                     canvas.text(page, glyphs);
                 }
             }
-            Response::Outline(document, _) | Response::Saved(document, _)
+            Response::Outline(document, _)
+            | Response::SavedCopy(document, _)
+            | Response::SavedInPlace(document, _)
                 if document != self.ivars().reader.borrow().document => {}
             Response::Outline(_, entries) => {
                 let parts = self.parts();
@@ -1020,7 +1056,7 @@ impl App {
                 }
                 self.follow();
             }
-            Response::Saved(_, result) => {
+            Response::SavedCopy(_, result) | Response::SavedInPlace(_, result) => {
                 self.saved(result);
             }
         }
@@ -1290,6 +1326,31 @@ fn explain(path: &Path, error: &OpenError) -> Message {
         action: app.map_or_else(|| FINDER.into(), |app| format!("Open in {app}")),
         sheet,
     }
+}
+
+fn refusal(error: &SaveError) -> String {
+    let reason = match error {
+        SaveError::Signed => "This PDF is signed, and deleting pages would break the signature.",
+        SaveError::Encrypted => {
+            "This PDF is locked with a password, so Griffo can’t delete its pages."
+        }
+        SaveError::Xfa => "This PDF is an interactive form that Griffo can’t delete pages from.",
+        SaveError::PageReferences => {
+            "Something on a page you kept still depends on a page you deleted."
+        }
+        SaveError::TooLarge => "Deleting these pages would make the file larger.",
+        SaveError::Fidelity => "Saving would have changed something on the pages you kept.",
+        SaveError::Damaged => "Griffo couldn’t make a copy that opens correctly.",
+        SaveError::SourceChanged => {
+            return "Another app changed this file after Griffo opened it. Open it again, then delete the pages.".into();
+        }
+        SaveError::Exists => return "A file with that name already exists.".into(),
+        SaveError::InvalidPages | SaveError::Unsupported => {
+            "This PDF is built in a way Griffo can’t edit safely."
+        }
+        SaveError::Io(error) => return format!("The file couldn’t be written: {error}."),
+    };
+    format!("{reason} The file has not been changed.")
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {

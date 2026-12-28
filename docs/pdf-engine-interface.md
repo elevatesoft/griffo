@@ -3,7 +3,8 @@
 AppKit keeps the ordered list of visible pages and undo history. PDF worker
 requests always use **zero-based indices in the opened source**, not the
 renumbered indices in that list. Use the `Page.index` returned by `Opened`;
-`Render` and `Text` keep their current signatures. This interface is read-only.
+`Render` and `Text` keep their current signatures. A deletion updates only
+the visible list until the user saves a copy.
 
 The worker adds these request/response pairs:
 
@@ -11,6 +12,8 @@ The worker adds these request/response pairs:
 | --- | --- |
 | `Outline(u64)` | `Outline(u64, Vec<OutlineEntry>)` |
 | `SearchPage(u64, usize, String)` | `SearchPage(u64, usize, Vec<SearchHit>)` |
+| `SaveCopy(u64, PathBuf, Vec<usize>)` | `SavedCopy(u64, Result<(), SaveError>)` |
+| `SaveInPlace(u64, Vec<usize>)` | `SavedInPlace(u64, Result<(), SaveError>)` |
 
 The worker echoes the request token (`u64`). Invalidate outstanding tokens
 when the document or find query changes. Request search one page at a time to
@@ -28,6 +31,29 @@ not present in the visible page list.
 `SearchHit` contains `rects: Vec<PageRect>`; each `PageRect` has `x`, `y`,
 `width`, and `height`, all `f64`, in top-left, cropped and rotated page points
 (the same coordinates as `Glyph`). One hit may have several rectangles.
+
+`SaveCopy` takes the destination and the indices **to keep**, in source
+order. The list must be nonempty, strictly increasing and in range. The
+destination must not exist; this includes the original document. The save
+operation does not change the open engine document. `SaveError` implements
+`Display`; present it without discarding the pending edits on failure.
+`SaveInPlace` takes the same kept indices and replaces only the opened file.
+It rejects a changed source with `SaveError::SourceChanged`. On failure the
+worker continues using the open document; keep the pending edits and undo
+history. After success reopen the path to pick up the new source indices.
+Signed, encrypted, XFA, and unreliably parsed files are refused. Linearized
+and incrementally updated sources are eligible. The writer preserves the
+original stream payloads, prunes references to deleted pages, and writes a
+fresh cross-reference and object streams in one revision. PDFKit is used for
+readback only. Both save commands refuse the candidate on a readback
+mismatch (retained renders, outlines, links, labels, or widget values) or
+when it exceeds the original size by more than the greater of 4 KiB or 1%.
+This is page deletion, not secure redaction of content also found on
+retained pages or in document metadata.
+
+In-place publication copies file metadata to the validated temporary file and
+rechecks the original's identity and bytes before renaming. A non-cooperating
+writer can still race the last identity check and rename.
 
 For PDF page appearance, call the existing `Render` with `Theme::Dark` or
 `Theme::Light`. No search, selection or page geometry changes with theme.
