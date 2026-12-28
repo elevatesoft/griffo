@@ -1,6 +1,8 @@
 # Griffo
 A lightweight document viewer for macOS, written in Rust.
 
+Griffo opens DOCX, RTF, TXT, and Markdown in a continuous, selectable column. Flowing documents follow the system appearance and preserve supported formatting, not the original page layout. Griffo does not load remote resources from documents.
+
 ## Run on macOS 14 or later
 
 ```sh
