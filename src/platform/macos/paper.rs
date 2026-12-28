@@ -22,8 +22,9 @@ use crate::{
 
 use super::{
     App,
-    control::{Control, FRAME, Field, Kind, describe, later},
+    control::{Control, FADE, Field, Kind, describe},
     layout::rect,
+    motion,
     typeface::{Face, face},
 };
 
@@ -186,7 +187,6 @@ pub(super) struct StripState {
     inset: Cell<f64>,
     shown: Cell<bool>,
     alpha: Cell<f64>,
-    ticking: Cell<bool>,
 }
 
 define_class!(
@@ -215,18 +215,13 @@ define_class!(
             self.setNeedsDisplay(true);
         }
 
-        #[unsafe(method(tick:))]
-        fn tick(&self, _: Option<&objc2::runtime::AnyObject>) {
+        #[unsafe(method(advanceMotion:))]
+        fn advance_motion(&self, seconds: f64) -> bool {
             let s = self.ivars();
             let goal = f64::from(u8::from(s.shown.get()));
-            let step = FRAME / 0.1;
-            s.alpha.set(s.alpha.get() + (goal - s.alpha.get()).clamp(-step, step));
+            s.alpha.set(motion::toward(s.alpha.get(), goal, seconds / FADE));
             self.setNeedsDisplay(true);
-            if s.alpha.get() == goal {
-                s.ticking.set(false);
-            } else {
-                later(self, sel!(tick:), FRAME);
-            }
+            s.alpha.get() != goal
         }
     }
 );
@@ -244,7 +239,6 @@ impl TitleStrip {
             inset: Cell::new(0.0),
             shown: Cell::new(false),
             alpha: Cell::new(0.0),
-            ticking: Cell::new(false),
         };
         let strip: Retained<Self> = unsafe {
             objc2::msg_send![super(mtm.alloc::<Self>().set_ivars(state)), initWithFrame: frame]
@@ -282,6 +276,12 @@ impl TitleStrip {
         NSPoint::new(frame.origin.x + 12.0, frame.origin.y + 12.0)
     }
 
+    pub fn turn_switch(&self, dark: bool) {
+        if let Some(switch) = self.ivars().switch.borrow().as_ref() {
+            switch.turn(dark);
+        }
+    }
+
     pub fn set_title(&self, name: &str, edited: bool) {
         *self.ivars().name.borrow_mut() = name.into();
         self.ivars().edited.set(edited);
@@ -312,12 +312,8 @@ impl TitleStrip {
     }
 
     pub fn show(&self, shown: bool) {
-        self.ivars().shown.set(shown);
-        if super::prefs::reduce_motion() {
-            self.ivars().alpha.set(f64::from(u8::from(shown)));
-            self.setNeedsDisplay(true);
-        } else if !self.ivars().ticking.replace(true) {
-            later(self, sel!(tick:), FRAME);
+        if self.ivars().shown.replace(shown) != shown {
+            motion::start(self);
         }
     }
 
@@ -337,7 +333,7 @@ impl TitleStrip {
     fn title_frame(&self) -> NSRect {
         let inset = self.ivars().inset.get();
         let width = self.bounds().size.width - inset;
-        let margin: f64 = if inset > 0.0 { 96.0 } else { 142.0 };
+        let margin = 142.0 - 46.0 * inset / SIDEBAR;
         let margin = margin.min(width * 0.35);
         rect(inset + margin, 8.0, width - 2.0 * margin, 17.0)
     }

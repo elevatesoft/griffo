@@ -7,12 +7,11 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{NSBezierPath, NSBitmapImageRep, NSView, NSWindingRule};
-use objc2_foundation::{NSNumber, NSPoint, NSString, ns_string};
+use objc2_foundation::{NSPoint, ns_string};
 
-use super::{layout::rect, prefs};
+use super::layout::rect;
 
-const REVEAL: f64 = 0.6;
-const FADE: f64 = 0.35;
+pub(super) const REVEAL: f64 = 0.6;
 
 #[repr(C)]
 struct CGPath(c_void);
@@ -61,21 +60,10 @@ impl Outgoing {
         Some(view)
     }
 
-    pub fn open(&self, centre: NSPoint) -> f64 {
+    pub fn run(&self, centre: NSPoint, opening: bool, elapsed: f64) {
         let Some(layer): Option<Retained<AnyObject>> = (unsafe { msg_send![self, layer] }) else {
-            return 0.0;
+            return;
         };
-        if prefs::reduce_motion() {
-            let zero = NSNumber::new_f64(0.0);
-            unsafe {
-                let fade = animation(ns_string!("opacity"), FADE, [0.42, 0.0, 0.58, 1.0]);
-                let _: () = msg_send![&*fade, setFromValue: &*NSNumber::new_f64(1.0)];
-                let _: () = msg_send![&*fade, setToValue: &*zero];
-                let _: () = msg_send![&*layer, setOpacity: 0.0_f32];
-                let _: () = msg_send![&*layer, addAnimation: &*fade, forKey: ns_string!("fade")];
-            }
-            return FADE;
-        }
         let size = self.bounds().size;
         let centre = NSPoint::new(centre.x, size.height - centre.y);
         let radius = centre
@@ -99,7 +87,12 @@ impl Outgoing {
             path.setWindingRule(NSWindingRule::EvenOdd);
             path
         };
-        let (start, end) = (hole(0.5), hole(radius));
+        let (small, large) = (hole(0.5), hole(radius));
+        let (start, end) = if opening {
+            (small, large)
+        } else {
+            (large, small)
+        };
         unsafe {
             let start: *mut CGPath = msg_send![&*start, CGPath];
             let end: *mut CGPath = msg_send![&*end, CGPath];
@@ -108,24 +101,20 @@ impl Outgoing {
             let _: () = msg_send![&*mask, setFillRule: ns_string!("even-odd")];
             let _: () = msg_send![&*mask, setPath: end];
             let _: () = msg_send![&*layer, setMask: &*mask];
-            let grow = animation(ns_string!("path"), REVEAL, [0.76, 0.0, 0.24, 1.0]);
+            let grow: Retained<AnyObject> =
+                msg_send![class!(CABasicAnimation), animationWithKeyPath: ns_string!("path")];
+            let timing: *mut AnyObject = class!(CAMediaTimingFunction).send_message(
+                sel!(functionWithControlPoints::::),
+                (0.76_f32, 0.0_f32, 0.24_f32, 1.0_f32),
+            );
+            let process: Retained<AnyObject> = msg_send![class!(NSProcessInfo), processInfo];
+            let now: f64 = msg_send![&*process, systemUptime];
+            let _: () = msg_send![&*grow, setTimingFunction: timing];
+            let _: () = msg_send![&*grow, setDuration: REVEAL];
+            let _: () = msg_send![&*grow, setBeginTime: now - elapsed];
             let _: () = msg_send![&*grow, setFromValue: start.cast::<AnyObject>()];
             let _: () = msg_send![&*grow, setToValue: end.cast::<AnyObject>()];
             let _: () = msg_send![&*mask, addAnimation: &*grow, forKey: ns_string!("reveal")];
         }
-        REVEAL
-    }
-}
-
-unsafe fn animation(key: &NSString, seconds: f64, curve: [f32; 4]) -> Retained<AnyObject> {
-    unsafe {
-        let animation: Retained<AnyObject> =
-            msg_send![class!(CABasicAnimation), animationWithKeyPath: key];
-        let [a, b, c, d] = curve;
-        let timing: *mut AnyObject = class!(CAMediaTimingFunction)
-            .send_message(sel!(functionWithControlPoints::::), (a, b, c, d));
-        let _: () = msg_send![&*animation, setTimingFunction: timing];
-        let _: () = msg_send![&*animation, setDuration: seconds];
-        animation
     }
 }
