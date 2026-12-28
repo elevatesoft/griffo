@@ -1,4 +1,5 @@
 use super::{FixedPdf, OpenError, OutlineEntry, Theme};
+use crate::document::PageRect;
 
 fn bookmarked_pdf() -> Vec<u8> {
     bookmarked_pdf_with_section(b"/A << /S /GoTo /D [4 0 R /Fit] >>")
@@ -147,4 +148,115 @@ fn maps_paper_chart_and_scan_without_recoloring_rgb_images_or_changing_opacity()
     assert_eq!(sample(&scan_light, 25, 25), [0, 0, 0, 255]);
     assert_eq!(sample(&scan_dark, 25, 25), [230, 230, 230, 255]);
     assert_eq!(sample(&scan_dark, 75, 75), [26, 26, 26, 255]);
+}
+
+fn margin_pdf(contents: &str, extras: &str, objects: &[&str]) -> FixedPdf {
+    let bytes = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R {extras} >>"),
+        format!(
+            "<< /Length {} >>\nstream\n{contents}\nendstream",
+            contents.len()
+        ),
+    ]
+    .into_iter()
+    .chain(objects.iter().map(|s| s.to_string()))
+    .collect::<Vec<_>>());
+    FixedPdf::from_bytes(bytes, None).unwrap()
+}
+
+#[test]
+fn content_bounds_keep_faint_marks_footer_and_widget_on_white_paper() {
+    let doc = margin_pdf(
+        "1 g 0 0 200 300 re f\n0.995 g 27 251 1 1 re f\n0 g BT /F1 10 Tf 91 23 Td (12) Tj ET",
+        "/Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R]",
+        &[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /Rect [145 129 180 154] /V (Note) >>",
+        ],
+    );
+    let bounds = doc.content_bounds(0).unwrap();
+    assert!(bounds.x > 0.0 && bounds.x <= 27.0);
+    assert!(bounds.y > 0.0 && bounds.y <= 48.0);
+    assert!(bounds.x + bounds.width >= 180.0 && bounds.x + bounds.width < 200.0);
+    assert!(bounds.y + bounds.height >= 277.0 && bounds.y + bounds.height < 300.0);
+    for theme in [Theme::Light, Theme::Dark] {
+        let raster = doc.render(0, 400, theme).unwrap();
+        assert_eq!(
+            doc.checked_content_bounds(0, bounds, &raster, theme),
+            Some(bounds)
+        );
+    }
+    assert_eq!(doc.content_bounds(1), None);
+}
+
+#[test]
+fn content_bounds_leave_edge_images_and_nonpaper_fills_whole() {
+    let full = PageRect {
+        x: 0.0,
+        y: 0.0,
+        width: 200.0,
+        height: 300.0,
+    };
+    for content in [
+        "0.995 g 0 0 200 300 re f",
+        "q 160 0 0 200 0 40 cm /Picture Do Q",
+        "q 200 0 0 300 0 0 cm /Picture Do Q",
+        "0 g 30 140 20 10 re f\nq 0 0 200 300 re 20 20 160 260 re W* n 1 g 0 0 200 300 re f Q",
+    ] {
+        let doc = margin_pdf(
+            content,
+            "/Resources << /XObject << /Picture 5 0 R >> >>",
+            &[
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 4 >>\nstream\n80>\nendstream",
+            ],
+        );
+        assert_eq!(doc.content_bounds(0), Some(full), "{content}");
+    }
+}
+
+#[test]
+fn content_bounds_use_rotated_crop_coordinates_and_include_strokes() {
+    let doc = margin_pdf(
+        "1 g 20 40 160 220 re f\n0 G 2 w 40 70 m 150 200 l S\n0 g 90 160 10 10 re f",
+        "/CropBox [20 40 180 260] /Rotate 90",
+        &[],
+    );
+    let bounds = doc.content_bounds(0).unwrap();
+    assert!(bounds.x > 0.0 && bounds.x < 30.0);
+    assert!(bounds.y > 0.0 && bounds.y < 20.0);
+    assert!(bounds.x + bounds.width > 160.0 && bounds.x + bounds.width < 220.0);
+    assert!(bounds.y + bounds.height > 130.0 && bounds.y + bounds.height < 160.0);
+    let raster = doc.render(0, 480, Theme::Light).unwrap();
+    assert_eq!(
+        doc.checked_content_bounds(0, bounds, &raster, Theme::Light),
+        Some(bounds)
+    );
+    let too_small = PageRect {
+        x: 130.0,
+        y: 75.0,
+        width: 10.0,
+        height: 10.0,
+    };
+    assert_eq!(
+        doc.checked_content_bounds(0, too_small, &raster, Theme::Light),
+        Some(PageRect {
+            x: 0.0,
+            y: 0.0,
+            width: 220.0,
+            height: 160.0
+        }),
+    );
+}
+
+#[test]
+fn pdf_bounds_can_run_on_an_independent_worker() {
+    let doc = margin_pdf("0 g 90 130 10 10 re f", "", &[]);
+    std::thread::scope(|scope| {
+        let result = scope.spawn(|| doc.content_bounds(0));
+        let raster = doc.render(0, 200, Theme::Light).unwrap();
+        assert_eq!(raster.width, 200);
+        assert!(result.join().unwrap().unwrap().width < 200.0);
+    });
 }

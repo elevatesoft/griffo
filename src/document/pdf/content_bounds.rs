@@ -1,0 +1,378 @@
+use super::{FixedPdf, Theme, readable_contents};
+use crate::document::{PageRect, Raster};
+use hayro::{
+    hayro_interpret::{
+        BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+        InterpreterCache, InterpreterSettings, InterpreterWarning, Paint, SoftMask, StrokeProps,
+        font::{Glyph, GlyphRun},
+        interpret_page,
+        util::{RectExt, TransformExt},
+    },
+    hayro_syntax::{
+        object::{Array, Dict, Rect as PdfRect},
+        page::Page,
+    },
+    kurbo::{Affine, BezPath, Join, PathEl, Rect, Shape},
+};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+impl FixedPdf {
+    pub fn content_bounds(&self, index: usize) -> Option<PageRect> {
+        let page = self.pages.get(index)?;
+        let full = Rect::new(0.0, 0.0, page.width, page.height);
+        let source = &self.pdf.pages()[index];
+        if self.failed_geometry.binary_search(&index).is_ok() || !readable_contents(source) {
+            return Some(page_rect(full));
+        }
+        Some(page_rect(measure(source, full)))
+    }
+
+    pub fn checked_content_bounds(
+        &self,
+        index: usize,
+        proposed: PageRect,
+        raster: &Raster,
+        theme: Theme,
+    ) -> Option<PageRect> {
+        let page = self.pages.get(index)?;
+        let full = PageRect {
+            x: 0.0,
+            y: 0.0,
+            width: page.width,
+            height: page.height,
+        };
+        if proposed == full {
+            return Some(full);
+        }
+        let [x0, y0, x1, y1] = [
+            proposed.x,
+            proposed.y,
+            proposed.x + proposed.width,
+            proposed.y + proposed.height,
+        ];
+        if ![x0, y0, x1, y1].into_iter().all(f64::is_finite)
+            || x0 < 0.0
+            || y0 < 0.0
+            || x1 > page.width
+            || y1 > page.height
+            || x1 <= x0
+            || y1 <= y0
+            || raster.width == 0
+            || raster.height == 0
+            || raster
+                .width
+                .checked_mul(raster.height)
+                .and_then(|n| n.checked_mul(4))
+                != Some(raster.rgba.len())
+        {
+            return Some(full);
+        }
+        let left = (x0 / page.width * raster.width as f64).ceil() as usize;
+        let right = (x1 / page.width * raster.width as f64).floor() as usize;
+        let top = (y0 / page.height * raster.height as f64).ceil() as usize;
+        let bottom = (y1 / page.height * raster.height as f64).floor() as usize;
+        if left >= right || top >= bottom {
+            return Some(full);
+        }
+        let paper = match theme {
+            Theme::Light => [255, 255, 255, 255],
+            Theme::Dark => [26, 26, 26, 255],
+        };
+        let differs = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().any(|px| *px != paper);
+        let spills = raster
+            .rgba
+            .chunks_exact(raster.width * 4)
+            .enumerate()
+            .any(|(y, row)| {
+                if y < top || y >= bottom {
+                    differs(row)
+                } else {
+                    differs(&row[..left * 4]) || differs(&row[right * 4..])
+                }
+            });
+        Some(if spills { full } else { proposed })
+    }
+}
+
+fn measure(source: &Page<'_>, full: Rect) -> Rect {
+    let transform = source.initial_transform(true).to_kurbo();
+    let mut device = Bounds {
+        page: full,
+        painted: None,
+        clips: Vec::new(),
+        groups: 0,
+        type3: 0,
+        padding: 3.0_f64.max(full.width().max(full.height()) / 128.0),
+        uncertain: false,
+        outlines: HashMap::new(),
+    };
+    if !device.add_annotations(source, transform) {
+        return full;
+    }
+    let uncertainty = Arc::new(AtomicBool::new(false));
+    let found = uncertainty.clone();
+    let cache = InterpreterCache::new();
+    let settings = InterpreterSettings {
+        warning_sink: Arc::new(move |warning| {
+            if !matches!(warning, InterpreterWarning::UnresolvedAnnotationAppearance) {
+                found.store(true, Ordering::Relaxed);
+            }
+        }),
+        ..Default::default()
+    };
+    let mut context = Context::new(transform, full, &cache, source.xref(), settings);
+    interpret_page(source, &mut context, &mut device);
+    if device.uncertain
+        || uncertainty.load(Ordering::Relaxed)
+        || !device.clips.is_empty()
+        || device.groups != 0
+    {
+        return full;
+    }
+    device.painted.unwrap_or(full)
+}
+
+fn page_rect(b: Rect) -> PageRect {
+    PageRect {
+        x: b.x0,
+        y: b.y0,
+        width: b.width(),
+        height: b.height(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Clip {
+    bounds: Rect,
+    covers_page: bool,
+}
+
+struct Bounds {
+    page: Rect,
+    painted: Option<Rect>,
+    clips: Vec<Clip>,
+    groups: usize,
+    type3: usize,
+    padding: f64,
+    uncertain: bool,
+    outlines: HashMap<u128, Option<Rect>>,
+}
+
+#[derive(PartialEq)]
+enum Mark {
+    Path,
+    Segment,
+    Glyph,
+}
+
+impl Bounds {
+    fn add_annotations(&mut self, source: &Page<'_>, transform: Affine) -> bool {
+        let page = source.raw();
+        let Some(entries) = page.get::<Array<'_>>(b"Annots") else {
+            return !page.contains_key(b"Annots");
+        };
+        let mut count = 0;
+        for annotation in entries.filter_iter::<Dict<'_>>() {
+            count += 1;
+            let flags = annotation.get::<u32>(b"F").unwrap_or_default();
+            if flags & (2 | 32) != 0 {
+                continue;
+            }
+            if flags & (8 | 16) != 0 {
+                return false;
+            }
+            let Some(rect) = annotation.get::<PdfRect>(b"Rect") else {
+                return false;
+            };
+            self.add(transform.transform_rect_bbox(rect.to_kurbo()), false);
+        }
+        count == entries.raw_iter().count()
+    }
+
+    fn add(&mut self, extent: Rect, edge_artwork: bool) {
+        if !extent.is_finite() {
+            self.uncertain = true;
+            return;
+        }
+        let clip = self.clips.last().map_or(self.page, |clip| clip.bounds);
+        let visible = extent.intersect(clip);
+        if edge_artwork
+            && visible.area() > 0.0
+            && (visible.x0 <= self.page.x0
+                || visible.y0 <= self.page.y0
+                || visible.x1 >= self.page.x1
+                || visible.y1 >= self.page.y1)
+        {
+            self.painted = Some(self.page);
+            return;
+        }
+        let pad = self.padding;
+        let padded = extent
+            .inflate(pad, pad)
+            .intersect(clip.inflate(pad, pad))
+            .intersect(self.page);
+        if padded.area() > 0.0 {
+            self.painted = Some(self.painted.map_or(padded, |b| b.union(padded)));
+        }
+    }
+
+    fn stroke(&mut self, extent: Rect, transform: Affine, stroke: &StrokeProps, mark: &Mark) {
+        let [a, b, c, d, _, _] = transform.as_coeffs();
+        let magnification = a.hypot(b).max(c.hypot(d));
+        let minimum = if *mark == Mark::Glyph { 0.25 } else { 1.0 };
+        let width = f64::from(stroke.line_width).max(minimum * self.padding / magnification);
+        let miter = if *mark != Mark::Segment && stroke.line_join == Join::Miter {
+            f64::from(stroke.miter_limit)
+        } else {
+            1.0
+        };
+        let distance = width * miter.max(std::f64::consts::SQRT_2) / 2.0;
+        self.add(
+            transform.transform_rect_bbox(extent.inflate(distance, distance)),
+            false,
+        );
+    }
+
+    fn mark(&mut self, extent: Rect, props: &DrawProps<'_>, mode: &DrawMode, mark: Mark) {
+        match mode {
+            DrawMode::Fill(_) => self.add(
+                props.transform.transform_rect_bbox(extent),
+                mark != Mark::Glyph,
+            ),
+            DrawMode::Stroke(stroke) => self.stroke(extent, props.transform, stroke, &mark),
+            DrawMode::FillAndStroke(_, stroke) => {
+                self.add(
+                    props.transform.transform_rect_bbox(extent),
+                    mark != Mark::Glyph,
+                );
+                self.stroke(extent, props.transform, stroke, &mark);
+            }
+            DrawMode::Invisible => {}
+        }
+    }
+
+    fn clip(&mut self, rect: Rect, rectangular: bool) {
+        if !rect.is_finite() {
+            self.uncertain = true;
+        }
+        let current = self.clips.last().copied().unwrap_or(Clip {
+            bounds: self.page,
+            covers_page: true,
+        });
+        self.clips.push(Clip {
+            bounds: current.bounds.intersect(rect),
+            covers_page: rectangular && current.covers_page && rect.contains_rect(self.page),
+        });
+    }
+}
+
+impl<'a> Device<'a> for Bounds {
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
+        if !path.is_empty() {
+            let shape = if matches!(path.elements(), [PathEl::MoveTo(_), PathEl::LineTo(_)]) {
+                Mark::Segment
+            } else {
+                Mark::Path
+            };
+            self.mark(path.control_box(), &props, mode, shape);
+        }
+    }
+
+    fn draw_rect(&mut self, rect: &Rect, props: DrawProps<'a>, mode: &DrawMode) {
+        let [a, b, c, d, _, _] = props.transform.as_coeffs();
+        let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+        if matches!(mode, DrawMode::Fill(_))
+            && self.groups == 0
+            && self.type3 == 0
+            && self.clips.last().is_none_or(|clip| clip.covers_page)
+            && props.soft_mask.is_none()
+            && props.blend_mode == BlendMode::Normal
+            && axis_aligned
+            && props
+                .transform
+                .transform_rect_bbox(*rect)
+                .contains_rect(self.page)
+            && matches!(&props.paint, Paint::Color(color) if color.to_rgba().components() == [1.0; 4])
+        {
+            return;
+        }
+        self.mark(*rect, &props, mode, Mark::Path);
+    }
+
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        let extent = Rect::new(
+            0.0,
+            0.0,
+            f64::from(image.width()),
+            f64::from(image.height()),
+        );
+        self.add(props.transform.transform_rect_bbox(extent), true);
+    }
+
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        if matches!(mode, DrawMode::Invisible) {
+            return;
+        }
+        for glyph in run.glyphs() {
+            match &**glyph {
+                Glyph::Outline(outline) => {
+                    let key = outline.identifier().glyph_key();
+                    let local = *self.outlines.entry(key).or_insert_with(|| {
+                        let path = outline.outline();
+                        (!path.is_empty()).then(|| path.bounding_box())
+                    });
+                    if let Some(local) = local {
+                        self.mark(
+                            glyph.transform().transform_rect_bbox(local),
+                            &props,
+                            mode,
+                            Mark::Glyph,
+                        );
+                    }
+                }
+                Glyph::Type3(outline) => {
+                    self.type3 += 1;
+                    outline.interpret(self, props.transform, glyph.transform(), &props.paint);
+                    self.type3 -= 1;
+                }
+            }
+        }
+    }
+
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        self.clip(clip.path.control_box(), false);
+    }
+
+    fn push_clip_rect(&mut self, rect: &Rect) {
+        self.clip(*rect, true);
+    }
+
+    fn pop_clip(&mut self) {
+        self.uncertain |= self.clips.pop().is_none();
+    }
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+        self.groups += 1;
+    }
+
+    fn pop_transparency_group(&mut self) {
+        if let Some(depth) = self.groups.checked_sub(1) {
+            self.groups = depth;
+        } else {
+            self.uncertain = true;
+        }
+    }
+}

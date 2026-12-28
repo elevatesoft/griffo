@@ -10,6 +10,8 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod apple;
+#[allow(dead_code, reason = "the screen-only trim interface lands separately")]
+mod content_bounds;
 mod search;
 
 use hayro::{
@@ -46,7 +48,7 @@ pub(crate) struct FixedPdf {
     pages: Vec<Page>,
     failed_geometry: Vec<usize>,
     #[cfg(target_os = "macos")]
-    outline: std::cell::OnceCell<Vec<OutlineEntry>>,
+    outline: std::sync::OnceLock<Vec<OutlineEntry>>,
 }
 
 impl FixedPdf {
