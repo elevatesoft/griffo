@@ -67,6 +67,7 @@ struct TextState {
     prefs: Cell<Prefs>,
     find: RefCell<Option<Find>>,
     pinned: Cell<Option<(usize, f64)>>,
+    revealing: Cell<bool>,
     scrolled: Cell<Option<fn()>>,
     open: fn(PathBuf),
 }
@@ -149,7 +150,8 @@ define_class!(
 
         #[unsafe(method(clipDidScroll:))]
         fn clip_changed(&self, _: &NSNotification) {
-            if let Some(scrolled) = self.ivars().scrolled.get() {
+            if !self.ivars().revealing.get()
+                && let Some(scrolled) = self.ivars().scrolled.get() {
                 scrolled();
             }
         }
@@ -456,6 +458,7 @@ impl FlowView {
                     prefs: Cell::new(prefs),
                     find: RefCell::new(None),
                     pinned: Cell::new(None),
+                    revealing: Cell::new(false),
                     scrolled: Cell::new(None),
                     open,
                 })),
@@ -621,7 +624,11 @@ impl FlowView {
     pub(crate) fn current_heading(&self) -> Option<usize> {
         let state = self.text.ivars();
         if let Some((index, y)) = state.pinned.get() {
-            if (self.text.visibleRect().origin.y - y).abs() < 1.0 {
+            if self
+                .text
+                .enclosingScrollView()
+                .is_some_and(|scroll| (scroll.contentView().bounds().origin.y - y).abs() < 1.0)
+            {
                 return Some(index);
             }
             state.pinned.set(None);
@@ -661,9 +668,11 @@ impl FlowView {
         let mut bounds = clip.bounds();
         bounds.origin.y = self.text.textContainerOrigin().y + line.origin.y - 20.0;
         let target = clip.constrainBoundsRect(bounds).origin;
-        state.pinned.set(Some((heading, target.y)));
+        state.revealing.set(true);
         clip.scrollToPoint(target);
         scroll.reflectScrolledClipView(&clip);
+        state.pinned.set(Some((heading, clip.bounds().origin.y)));
+        state.revealing.set(false);
     }
 
     pub(crate) fn start_find(&self, query: Option<&str>) {
