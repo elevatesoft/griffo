@@ -12,6 +12,7 @@ mod worker;
 
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     fs::File,
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -415,8 +416,15 @@ fn go_to(slot: usize) {
         }
     });
 }
-fn delete_selected() {
-    with_app(App::delete_selected);
+fn delete_pages(slots: &BTreeSet<usize>) {
+    with_app(|app| app.delete_pages(slots));
+}
+fn page_item(index: usize) {
+    with_app(|app| {
+        if let Some(sidebar) = app.parts().sidebar {
+            sidebar.ivars().pages.press_item(index);
+        }
+    });
 }
 fn set_appearance(appearance: Appearance) {
     prefs::update(|prefs| prefs.appearance = appearance);
@@ -575,15 +583,14 @@ impl App {
         sidebar.set_current(current);
     }
 
-    fn delete_selected(&self) {
+    fn delete_pages(&self, selected: &BTreeSet<usize>) {
         if !PAGE_DELETION {
             return;
         }
         let parts = self.parts();
-        let (Some(canvas), Some(sidebar)) = (parts.canvas, parts.sidebar) else {
+        let Some(canvas) = parts.canvas else {
             return;
         };
-        let selected = sidebar.ivars().pages.selected();
         let pages = canvas.pages();
         if selected.is_empty() || self.ivars().reader.borrow().busy_saving() {
             return;
@@ -600,7 +607,7 @@ impl App {
             .reader
             .borrow_mut()
             .edits
-            .delete(pages, &selected);
+            .delete(pages, selected);
         let Some(kept) = kept else {
             NSBeep();
             return;

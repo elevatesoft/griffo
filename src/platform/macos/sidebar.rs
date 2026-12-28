@@ -12,16 +12,16 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSBezierPath, NSCompositingOperation, NSDeleteFunctionKey, NSDownArrowFunctionKey, NSEvent,
-    NSEventModifierFlags, NSImage, NSLineBreakMode, NSRectFill, NSResponder, NSScrollView,
-    NSScrollerStyle, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions, NSUpArrowFunctionKey,
-    NSView, NSViewBoundsDidChangeNotification,
+    NSEventModifierFlags, NSImage, NSLineBreakMode, NSMenu, NSMenuItem, NSRectFill, NSResponder,
+    NSScrollView, NSScrollerStyle, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions,
+    NSUpArrowFunctionKey, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSArray, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, ns_string,
+    NSArray, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
 
 use crate::{
-    colors::{ink, paper},
+    colors::{Rgb, ink, paper},
     document::{OutlineEntry, Page, Raster, Theme},
     outline::{Outline, Row},
 };
@@ -35,8 +35,8 @@ use super::{
     },
     layout::rect,
     paper::{
-        SIDEBAR, STRIP, Text, Weight, color, grey, hairline, label, secondary, styled, text_width,
-        theme,
+        SIDEBAR, STRIP, Text, Weight, color, grey, hairline, icon, label, secondary, styled,
+        text_width, theme,
     },
     prefs,
     worker::RenderKey,
@@ -47,6 +47,8 @@ const THUMB_X: f64 = 44.0;
 const GAP: f64 = 39.0;
 const FOOTER: f64 = 72.0;
 const THUMB_CACHE: usize = 48;
+const DELETE: f64 = 20.0;
+const DELETE_GAP: f64 = 5.0;
 
 struct Thumb {
     key: RenderKey,
@@ -61,6 +63,10 @@ pub(super) struct PagesState {
     anchor: usize,
     cache: VecDeque<Thumb>,
     unreadable: HashSet<usize>,
+    hovered: Option<usize>,
+    pressed: Option<bool>,
+    menu: BTreeSet<usize>,
+    tracking: RefCell<Option<Retained<NSTrackingArea>>>,
     items: Items,
 }
 
@@ -89,7 +95,7 @@ define_class!(
         #[unsafe(method_id(accessibilityChildren))]
         fn accessibility_children(&self) -> Option<Retained<NSArray<Item>>> {
             let s = self.ivars().borrow();
-            let items = s
+            let mut items = s
                 .tops
                 .iter()
                 .enumerate()
@@ -103,7 +109,19 @@ define_class!(
                     Entry { name, frame, current: slot == s.current }
                 })
                 .collect::<Vec<_>>();
-            Some(list_items(&s.items, self, &items, super::go_to))
+            for slot in s.icons() {
+                let targets = s.targets(slot);
+                items.push(Entry {
+                    name: if targets.len() == 1 {
+                        format!("Delete page {}", slot + 1)
+                    } else {
+                        format!("Delete {} pages", targets.len())
+                    },
+                    frame: s.icon(slot),
+                    current: false,
+                });
+            }
+            Some(list_items(&s.items, self, &items, super::page_item))
         }
 
         #[unsafe(method(acceptsFirstResponder))]
@@ -122,12 +140,72 @@ define_class!(
         }
 
         #[unsafe(method(clipDidScroll:))]
-        fn clip_did_scroll(&self, _: &NSNotification) { super::pump(); }
+        fn clip_did_scroll(&self, _: &NSNotification) {
+            self.follow_pointer();
+            super::pump();
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking(&self) {
+            unsafe { objc2::msg_send![super(self), updateTrackingAreas] }
+            track(
+                self,
+                &self.ivars().borrow().tracking,
+                NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::MouseEnteredAndExited,
+            );
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.hover(Some(self.convertPoint_fromView(event.locationInWindow(), None)));
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _: &NSEvent) { self.hover(None); }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            let at = self.convertPoint_fromView(event.locationInWindow(), None);
+            let mut s = self.ivars().borrow_mut();
+            if s.pressed.is_some() {
+                s.pressed = Some(s.on_icon(at));
+                drop(s);
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _: &NSEvent) {
+            let mut s = self.ivars().borrow_mut();
+            let inside = s.pressed.take() == Some(true);
+            let targets = s.hovered.filter(|_| inside).map(|slot| s.targets(slot));
+            drop(s);
+            self.setNeedsDisplay(true);
+            if let Some(targets) = targets { super::delete_pages(&targets); }
+        }
+
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
+            let at = self.convertPoint_fromView(event.locationInWindow(), None);
+            self.menu(at)
+        }
+
+        #[unsafe(method(deleteFromMenu:))]
+        fn delete_from_menu(&self, _: Option<&AnyObject>) {
+            let targets = std::mem::take(&mut self.ivars().borrow_mut().menu);
+            super::delete_pages(&targets);
+        }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             if let Some(window) = self.window() { window.makeFirstResponder(Some(self)); }
             let at = self.convertPoint_fromView(event.locationInWindow(), None);
+            self.hover(Some(at));
+            if self.ivars().borrow().on_icon(at) {
+                self.ivars().borrow_mut().pressed = Some(true);
+                self.setNeedsDisplay(true);
+                return;
+            }
             self.press(at, event.modifierFlags());
         }
 
@@ -157,6 +235,10 @@ impl Pages {
             anchor: 0,
             cache: VecDeque::new(),
             unreadable: HashSet::new(),
+            hovered: None,
+            pressed: None,
+            menu: BTreeSet::new(),
+            tracking: RefCell::default(),
             items: Items::default(),
         };
         let this = mtm.alloc::<Self>().set_ivars(RefCell::new(state));
@@ -181,8 +263,10 @@ impl Pages {
         s.pages = pages;
         s.tops = tops;
         s.selected.clear();
+        s.hovered = None;
         drop(s);
         self.setFrameSize(NSSize::new(SIDEBAR - 1.0, y));
+        self.follow_pointer();
         self.setNeedsDisplay(true);
     }
 
@@ -239,8 +323,67 @@ impl Pages {
         self.setNeedsDisplay(true);
     }
 
-    pub fn selected(&self) -> BTreeSet<usize> {
-        self.ivars().borrow().selected.clone()
+    fn hover(&self, at: Option<NSPoint>) {
+        let mut s = self.ivars().borrow_mut();
+        let slot = at.and_then(|at| s.slot_at(at));
+        if s.pressed.is_none() && s.hovered != slot {
+            s.hovered = slot;
+            drop(s);
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    fn follow_pointer(&self) {
+        let Some(window) = self.window() else { return };
+        let at = self.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+        let shown = self.visibleRect();
+        let inside = window.isKeyWindow()
+            && at.x >= shown.origin.x
+            && at.x < shown.origin.x + shown.size.width
+            && at.y >= shown.origin.y
+            && at.y < shown.origin.y + shown.size.height;
+        self.hover(inside.then_some(at));
+    }
+
+    fn menu(&self, at: NSPoint) -> Option<Retained<NSMenu>> {
+        let mut s = self.ivars().borrow_mut();
+        let slot = s.slot_at(at)?;
+        let targets = s.targets(slot);
+        if !s.can_delete(&targets) {
+            return None;
+        }
+        let title = if targets.len() == 1 {
+            "Delete Page".into()
+        } else {
+            format!("Delete {} Pages", targets.len())
+        };
+        s.menu = targets;
+        drop(s);
+        let menu = NSMenu::new(self.mtm());
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                self.mtm().alloc(),
+                &NSString::from_str(&title),
+                Some(sel!(deleteFromMenu:)),
+                ns_string!(""),
+            )
+        };
+        unsafe { item.setTarget(Some(self)) };
+        menu.addItem(&item);
+        Some(menu)
+    }
+
+    pub fn press_item(&self, index: usize) {
+        let s = self.ivars().borrow();
+        let count = s.pages.len();
+        if index < count {
+            drop(s);
+            super::go_to(index);
+        } else if let Some(&slot) = s.icons().get(index - count) {
+            let targets = s.targets(slot);
+            drop(s);
+            super::delete_pages(&targets);
+        }
     }
 
     fn set_current(&self, slot: usize) {
@@ -264,13 +407,7 @@ impl Pages {
 
     fn press(&self, at: NSPoint, modifiers: NSEventModifierFlags) {
         let mut s = self.ivars().borrow_mut();
-        let hit = s.tops.iter().position(|(top, height)| {
-            at.y >= top - 8.0
-                && at.y < top + height + 25.0
-                && at.x >= THUMB_X - 8.0
-                && at.x < THUMB_X + THUMB + 8.0
-        });
-        let Some(slot) = hit else {
+        let Some(slot) = s.slot_at(at) else {
             s.selected.clear();
             drop(s);
             self.setNeedsDisplay(true);
@@ -324,7 +461,10 @@ impl Pages {
         match character as u32 {
             NSUpArrowFunctionKey => go(current.saturating_sub(1)),
             NSDownArrowFunctionKey => go((current + 1).min(count.saturating_sub(1))),
-            0x7F | 0x08 | NSDeleteFunctionKey => super::delete_selected(),
+            0x7F | 0x08 | NSDeleteFunctionKey => {
+                let selected = self.ivars().borrow().selected.clone();
+                super::delete_pages(&selected);
+            }
             0x1B => {
                 self.ivars().borrow_mut().selected.clear();
                 self.setNeedsDisplay(true);
@@ -399,6 +539,12 @@ impl Pages {
             } else {
                 (Weight::Regular, secondary(theme))
             };
+            let deletes = s.hovered == Some(slot) && s.can_delete(&s.targets(slot));
+            let shift = if deletes {
+                (DELETE_GAP + DELETE) / 2.0
+            } else {
+                0.0
+            };
             styled(
                 &(slot + 1).to_string(),
                 11.0,
@@ -408,9 +554,86 @@ impl Pages {
                 NSTextAlignment::Center,
                 NSLineBreakMode::ByClipping,
             )
-            .draw_in(rect(THUMB_X, top + height + 5.0, THUMB, 16.0));
+            .draw_in(rect(THUMB_X - shift, top + height + 5.0, THUMB, 16.0));
+            if deletes {
+                let tint = if s.pressed == Some(true) {
+                    secondary(theme)
+                } else {
+                    icon(theme)
+                };
+                draw_trash(s.icon(slot), tint);
+            }
         }
     }
+}
+
+impl PagesState {
+    fn slot_at(&self, at: NSPoint) -> Option<usize> {
+        self.tops.iter().position(|(top, height)| {
+            at.y >= top - 8.0
+                && at.y < top + height + 25.0
+                && at.x >= THUMB_X - 8.0
+                && at.x < THUMB_X + THUMB + 8.0
+        })
+    }
+
+    fn targets(&self, slot: usize) -> BTreeSet<usize> {
+        if self.selected.contains(&slot) {
+            self.selected.clone()
+        } else {
+            BTreeSet::from([slot])
+        }
+    }
+
+    fn can_delete(&self, targets: &BTreeSet<usize>) -> bool {
+        super::PAGE_DELETION && self.unreadable.is_empty() && targets.len() < self.pages.len()
+    }
+
+    fn icon(&self, slot: usize) -> NSRect {
+        let (top, height) = self.tops[slot];
+        let number = text_width(&(slot + 1).to_string(), 11.0, Weight::Semibold).ceil();
+        let middle = THUMB_X + THUMB / 2.0;
+        let left = middle - (number + DELETE_GAP + DELETE) / 2.0 + number + DELETE_GAP;
+        rect(left.round(), top + height + 3.0, DELETE, DELETE)
+    }
+
+    fn on_icon(&self, at: NSPoint) -> bool {
+        self.hovered.is_some_and(|slot| {
+            let icon = self.icon(slot);
+            self.can_delete(&self.targets(slot))
+                && at.x >= icon.origin.x - 4.0
+                && at.x < icon.origin.x + DELETE + 4.0
+                && at.y >= icon.origin.y - 4.0
+                && at.y < icon.origin.y + DELETE + 4.0
+        })
+    }
+
+    fn icons(&self) -> Vec<usize> {
+        let mut slots = vec![self.current];
+        slots.extend(self.hovered.filter(|&slot| slot != self.current));
+        slots.retain(|&slot| slot < self.pages.len() && self.can_delete(&self.targets(slot)));
+        slots
+    }
+}
+
+fn draw_trash(frame: NSRect, tint: Rgb) {
+    let at = |x: f64, y: f64| NSPoint::new(frame.origin.x + x, frame.origin.y + y);
+    let path = NSBezierPath::bezierPath();
+    for line in [
+        &[(3.0, 4.5), (13.0, 4.5)][..],
+        &[(6.0, 4.5), (6.0, 2.5), (10.0, 2.5), (10.0, 4.5)],
+        &[(4.25, 4.5), (4.75, 13.5), (11.25, 13.5), (11.75, 4.5)],
+        &[(6.75, 7.0), (6.75, 11.0)],
+        &[(9.25, 7.0), (9.25, 11.0)],
+    ] {
+        path.moveToPoint(at(line[0].0, line[0].1));
+        for &(x, y) in &line[1..] {
+            path.lineToPoint(at(x, y));
+        }
+    }
+    color(tint).set();
+    path.setLineWidth(1.0);
+    path.stroke();
 }
 
 struct Placed {
