@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     ops::Range,
     path::PathBuf,
     ptr,
@@ -14,7 +14,7 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSBitmapImageRep, NSClipView, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace,
+    NSBezierPath, NSBitmapImageRep, NSClipView, NSCompositingOperation, NSDeviceRGBColorSpace,
     NSDownArrowFunctionKey, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
     NSEndFunctionKey, NSEvent, NSEventModifierFlags, NSHomeFunctionKey, NSImage, NSImageCacheMode,
     NSLeftArrowFunctionKey, NSMenuItem, NSMenuItemValidation, NSPageDownFunctionKey,
@@ -26,11 +26,16 @@ use objc2_foundation::{
     NSURL,
 };
 
-use crate::document::{Glyph, Page, Raster, Theme, raster_bytes};
+use crate::{
+    colors::{Rgb, ink, paper},
+    document::{Glyph, Page, PageRect, Raster, SearchHit, Theme, raster_bytes},
+    find::Find,
+};
 
 use super::{
     layout::{Layout, rect},
-    paper::{Notice, gray, theme},
+    paper::{Notice, Weight, color, hairline, label, secondary, theme},
+    prefs,
     worker::{RenderKey, Request},
 };
 
@@ -40,6 +45,7 @@ static CI_DRAW_REPORTED: Once = Once::new();
 
 struct Bitmap {
     key: RenderKey,
+    rep: Retained<NSBitmapImageRep>,
     image: Retained<NSImage>,
     bytes: usize,
     ci_fixture: bool,
@@ -56,10 +62,11 @@ pub(super) struct CanvasState {
     layout: Layout,
     cache: VecDeque<Bitmap>,
     bytes: usize,
-    failed: VecDeque<RenderKey>,
+    unreadable: HashSet<usize>,
     text: Option<(usize, Vec<Glyph>)>,
     selection: Option<Selection>,
     notice: Option<Notice>,
+    find: Option<Find>,
 }
 
 define_class!(
@@ -94,15 +101,13 @@ define_class!(
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             unsafe { objc2::msg_send![super(self), viewDidChangeEffectiveAppearance] }
-            if let Some(notice) = &self.ivars().borrow().notice {
-                notice.tint(theme(self));
-            }
             self.setNeedsDisplay(true);
         }
 
         #[unsafe(method(clipDidScroll:))]
         fn clip_did_scroll(&self, _: &NSNotification) {
             self.setNeedsDisplayInRect(self.visibleRect());
+            super::scrolled();
             super::pump();
         }
 
@@ -186,10 +191,11 @@ impl Canvas {
             pages,
             cache: VecDeque::new(),
             bytes: 0,
-            failed: VecDeque::new(),
+            unreadable: HashSet::new(),
             text: None,
             selection: None,
             notice: None,
+            find: None,
         };
         let this = mtm.alloc::<Self>().set_ivars(RefCell::new(state));
         let view: Retained<Self> = unsafe {
@@ -280,8 +286,179 @@ impl Canvas {
     }
 
     pub fn set_notice(&self, notice: Notice) {
-        notice.tint(theme(self));
         self.ivars().borrow_mut().notice = Some(notice);
+    }
+
+    pub fn page_indices(&self) -> Vec<usize> {
+        self.ivars()
+            .borrow()
+            .pages
+            .iter()
+            .map(|page| page.index)
+            .collect()
+    }
+
+    pub fn pages(&self) -> Vec<Page> {
+        self.ivars().borrow().pages.clone()
+    }
+
+    pub fn has_unreadable(&self) -> bool {
+        !self.ivars().borrow().unreadable.is_empty()
+    }
+
+    pub fn current(&self) -> usize {
+        let visible = self.visibleRect();
+        let y = visible.origin.y + visible.size.height * 0.3;
+        self.ivars()
+            .borrow()
+            .layout
+            .anchor(y)
+            .map_or(0, |(slot, _)| slot)
+    }
+
+    pub fn place(&self) -> (usize, f64) {
+        let y = self.visibleRect().origin.y;
+        self.ivars().borrow().layout.anchor(y).unwrap_or((0, 0.0))
+    }
+
+    pub fn go_to(&self, slot: usize, fraction: f64) {
+        let s = self.ivars().borrow();
+        if slot >= s.layout.len() {
+            return;
+        }
+        let frame = s.layout.frame(slot);
+        drop(s);
+        let x = self.visibleRect().origin.x;
+        self.scrollPoint(NSPoint::new(
+            x,
+            (frame.origin.y + frame.size.height * fraction).ceil(),
+        ));
+    }
+
+    pub fn set_pages(&self, pages: Vec<Page>) {
+        let (slot, fraction) = self.place();
+        let mut s = self.ivars().borrow_mut();
+        let here = s.pages.get(slot).map_or(0, |page| page.index);
+        let kept = pages.iter().position(|page| page.index == here);
+        let slot = kept
+            .or_else(|| pages.iter().position(|page| page.index > here))
+            .unwrap_or(pages.len().saturating_sub(1));
+        let width = s.layout.width;
+        s.layout = Layout::new(&pages, width);
+        s.pages = pages;
+        s.selection = None;
+        let height = s.layout.height;
+        drop(s);
+        let visible = self
+            .enclosingScrollView()
+            .map_or(0.0, |scroll| scroll.bounds().size.height);
+        self.setFrameSize(NSSize::new(width, height.max(visible)));
+        self.go_to(slot, if kept.is_some() { fraction } else { 0.0 });
+        self.setNeedsDisplay(true);
+    }
+
+    pub fn ready(&self) -> bool {
+        let (width, theme, _) = self.render_target();
+        let s = self.ivars().borrow();
+        s.layout.visible(self.visibleRect()).all(|slot| {
+            let page = s.layout.page(slot).index;
+            s.unreadable.contains(&page)
+                || s.cache
+                    .iter()
+                    .any(|b| b.key == RenderKey { page, width, theme })
+        })
+    }
+
+    pub fn start_find(&self, token: u64, query: Option<String>) {
+        let pages = self.page_indices();
+        let from = self.current();
+        self.ivars().borrow_mut().find = query.map(|query| Find::new(token, query, &pages, from));
+        self.setNeedsDisplay(true);
+    }
+
+    pub fn find_request(&self) -> Option<Request> {
+        let s = self.ivars().borrow();
+        let find = s.find.as_ref()?;
+        find.next_page()
+            .map(|page| Request::SearchPage(find.token, page, find.query.clone()))
+    }
+
+    pub fn found(&self, token: u64, page: usize, hits: Vec<SearchHit>) {
+        let mut s = self.ivars().borrow_mut();
+        let first = s
+            .find
+            .as_mut()
+            .is_some_and(|find| find.token == token && find.receive(page, hits));
+        drop(s);
+        if first {
+            self.show_match();
+        }
+        self.setNeedsDisplay(true);
+    }
+
+    pub fn step_find(&self, forward: bool) {
+        let pages = self.page_indices();
+        if let Some(find) = &mut self.ivars().borrow_mut().find {
+            find.step(forward, &pages);
+        }
+        self.show_match();
+        self.setNeedsDisplay(true);
+    }
+
+    pub fn query(&self) -> Option<String> {
+        self.ivars()
+            .borrow()
+            .find
+            .as_ref()
+            .map(|find| find.query.clone())
+    }
+
+    pub fn find_status(&self) -> Option<String> {
+        let pages = self.page_indices();
+        let s = self.ivars().borrow();
+        let find = s.find.as_ref()?;
+        let (position, total) = find.position(&pages);
+        Some(if find.query.trim().is_empty() {
+            String::new()
+        } else if !find.done() {
+            "Searching".into()
+        } else if total == 0 {
+            "Not found".into()
+        } else {
+            format!("{position} of {total}")
+        })
+    }
+
+    fn show_match(&self) {
+        let s = self.ivars().borrow();
+        let Some(find) = &s.find else { return };
+        let (Some((page, _)), Some(hit)) = (find.current, find.current_hit()) else {
+            return;
+        };
+        let (Some(slot), Some(first)) = (
+            s.pages.iter().position(|p| p.index == page),
+            hit.rects.first(),
+        ) else {
+            return;
+        };
+        let at = view_rect(&s.layout, slot, first);
+        drop(s);
+        let visible = self.visibleRect();
+        let inside = at.origin.y >= visible.origin.y + 24.0
+            && at.origin.y + at.size.height <= visible.origin.y + visible.size.height - 24.0
+            && at.origin.x >= visible.origin.x
+            && at.origin.x + at.size.width <= visible.origin.x + visible.size.width;
+        if !inside {
+            let x = if self.bounds().size.width > visible.size.width + 1.0 {
+                at.origin.x - visible.size.width / 3.0
+            } else {
+                visible.origin.x
+            };
+            self.scrollPoint(NSPoint::new(
+                x.max(0.0),
+                at.origin.y - visible.size.height / 3.0,
+            ));
+        }
     }
 
     fn render_target(&self) -> (u32, Theme, Range<usize>) {
@@ -317,7 +494,7 @@ impl Canvas {
                 width,
                 theme,
             };
-            (!s.cache.iter().any(|bitmap| bitmap.key == key) && !s.failed.contains(&key))
+            (!s.cache.iter().any(|bitmap| bitmap.key == key) && !s.unreadable.contains(&key.page))
                 .then_some(Request::Render(key))
         })
     }
@@ -345,9 +522,11 @@ impl Canvas {
                 raster.rgba.get(center..center + 4),
                 Some([r, g, b, 255]) if *r >= 200 && *g <= 40 && *b >= 200
             );
-        let Some(image) = bitmap_image(raster) else {
+        let size = NSSize::new(raster.width as f64, raster.height as f64);
+        let Some(rep) = bitmap_rep(raster) else {
             return false;
         };
+        let image = rep_image(&rep, size);
         while s.bytes + bytes > CACHE_BYTES {
             let Some(index) = s
                 .cache
@@ -362,6 +541,7 @@ impl Canvas {
         s.bytes += bytes;
         s.cache.push_back(Bitmap {
             key,
+            rep,
             image,
             bytes,
             ci_fixture,
@@ -371,14 +551,9 @@ impl Canvas {
         true
     }
 
-    pub fn render_failed(&self, key: RenderKey) -> bool {
-        let mut s = self.ivars().borrow_mut();
-        let first = s.failed.is_empty();
-        if s.failed.len() == 16 {
-            s.failed.pop_front();
-        }
-        s.failed.push_back(key);
-        first
+    pub fn mark_unreadable(&self, page: usize) {
+        self.ivars().borrow_mut().unreadable.insert(page);
+        self.setNeedsDisplay(true);
     }
 
     pub fn text(&self, page: usize, glyphs: Vec<Glyph>) {
@@ -388,16 +563,17 @@ impl Canvas {
 
     fn paint(&self, dirty: NSRect) {
         let (width, theme, _) = self.render_target();
-        if self.ivars().borrow().pages.is_empty() {
-            gray(theme, 0xFF, 0x1A).set();
-            NSRectFill(dirty);
-            return;
-        }
-        NSColor::whiteColor().set();
+        color(paper(theme)).set();
         NSRectFill(dirty);
         let mut s = self.ivars().borrow_mut();
+        if let Some(notice) = &s.notice {
+            let size = self.bounds().size;
+            notice.paint(size.width, size.height, theme);
+        }
+        let marks = prefs::marks(theme);
         for slot in s.layout.visible(dirty) {
             let page = s.layout.page(slot).index;
+            let frame = s.layout.frame(slot);
             let key = RenderKey { page, width, theme };
             let index = s
                 .cache
@@ -409,17 +585,54 @@ impl Canvas {
                         .rposition(|bitmap| bitmap.key.page == page && bitmap.key.theme == theme)
                 });
             if let Some(bitmap) = index.and_then(|i| s.cache.remove(i)) {
-                unsafe {
-                    bitmap
-                        .image
-                        .drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                            s.layout.frame(slot),
-                            rect(0.0, 0.0, 0.0, 0.0),
-                            NSCompositingOperation::SourceOver,
-                            1.0,
-                            true,
-                            None,
+                draw_image(&bitmap.image, frame);
+                let recolour = |rects: &[PageRect], back: Rgb, fore: Rgb, outline: bool| {
+                    for rect in rects {
+                        let at = view_rect(&s.layout, slot, rect);
+                        repaint(&bitmap.rep, frame, at, theme, back, fore);
+                        if outline {
+                            color(ink(theme)).set();
+                            let edge = NSBezierPath::bezierPathWithRect(at);
+                            edge.setLineWidth(2.0);
+                            edge.stroke();
+                        }
+                    }
+                };
+                if let Some((selected, range)) = selection_range(&s)
+                    && selected == slot
+                {
+                    let lines = line_rects(s.text.as_ref().unwrap().1[range].iter().map(|glyph| {
+                        PageRect {
+                            x: glyph.x,
+                            y: glyph.y,
+                            width: glyph.width,
+                            height: glyph.height,
+                        }
+                    }));
+                    recolour(&lines, marks.select, marks.select_ink, false);
+                }
+                if let Some(find) = &s.find {
+                    for (index, hit) in find.on_page(page).iter().enumerate() {
+                        if find.current != Some((page, index)) {
+                            recolour(
+                                &line_rects(hit.rects.iter().copied()),
+                                marks.select,
+                                marks.select_ink,
+                                false,
+                            );
+                        }
+                    }
+                    if let Some(hit) = find
+                        .current_hit()
+                        .filter(|_| find.current.unwrap().0 == page)
+                    {
+                        recolour(
+                            &line_rects(hit.rects.iter().copied()),
+                            marks.accent,
+                            paper(theme),
+                            marks.outline_current,
                         );
+                    }
                 }
                 if bitmap.ci_fixture {
                     CI_DRAW_REPORTED.call_once(|| {
@@ -431,29 +644,25 @@ impl Canvas {
                     });
                 }
                 s.cache.push_back(bitmap);
+            } else if s.unreadable.contains(&page) {
+                label(
+                    "This page can’t be read.",
+                    13.0,
+                    Weight::Regular,
+                    secondary(theme),
+                )
+                .draw(
+                    frame.size.width * 0.13,
+                    frame.origin.y + frame.size.width * 0.08,
+                );
             }
             if slot + 1 < s.layout.len() {
-                let frame = s.layout.frame(slot);
-                gray(theme, 0xDA, 0x3D).set();
+                color(hairline(theme)).set();
                 NSRectFill(rect(
                     0.0,
                     frame.origin.y + frame.size.height,
                     frame.size.width,
                     1.0,
-                ));
-            }
-        }
-        if let Some((slot, range)) = selection_range(&s) {
-            let frame = s.layout.frame(slot);
-            let scale = frame.size.width / s.layout.page(slot).width;
-            let glyphs = &s.text.as_ref().unwrap().1;
-            NSColor::colorWithWhite_alpha(0.32, 0.23).set();
-            for glyph in &glyphs[range] {
-                NSRectFill(rect(
-                    glyph.x * scale,
-                    frame.origin.y + glyph.y * scale,
-                    glyph.width * scale,
-                    glyph.height * scale,
                 ));
             }
         }
@@ -536,7 +745,118 @@ fn nearest(glyphs: &[Glyph], point: NSPoint) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-fn bitmap_image(raster: Raster) -> Option<Retained<NSImage>> {
+fn view_rect(layout: &Layout, slot: usize, at: &PageRect) -> NSRect {
+    let frame = layout.frame(slot);
+    let scale = frame.size.width / layout.page(slot).width;
+    rect(
+        at.x * scale - 1.0,
+        frame.origin.y + at.y * scale - 1.0,
+        at.width * scale + 2.0,
+        at.height * scale + 2.0,
+    )
+}
+
+fn line_rects(rects: impl IntoIterator<Item = PageRect>) -> Vec<PageRect> {
+    let mut lines: Vec<PageRect> = Vec::new();
+    for next in rects {
+        if let Some(line) = lines.last_mut() {
+            let top = line.y.max(next.y);
+            let bottom = (line.y + line.height).min(next.y + next.height);
+            let near =
+                next.x + next.width >= line.x && next.x <= line.x + line.width + line.height * 2.0;
+            if near && bottom - top > 0.3 * line.height.min(next.height) {
+                let right = (line.x + line.width).max(next.x + next.width);
+                let bottom = (line.y + line.height).max(next.y + next.height);
+                line.x = line.x.min(next.x);
+                line.y = line.y.min(next.y);
+                line.width = right - line.x;
+                line.height = bottom - line.y;
+                continue;
+            }
+        }
+        lines.push(next);
+    }
+    lines
+}
+
+fn draw_image(image: &NSImage, frame: NSRect) {
+    unsafe {
+        image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+            frame,
+            rect(0.0, 0.0, 0.0, 0.0),
+            NSCompositingOperation::SourceOver,
+            1.0,
+            true,
+            None,
+        );
+    }
+}
+
+fn repaint(rep: &NSBitmapImageRep, frame: NSRect, at: NSRect, theme: Theme, back: Rgb, fore: Rgb) {
+    let (wide, high) = (rep.pixelsWide() as usize, rep.pixelsHigh() as usize);
+    let (sx, sy) = (
+        wide as f64 / frame.size.width,
+        high as f64 / frame.size.height,
+    );
+    let edge = |value: f64, limit: usize| (value.round().max(0.0) as usize).min(limit);
+    let left = edge((at.origin.x - frame.origin.x) * sx, wide);
+    let right = edge((at.origin.x + at.size.width - frame.origin.x) * sx, wide);
+    let top = edge((at.origin.y - frame.origin.y) * sy, high);
+    let bottom = edge((at.origin.y + at.size.height - frame.origin.y) * sy, high);
+    let source = rep.bitmapData();
+    if left >= right || top >= bottom || source.is_null() {
+        return;
+    }
+    let row = rep.bytesPerRow() as usize;
+    let lines = (top..bottom)
+        .map(|y| unsafe {
+            std::slice::from_raw_parts(source.add(y * row + left * 4), (right - left) * 4)
+        })
+        .collect::<Vec<_>>();
+    let light = |pixel: &[u8; 4]| {
+        (54 * usize::from(pixel[0]) + 183 * usize::from(pixel[1]) + 19 * usize::from(pixel[2]))
+            / 256
+    };
+    let mut counts = [0_usize; 256];
+    for pixel in lines.iter().flat_map(|line| line.as_chunks::<4>().0) {
+        counts[light(pixel)] += 1;
+    }
+    let normal = |value: Rgb| light(&[value.0, value.1, value.2, 255]) as f64;
+    let blank = (0..256).max_by_key(|&value| counts[value]).unwrap_or(0) as f64;
+    let reach = (0..256)
+        .filter(|&value| counts[value] > 0)
+        .map(|value| value as f64 - blank)
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .unwrap_or(0.0);
+    let reach = if reach.abs() < 48.0 {
+        normal(ink(theme)) - normal(paper(theme))
+    } else {
+        reach
+    };
+    let mut rgba = Vec::with_capacity((right - left) * (bottom - top) * 4);
+    for pixel in lines.iter().flat_map(|line| line.as_chunks::<4>().0) {
+        let mixed = back.mix(fore, (light(pixel) as f64 - blank) / reach);
+        rgba.extend([mixed.0, mixed.1, mixed.2, 255]);
+    }
+    let raster = Raster {
+        width: right - left,
+        height: bottom - top,
+        rgba,
+    };
+    if let Some(image) = bitmap_image(raster) {
+        draw_image(
+            &image,
+            rect(
+                frame.origin.x + left as f64 / sx,
+                frame.origin.y + top as f64 / sy,
+                (right - left) as f64 / sx,
+                (bottom - top) as f64 / sy,
+            ),
+        );
+    }
+}
+
+fn bitmap_rep(raster: Raster) -> Option<Retained<NSBitmapImageRep>> {
     let (w, h) = (raster.width as isize, raster.height as isize);
     let bitmap = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
@@ -549,10 +869,19 @@ fn bitmap_image(raster: Raster) -> Option<Retained<NSImage>> {
         return None;
     }
     unsafe { ptr::copy_nonoverlapping(raster.rgba.as_ptr(), dst, raster.rgba.len()) }
-    let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w as f64, h as f64));
+    Some(bitmap)
+}
+
+fn rep_image(rep: &NSBitmapImageRep, size: NSSize) -> Retained<NSImage> {
+    let image = NSImage::initWithSize(NSImage::alloc(), size);
     image.setCacheMode(NSImageCacheMode::Never);
-    image.addRepresentation(&bitmap);
-    Some(image)
+    image.addRepresentation(rep);
+    image
+}
+
+pub(super) fn bitmap_image(raster: Raster) -> Option<Retained<NSImage>> {
+    let size = NSSize::new(raster.width as f64, raster.height as f64);
+    Some(rep_image(&*bitmap_rep(raster)?, size))
 }
 
 fn dropped_file(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
@@ -568,6 +897,25 @@ fn dropped_file(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glyph_boxes_join_into_one_box_per_line() {
+        let glyph = |x, y, height| PageRect {
+            x,
+            y,
+            width: 6.0,
+            height,
+        };
+        let lines = line_rects([
+            glyph(10.0, 20.0, 9.0),
+            glyph(17.0, 23.0, 8.0),
+            glyph(28.0, 22.0, 6.0),
+            glyph(5.0, 36.0, 9.0),
+        ]);
+        assert_eq!(lines.len(), 2);
+        assert_eq!((lines[0].x, lines[0].width), (10.0, 24.0));
+        assert_eq!((lines[0].y, lines[0].height), (20.0, 11.0));
+    }
 
     #[test]
     fn visible_rasters_share_one_cache_budget() {

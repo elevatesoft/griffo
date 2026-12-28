@@ -15,14 +15,21 @@ pub(super) struct RenderKey {
     pub theme: Theme,
 }
 
+#[allow(dead_code)]
+pub(super) struct Save {
+    pub path: PathBuf,
+    pub copy: bool,
+    pub keep: Vec<usize>,
+}
+
 pub(super) enum Request {
     Open(PathBuf, Option<String>),
     Render(RenderKey),
     Text(usize),
-    #[allow(dead_code)]
     Outline(u64),
-    #[allow(dead_code)]
     SearchPage(u64, usize, String),
+    #[allow(dead_code)]
+    Save(u64, Save),
 }
 
 pub(super) enum Response {
@@ -30,10 +37,9 @@ pub(super) enum Response {
     Opened(PathBuf, Result<Opened, OpenError>),
     Rendered(RenderKey, Result<Raster, OpenError>),
     Text(usize, Vec<Glyph>),
-    #[allow(dead_code)]
     Outline(u64, Vec<OutlineEntry>),
-    #[allow(dead_code)]
     SearchPage(u64, usize, Vec<SearchHit>),
+    Saved(u64, Result<(), String>),
 }
 
 pub(super) enum Opened {
@@ -99,6 +105,9 @@ pub(super) fn start() -> Sender<Request> {
                         })
                         .unwrap_or_default(),
                     ),
+                    Request::Save(token, _) => {
+                        Response::Saved(token, Err("Griffo can’t save PDFs yet.".into()))
+                    }
                 };
                 send(response);
             }
