@@ -16,7 +16,7 @@ use std::{
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::mpsc::Sender,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use objc2::{
@@ -39,8 +39,10 @@ use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL,
 
 use crate::{
     colors::Appearance,
+    document::flow::{Block, FlowDoc},
     document::{OpenError, Page, Theme},
     edits::Edits,
+    view::flow::FlowView,
 };
 use canvas::Canvas;
 use control::{Field, cancel_later, later};
@@ -48,7 +50,10 @@ use layout::{fit, rect};
 use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
 use reveal::Outgoing;
 use sidebar::Sidebar;
-use worker::{Request, Response, Save};
+use worker::{Opened as OpenedDocument, Request, Response, Save};
+
+const FLOW_APPEND_BLOCKS: usize = 192;
+const FLOW_APPEND_DELAY: Duration = Duration::from_millis(12);
 
 thread_local! {
     static DELEGATE: RefCell<Option<Retained<App>>> = const { RefCell::new(None) };
@@ -65,8 +70,12 @@ struct Reader {
     opened: Option<Opened>,
     settings: Option<Retained<NSWindow>>,
     outgoing: Option<(Retained<Outgoing>, bool)>,
+    flow: Option<FlowView>,
+    flow_tail: Option<std::vec::IntoIter<Block>>,
+    flow_tail_scheduled: bool,
     pending: Option<(PathBuf, Option<String>)>,
     opening: Option<PathBuf>,
+    flow_preview: bool,
     working: bool,
     thumbnail: bool,
     path: Option<PathBuf>,
@@ -144,7 +153,7 @@ define_class!(
                 let s = self.ivars().reader.borrow();
                 s.window.is_none() && !s.working && s.pending.is_none()
             };
-            if show_empty { self.show(None, Vec::new(), None); }
+            if show_empty { self.show(None, Vec::new(), None, None); }
         }
 
         #[allow(non_snake_case)]
@@ -239,7 +248,10 @@ define_class!(
             panel.setCanChooseDirectories(false);
             panel.setAllowsMultipleSelection(false);
             #[allow(deprecated)]
-            panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[ns_string!("pdf")])));
+            panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[
+                ns_string!("pdf"), ns_string!("docx"), ns_string!("rtf"), ns_string!("txt"),
+                ns_string!("md"), ns_string!("markdown"),
+            ])));
             if panel.runModal() == NSModalResponseOK
                 && let Some(path) = panel.URL().and_then(|url| url.path())
             {
@@ -467,6 +479,18 @@ fn receive(response: Response) {
     with_app(|app| app.receive(response));
 }
 
+fn schedule_flow_tail() {
+    let queue = dispatch2::DispatchQueue::main();
+    if let Ok(when) = FLOW_APPEND_DELAY.try_into()
+        && queue
+            .after(when, || with_app(App::append_flow_tail))
+            .is_ok()
+    {
+        return;
+    }
+    queue.exec_async(|| with_app(App::append_flow_tail));
+}
+
 impl App {
     fn parts(&self) -> Parts {
         let s = self.ivars().reader.borrow();
@@ -507,6 +531,10 @@ impl App {
         }
         if let Some(canvas) = parts.canvas {
             canvas.resize(scroll.bounds().size);
+        }
+        let flow = self.ivars().reader.borrow().flow.clone();
+        if let Some(flow) = flow {
+            flow.resize(scroll.contentSize());
         }
         self.follow();
     }
@@ -909,6 +937,7 @@ impl App {
         {
             return;
         }
+        s.flow_tail = None;
         s.pending = Some((path, password));
         drop(s);
         self.pump();
@@ -956,14 +985,45 @@ impl App {
 
     fn receive(&self, response: Response) {
         match response {
-            Response::Opened(path, Ok(pages)) => {
-                self.ivars().reader.borrow_mut().opening = None;
-                self.show(Some(&path), pages, None);
+            Response::FlowPreview(path, flow) => {
+                if self.ivars().reader.borrow().pending.is_none() {
+                    self.show(Some(&path), Vec::new(), Some(flow), None);
+                    let window = {
+                        let mut reader = self.ivars().reader.borrow_mut();
+                        reader.flow_preview = true;
+                        reader.window.clone()
+                    };
+                    if let Some(window) = window {
+                        window.displayIfNeeded();
+                    }
+                }
+                return;
+            }
+            Response::Opened(path, Ok(opened)) => {
+                let (preview, newer) = {
+                    let mut s = self.ivars().reader.borrow_mut();
+                    s.opening = None;
+                    let preview = std::mem::take(&mut s.flow_preview) && s.flow.is_some();
+                    (preview, s.pending.is_some())
+                };
+                if !newer {
+                    match opened {
+                        OpenedDocument::Pdf(pages) => self.show(Some(&path), pages, None, None),
+                        OpenedDocument::Flow(flow) => {
+                            if preview {
+                                self.queue_flow_tail(flow.blocks);
+                            } else {
+                                self.show(Some(&path), Vec::new(), Some(flow), None);
+                            }
+                        }
+                    }
+                }
             }
             Response::Opened(path, Err(error)) => {
                 let newer = {
                     let mut s = self.ivars().reader.borrow_mut();
                     s.opening = None;
+                    s.flow_preview = false;
                     s.pending.is_some()
                 };
                 if !newer && matches!(error, OpenError::Password | OpenError::WrongPassword) {
@@ -976,7 +1036,7 @@ impl App {
                         self.queue_open(path, Some(password));
                     }
                 } else if !newer {
-                    self.show(Some(&path), Vec::new(), Some(&error));
+                    self.show(Some(&path), Vec::new(), None, Some(&error));
                 }
             }
             Response::Rendered(key, result) => {
@@ -1028,13 +1088,54 @@ impl App {
         self.pump();
     }
 
-    fn ensure_empty(&self) {
-        if self.ivars().reader.borrow().window.is_none() {
-            self.show(None, Vec::new(), None);
+    fn queue_flow_tail(&self, blocks: Vec<Block>) {
+        if blocks.is_empty() {
+            return;
+        }
+        let mut reader = self.ivars().reader.borrow_mut();
+        reader.flow_tail = Some(blocks.into_iter());
+        if !std::mem::replace(&mut reader.flow_tail_scheduled, true) {
+            schedule_flow_tail();
         }
     }
 
-    fn show(&self, path: Option<&Path>, pages: Vec<Page>, error: Option<&OpenError>) {
+    fn append_flow_tail(&self) {
+        let (flow, blocks, more) = {
+            let mut reader = self.ivars().reader.borrow_mut();
+            reader.flow_tail_scheduled = false;
+            let Some(mut tail) = reader.flow_tail.take() else {
+                return;
+            };
+            let blocks = tail.by_ref().take(FLOW_APPEND_BLOCKS).collect();
+            let more = tail.len() > 0;
+            reader.flow_tail = more.then_some(tail);
+            reader.flow_tail_scheduled = more;
+            (reader.flow.clone(), blocks, more)
+        };
+        if let Some(flow) = flow {
+            flow.append(FlowDoc {
+                blocks,
+                width: None,
+            });
+        }
+        if more {
+            schedule_flow_tail();
+        }
+    }
+
+    fn ensure_empty(&self) {
+        if self.ivars().reader.borrow().window.is_none() {
+            self.show(None, Vec::new(), None, None);
+        }
+    }
+
+    fn show(
+        &self,
+        path: Option<&Path>,
+        pages: Vec<Page>,
+        flow: Option<FlowDoc>,
+        error: Option<&OpenError>,
+    ) {
         let mtm = self.mtm();
         let existing = self.ivars().reader.borrow().window.clone();
         let fullscreen_size = existing
@@ -1047,21 +1148,28 @@ impl App {
             .and_then(|window| window.screen())
             .or_else(|| NSScreen::mainScreen(mtm));
         let available = screen.map_or(rect(0., 0., 900., 650.), |screen| screen.visibleFrame());
-        let body = pages.first().copied().map_or(
+        let body = if let Some(doc) = &flow {
             NSSize::new(
-                480.0_f64.min(available.size.width),
-                621.0_f64.min(available.size.height - STRIP),
-            ),
-            |page| {
-                fit(
-                    page,
-                    NSSize::new(
-                        available.size.width * 0.94,
-                        available.size.height * 0.94 - STRIP,
-                    ),
-                )
-            },
-        );
+                FlowView::preferred_width(doc).min(available.size.width * 0.94),
+                880.0_f64.min(available.size.height * 0.94 - STRIP),
+            )
+        } else {
+            pages.first().copied().map_or(
+                NSSize::new(
+                    480.0_f64.min(available.size.width),
+                    621.0_f64.min(available.size.height - STRIP),
+                ),
+                |page| {
+                    fit(
+                        page,
+                        NSSize::new(
+                            available.size.width * 0.94,
+                            available.size.height * 0.94 - STRIP,
+                        ),
+                    )
+                },
+            )
+        };
         let size = fullscreen_size.unwrap_or(NSSize::new(body.width, body.height + STRIP));
         let body = NSSize::new(size.width, size.height - STRIP);
         let frame = rect(
@@ -1098,28 +1206,28 @@ impl App {
         let scroll =
             NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, body.width, body.height));
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
-        let reading = !pages.is_empty();
+        let fixed = !pages.is_empty();
+        let reading = fixed || flow.is_some();
         scroll.setHasVerticalScroller(reading);
-        scroll.setHasHorizontalScroller(reading);
+        scroll.setHasHorizontalScroller(fixed);
         scroll.setAutohidesScrollers(true);
         scroll.setBackgroundColor(&NSColor::windowBackgroundColor());
-        scroll.setAllowsMagnification(reading);
+        scroll.setAllowsMagnification(fixed);
         scroll.setMinMagnification(0.5);
         scroll.setMaxMagnification(4.0);
-        let sidebar = reading.then(|| Sidebar::new(mtm, self, pages.clone(), body.height));
+        let sidebar = fixed.then(|| Sidebar::new(mtm, self, pages.clone(), body.height));
         if let Some(sidebar) = &sidebar {
             sidebar.setHidden(true);
             root.addSubview(sidebar);
         }
-        let canvas = Canvas::new(mtm, body, pages);
-        scroll.setDocumentView(Some(&canvas));
+        let flow = flow.map(|doc| FlowView::new(mtm, &scroll, doc, open));
+        let canvas = flow.is_none().then(|| {
+            let canvas = Canvas::new(mtm, body, pages);
+            scroll.setDocumentView(Some(&canvas));
+            canvas
+        });
         root.addSubview(&scroll);
-        let strip = TitleStrip::new(
-            mtm,
-            rect(0.0, body.height, size.width, STRIP),
-            self,
-            reading,
-        );
+        let strip = TitleStrip::new(mtm, rect(0.0, body.height, size.width, STRIP), self, fixed);
         strip.setClipsToBounds(true);
         root.addSubview(&strip);
         let events = unsafe {
@@ -1139,8 +1247,8 @@ impl App {
         let app = problem
             .as_ref()
             .is_some_and(|message| message.action != FINDER);
-        if !reading {
-            canvas.set_notice(Notice::new(&canvas, self, problem));
+        if let Some(canvas) = canvas.as_ref().filter(|_| !reading) {
+            canvas.set_notice(Notice::new(canvas, self, problem));
         }
         if let Some(path) = path.filter(|_| reading) {
             strip.set_title(&file_name(path), false);
@@ -1152,7 +1260,8 @@ impl App {
             s.window = Some(window.clone());
             s.root = Some(root.clone());
             s.scroll = Some(scroll.clone());
-            s.canvas = Some(canvas.clone());
+            s.canvas = canvas.clone();
+            s.flow = flow.clone();
             s.strip = Some(strip);
             s.sidebar = sidebar;
             s.opened = None;
@@ -1164,7 +1273,7 @@ impl App {
                 failed: stamp(path),
                 latest: stamp(path),
             });
-            s.outline_wanted = reading;
+            s.outline_wanted = fixed;
             s.document += 1;
             s.edits.clear();
             s.restore.take()
@@ -1182,13 +1291,23 @@ impl App {
         if fullscreen_size.is_none() {
             window.setFrame_display(frame, false);
         }
-        canvas.resize(scroll.bounds().size);
-        canvas.watch_clip(&scroll.contentView());
+        if let Some(canvas) = &canvas {
+            canvas.resize(scroll.bounds().size);
+            canvas.watch_clip(&scroll.contentView());
+        }
+        if let Some(flow) = &flow {
+            flow.resize(scroll.contentSize());
+        }
         window.makeKeyAndOrderFront(None);
-        window.makeFirstResponder(Some(&canvas));
-        if let Some(restore) = restore {
-            self.set_sidebar(restore.sidebar);
-            canvas.go_to(restore.slot, restore.fraction);
+        if let Some(canvas) = canvas {
+            window.makeFirstResponder(Some(&canvas));
+            if let Some(restore) = restore {
+                self.set_sidebar(restore.sidebar);
+                canvas.go_to(restore.slot, restore.fraction);
+            }
+        }
+        if let Some(flow) = flow {
+            window.makeFirstResponder(Some(flow.text()));
         }
         self.follow();
     }

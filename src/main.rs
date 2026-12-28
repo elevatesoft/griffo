@@ -6,6 +6,8 @@ mod fonts;
 mod outline;
 #[cfg(target_os = "macos")]
 mod platform;
+#[cfg(target_os = "macos")]
+mod view;
 
 #[cfg(target_os = "macos")]
 fn main() {
