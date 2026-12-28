@@ -2,25 +2,42 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use objc2::{
-    class, msg_send,
+    msg_send,
     rc::{Allocated, Retained, autoreleasepool},
-    runtime::{AnyObject, Bool},
+    runtime::{AnyClass, AnyObject, Bool},
 };
-use objc2_foundation::{NSData, NSString};
+use objc2_foundation::{NSBundle, NSData, NSString};
 
-use super::{FILE_LIMIT, FixedPdf, OutlineEntry, SaveError};
+use hayro::hayro_syntax::object::{Name, Object};
 
-#[link(name = "PDFKit", kind = "framework")]
-unsafe extern "C" {}
+use super::{FILE_LIMIT, FixedPdf, OutlineEntry, Page, SaveError};
+
+fn document_class() -> Option<&'static AnyClass> {
+    static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+    *CLASS.get_or_init(|| {
+        if let Some(class) = AnyClass::get(c"PDFDocument") {
+            return Some(class);
+        }
+        let path = NSString::from_str("/System/Library/Frameworks/PDFKit.framework");
+        let bundle = NSBundle::bundleWithPath(&path)?;
+        if !unsafe { bundle.load() } {
+            return None;
+        }
+        AnyClass::get(c"PDFDocument")
+    })
+}
 
 fn open(bytes: &[u8], password: Option<&str>) -> Option<Retained<AnyObject>> {
     unsafe {
         let data = NSData::with_bytes(bytes);
-        let allocated: Allocated<AnyObject> = msg_send![class!(PDFDocument), alloc];
+        let allocated: Allocated<AnyObject> = msg_send![document_class()?, alloc];
         let doc: Option<Retained<AnyObject>> = msg_send![allocated, initWithData: &*data];
         let doc = doc?;
         let locked: Bool = msg_send![&*doc, isLocked];
@@ -92,7 +109,7 @@ fn read_outline(
 
 pub(super) fn save_copy(
     bytes: &[u8],
-    pages: usize,
+    pages: &[Page],
     destination: &Path,
     keep: &[usize],
 ) -> Result<(), SaveError> {
@@ -104,6 +121,9 @@ pub(super) fn save_copy(
     if !bytes.trim_ascii_end().ends_with(b"%%EOF") {
         return Err(SaveError::Damaged);
     }
+    if !single_revision(bytes) {
+        return Err(SaveError::Unsupported);
+    }
     autoreleasepool(|_| unsafe {
         let doc = open(bytes, None).ok_or(SaveError::Unsupported)?;
         let encrypted: Bool = msg_send![&*doc, isEncrypted];
@@ -112,7 +132,7 @@ pub(super) fn save_copy(
             return Err(SaveError::Unsupported);
         }
         let count: usize = msg_send![&*doc, pageCount];
-        if count != pages {
+        if count != pages.len() {
             return Err(SaveError::Damaged);
         }
         let mut remaining = keep.iter().rev().peekable();
@@ -129,12 +149,34 @@ pub(super) fn save_copy(
             return Err(SaveError::Unsupported);
         }
         let copy = FixedPdf::from_bytes(data.to_vec(), None).map_err(|_| SaveError::Damaged)?;
-        if copy.pages().len() != keep.len() {
+        if copy.pages().len() != keep.len()
+            || copy.pages().iter().zip(keep).any(|(saved, &index)| {
+                let source = pages[index];
+                saved.width != source.width || saved.height != source.height
+            })
+            || copy.pdf.objects().into_iter().filter(is_page).count() != keep.len()
+        {
             return Err(SaveError::Damaged);
         }
         let bytes = copy.pdf.data().as_ref();
+        if !single_revision(bytes) {
+            return Err(SaveError::Damaged);
+        }
         publish(destination, bytes)
     })
+}
+
+fn is_page(object: &Object<'_>) -> bool {
+    matches!(object, Object::Dict(dict) if dict.get::<Name<'_>>(b"Type").is_some_and(|name| name.as_ref() == b"Page"))
+}
+
+fn single_revision(bytes: &[u8]) -> bool {
+    bytes
+        .split(|byte| *byte == b'\n' || *byte == b'\r')
+        .filter(|line| line.trim_ascii() == b"startxref")
+        .take(2)
+        .count()
+        == 1
 }
 
 fn publish(destination: &Path, bytes: &[u8]) -> Result<(), SaveError> {

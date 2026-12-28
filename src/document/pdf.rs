@@ -1,4 +1,12 @@
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::File,
+    io::Read,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[cfg(target_os = "macos")]
 mod apple;
@@ -8,15 +16,19 @@ use hayro::{
     PixmapSettings, RenderCache, RenderSettings,
     hayro_interpret::{
         BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
-        InterpreterCache, SoftMask,
+        InterpreterCache, InterpreterSettings, InterpreterWarning, SoftMask,
         font::{Glyph as PdfGlyph, GlyphRun},
         hayro_cmap::BfString,
         interpret_page,
         util::TransformExt,
     },
-    hayro_syntax::{DecryptionError, LoadPdfError, Pdf},
+    hayro_syntax::{
+        DecryptionError, LoadPdfError, Pdf,
+        object::{Object, Stream},
+        page::Page as SourcePage,
+    },
     kurbo::{BezPath, Point, Rect, Shape},
-    vello_cpu::color::palette::css::WHITE,
+    vello_cpu::color::{AlphaColor, palette::css::WHITE},
 };
 
 use super::{Glyph, OpenError, Page, Raster, SearchHit, Theme};
@@ -32,6 +44,7 @@ const GLYPH_LIMIT: usize = 40_000;
 pub(crate) struct FixedPdf {
     pdf: Pdf,
     pages: Vec<Page>,
+    failed_geometry: Vec<usize>,
     #[cfg(target_os = "macos")]
     outline: std::cell::OnceCell<Vec<OutlineEntry>>,
 }
@@ -85,6 +98,7 @@ impl FixedPdf {
         if pdf.pages().len() > PAGE_LIMIT {
             return Err(OpenError::TooLarge);
         }
+        let mut failed_geometry = Vec::new();
         let pages: Vec<Page> = pdf
             .pages()
             .iter()
@@ -92,19 +106,27 @@ impl FixedPdf {
             .map(|(index, page)| {
                 let (width, height) = page.render_dimensions();
                 let (width, height) = (f64::from(width), f64::from(height));
-                if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-                    return Err(OpenError::Damaged);
-                }
-                if width.max(height) / width.min(height) > MAX_EDGE {
-                    return Err(OpenError::Unsupported);
-                }
-                Ok(Page {
+                let (width, height) = if !width.is_finite()
+                    || !height.is_finite()
+                    || width <= 0.0
+                    || height <= 0.0
+                    || width.max(height) / width.min(height) > MAX_EDGE
+                {
+                    failed_geometry.push(index);
+                    (612.0, 792.0)
+                } else {
+                    (width, height)
+                };
+                Page {
                     index,
                     width,
                     height,
-                })
+                }
             })
-            .collect::<Result<_, _>>()?;
+            .collect();
+        if failed_geometry.len() == pages.len() {
+            return Err(OpenError::Unsupported);
+        }
         #[cfg(target_os = "macos")]
         let outline = match password {
             Some(password) => {
@@ -115,6 +137,7 @@ impl FixedPdf {
         Ok(Self {
             pdf,
             pages,
+            failed_geometry,
             #[cfg(target_os = "macos")]
             outline,
         })
@@ -145,7 +168,33 @@ impl FixedPdf {
         {
             return Err(SaveError::InvalidPages);
         }
-        apple::save_copy(self.pdf.data().as_ref(), self.pages.len(), path, keep)
+        for object in self.pdf.objects() {
+            let dict = match &object {
+                Object::Dict(dict) => dict,
+                Object::Stream(stream) => stream.dict(),
+                _ => continue,
+            };
+            use hayro::hayro_syntax::object::Name;
+            if dict.get::<Name<'_>>(b"Type").is_some_and(|name| {
+                matches!(name.as_ref(), b"Sig" | b"DocTimeStamp" | b"EmbeddedFile")
+            }) || dict
+                .get::<Name<'_>>(b"FT")
+                .is_some_and(|name| name.as_ref() == b"Sig")
+                || dict.contains_key(b"ByteRange")
+                || dict.contains_key(b"Perms")
+                || dict.contains_key(b"XFA")
+                || dict.contains_key(b"Collection")
+                || dict.contains_key(b"EmbeddedFiles")
+            {
+                return Err(SaveError::Unsupported);
+            }
+        }
+        if !self.failed_geometry.is_empty()
+            || self.pdf.pages().iter().any(|page| !readable_contents(page))
+        {
+            return Err(SaveError::Damaged);
+        }
+        apple::save_copy(self.pdf.data().as_ref(), &self.pages, path, keep)
     }
 
     pub fn render(
@@ -155,34 +204,53 @@ impl FixedPdf {
         theme: Theme,
     ) -> Result<Raster, OpenError> {
         let page = self.pages.get(index).ok_or(OpenError::Damaged)?;
+        let source = &self.pdf.pages()[index];
+        if self.failed_geometry.binary_search(&index).is_ok() || !readable_contents(source) {
+            return Err(OpenError::Damaged);
+        }
         let (x_scale, y_scale) = raster_scales(*page, pixel_width);
+        let bg_color = match theme {
+            Theme::Light => WHITE,
+            Theme::Dark => AlphaColor::from_rgba8(26, 26, 26, 255),
+        };
+        let image_failed = Arc::new(AtomicBool::new(false));
+        let failure = image_failed.clone();
         let pixmap = hayro::render(
-            &self.pdf.pages()[index],
+            source,
             &RenderCache::new(),
-            &Default::default(),
-            &RenderSettings::default(),
+            &InterpreterSettings {
+                warning_sink: Arc::new(move |warning| {
+                    if matches!(warning, InterpreterWarning::ImageDecodeFailure) {
+                        failure.store(true, Ordering::Relaxed);
+                    }
+                }),
+                ..Default::default()
+            },
+            &RenderSettings {
+                paint_transform: (theme == Theme::Dark).then_some(dark_paint),
+                ..RenderSettings::default()
+            },
             &PixmapSettings {
                 x_scale,
                 y_scale,
-                bg_color: WHITE,
+                bg_color,
             },
         );
         let (width, height) = (usize::from(pixmap.width()), usize::from(pixmap.height()));
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || image_failed.load(Ordering::Relaxed) {
             return Err(OpenError::Damaged);
-        }
-        let mut rgba = pixmap.data_as_u8_slice().to_vec();
-        if theme == Theme::Dark {
-            darken(&mut rgba);
         }
         Ok(Raster {
             width,
             height,
-            rgba,
+            rgba: pixmap.data_as_u8_slice().to_vec(),
         })
     }
 
     pub fn glyphs(&self, index: usize) -> Vec<Glyph> {
+        if self.failed_geometry.binary_search(&index).is_ok() {
+            return Vec::new();
+        }
         let Some(page) = self.pages.get(index) else {
             return Vec::new();
         };
@@ -206,6 +274,23 @@ impl FixedPdf {
     }
 }
 
+fn readable_contents(page: &SourcePage<'_>) -> bool {
+    let raw = page.raw();
+    match raw.get::<Object<'_>>(b"Contents") {
+        Some(Object::Null(_)) => true,
+        Some(Object::Stream(_)) => page.page_stream().is_some(),
+        Some(Object::Array(streams)) => {
+            streams
+                .filter_iter::<Stream<'_>>()
+                .filter(|stream| stream.decoded_data().is_ok())
+                .count()
+                == streams.raw_iter().count()
+        }
+        None => !raw.contains_key(b"Contents"),
+        _ => false,
+    }
+}
+
 fn raster_scale(page: Page, width: u32) -> f64 {
     (f64::from(width.max(1)) / page.width)
         .min(MAX_EDGE / page.width.max(page.height))
@@ -226,19 +311,22 @@ pub(crate) fn raster_bytes(page: Page, width: u32) -> usize {
     (page.width as f32 * x) as usize * (page.height as f32 * y) as usize * 4
 }
 
-fn darken(rgba: &mut [u8]) {
-    for [r, g, b, _] in rgba.as_chunks_mut::<4>().0 {
-        let low = u32::from((*r).min(*g).min(*b));
-        let high = u32::from((*r).max(*g).max(*b));
-        let mid_twice = 460 - ((low + high) * 204 + 127) / 255;
-        let span = high - low;
-        let new_span = span.min(mid_twice).min(510 - mid_twice);
-        let new_low = (mid_twice - new_span).div_ceil(2);
-        for component in [r, g, b] {
-            let offset = (u32::from(*component) - low) * new_span + span / 2;
-            *component = (new_low + offset.checked_div(span).unwrap_or(0)) as u8;
-        }
+fn dark_paint([r, g, b, alpha]: [u8; 4]) -> [u8; 4] {
+    let low = u32::from(r.min(g).min(b));
+    let high = u32::from(r.max(g).max(b));
+    let span = high - low;
+    if span == 0 {
+        let gray = (230 - (low * 204 + 127) / 255) as u8;
+        return [gray, gray, gray, alpha];
     }
+    let mid_twice = 460 - ((low + high) * 204 + 127) / 255;
+    let new_span = span.min(mid_twice).min(510 - mid_twice);
+    let new_low = (mid_twice - new_span).div_ceil(2);
+    let map = |component| {
+        let offset = (u32::from(component) - low) * new_span + span / 2;
+        (new_low + offset / span) as u8
+    };
+    [map(r), map(g), map(b), alpha]
 }
 
 struct PageText {
@@ -436,9 +524,7 @@ mod tests {
         assert_eq!(&dark.rgba[..4], &[26, 26, 26, 255]);
         assert!(dark.rgba.as_chunks::<4>().0.contains(&[230, 230, 230, 255]));
 
-        let mut color = [180, 120, 60, 255];
-        darken(&mut color);
-        assert_eq!(color, [194, 134, 74, 255]);
+        assert_eq!(dark_paint([180, 120, 60, 255]), [194, 134, 74, 255]);
     }
 
     #[test]

@@ -1,24 +1,50 @@
 use std::fs;
 
-use super::{FixedPdf, OutlineEntry, SaveError};
+use super::{FixedPdf, OpenError, OutlineEntry, SaveError, Theme};
+use hayro::hayro_syntax::object::{Name, Object};
 
 fn bookmarked_pdf() -> Vec<u8> {
+    bookmarked_pdf_with_section(b"/A << /S /GoTo /D [4 0 R /Fit] >>")
+}
+
+fn bookmarked_pdf_with_section(section: &[u8]) -> Vec<u8> {
     let stream = |word| {
         let body = format!("BT /F1 24 Tf 50 55 Td ({word}) Tj ET\n");
         format!("<< /Length {} >>\nstream\n{body}endstream", body.len())
     };
-    let objects = [
+    pdf(&[
         "<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".into(),
-        stream("First page"),
+        stream("First page, REMOVED-7D92A1"),
         stream("Second page"),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
         "<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 2 >>".into(),
         "<< /Title (Chapter) /Parent 8 0 R /First 10 0 R /Last 10 0 R /Count 1 /Dest [3 0 R /Fit] >>".into(),
-        "<< /Title (Section) /Parent 9 0 R /A << /S /GoTo /D [4 0 R /Fit] >> >>".into(),
-    ];
+        format!("<< /Title (Section) /Parent 9 0 R {} >>", std::str::from_utf8(section).unwrap()),
+    ])
+}
+
+#[test]
+fn outline_tolerates_a_bad_destination_and_next_cycle() {
+    let warning = bookmarked_pdf_with_section(b"/Dest [99 0 R /Fit] /Next 10 0 R");
+    let doc = FixedPdf::from_bytes(warning, None).unwrap();
+    let entries = doc.outline();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.title == "Chapter" && entry.page == Some(0))
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.title != "Section" || entry.page.is_none())
+    );
+    assert!(entries.len() < 20_000);
+}
+
+fn pdf(objects: &[String]) -> Vec<u8> {
     let mut file = String::from("%PDF-1.4\n");
     let mut xref = String::from("0000000000 65535 f \n");
     for (i, object) in objects.iter().enumerate() {
@@ -26,8 +52,9 @@ fn bookmarked_pdf() -> Vec<u8> {
         file += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
     }
     let start = file.len();
+    let size = objects.len() + 1;
     file += &format!(
-        "xref\n0 11\n{xref}trailer\n<< /Root 1 0 R /Size 11 >>\nstartxref\n{start}\n%%EOF\n"
+        "xref\n0 {size}\n{xref}trailer\n<< /Root 1 0 R /Size {size} >>\nstartxref\n{start}\n%%EOF\n"
     );
     file.into_bytes()
 }
@@ -86,6 +113,40 @@ fn saves_a_readable_copy_without_touching_an_existing_file() {
     assert_eq!(copy.pages().len(), 1);
     assert_eq!(copy.search_page(0, "second page").len(), 1);
     assert!(copy.search_page(0, "first page").is_empty());
+    assert!(
+        copy.outline()
+            .iter()
+            .any(|entry| entry.title == "Section" && entry.page == Some(0)),
+        "{:?}",
+        copy.outline()
+    );
+    let mut physical_pages = 0;
+    for object in copy.pdf.objects() {
+        match object {
+            Object::Dict(dict)
+                if dict
+                    .get::<Name<'_>>(b"Type")
+                    .is_some_and(|n| n.as_ref() == b"Page") =>
+            {
+                physical_pages += 1
+            }
+            Object::Stream(stream) => assert!(
+                !stream
+                    .decoded()
+                    .unwrap()
+                    .windows(b"REMOVED-7D92A1".len())
+                    .any(|w| w == b"REMOVED-7D92A1")
+            ),
+            _ => {}
+        }
+    }
+    assert_eq!(physical_pages, 1);
+    assert!(
+        !edited
+            .windows(b"REMOVED-7D92A1".len())
+            .any(|w| w == b"REMOVED-7D92A1")
+    );
+    assert_eq!(edited.windows(9).filter(|w| *w == b"startxref").count(), 1);
     assert!(matches!(
         doc.save_copy(&output, &[0]),
         Err(SaveError::Exists)
@@ -100,4 +161,71 @@ fn saves_a_readable_copy_without_touching_an_existing_file() {
         Err(SaveError::Damaged)
     ));
     assert!(!rejected.exists());
+}
+
+#[test]
+fn corrupt_page_content_does_not_prevent_rendering_other_pages() {
+    let mut bytes = bookmarked_pdf();
+    let at = bytes
+        .windows(15)
+        .position(|w| w == b"/Contents 5 0 R")
+        .unwrap();
+    bytes[at + 10] = b'0';
+    let doc = FixedPdf::from_bytes(bytes, None).unwrap();
+    assert_eq!(doc.pages().len(), 2);
+    assert!(matches!(
+        doc.render(0, 300, Theme::Light),
+        Err(OpenError::Damaged)
+    ));
+    assert!(doc.render(1, 300, Theme::Light).is_ok());
+}
+
+#[test]
+fn refuses_signed_documents_before_rewriting() {
+    let mut bytes = bookmarked_pdf();
+    let at = bytes.windows(11).position(|w| w == b"/Type /Font").unwrap();
+    bytes[at..at + 11].copy_from_slice(b"/Type /Sig ");
+    let doc = FixedPdf::from_bytes(bytes, None).unwrap();
+    assert!(matches!(
+        doc.save_copy(std::path::Path::new("unused.pdf"), &[1]),
+        Err(SaveError::Unsupported)
+    ));
+}
+
+#[test]
+fn maps_paper_chart_and_scan_without_recoloring_rgb_images_or_changing_opacity() {
+    let content = "1 g 0 0 100 100 re f\n0.7 0.45 0.2 rg 10 50 30 30 re f\nq /Fade gs 0 g 10 10 30 30 re f Q\nq 30 0 0 30 60 50 cm /Photo Do Q\n";
+    let scan = "q 100 0 0 100 0 0 cm /Scan Do Q\n";
+    let doc = FixedPdf::from_bytes(pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /Fade << /ca 0.5 >> >> /XObject << /Photo 7 0 R >> >> /Contents 5 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Scan 8 0 R >> >> /Contents 6 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+        format!("<< /Length {} >>\nstream\n{scan}endstream", scan.len()),
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 26 >>\nstream\n644c329acb318a1d4a0959aa>\nendstream".into(),
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 10 >>\nstream\n002080ff>\nendstream".into(),
+    ]), None).unwrap();
+    let light = doc.render(0, 100, Theme::Light).unwrap();
+    let dark = doc.render(0, 100, Theme::Dark).unwrap();
+    let sample = |raster: &crate::document::Raster, x: usize, y: usize| {
+        raster.rgba.as_chunks::<4>().0[y * raster.width + x]
+    };
+    assert_eq!(sample(&light, 5, 5), [255; 4]);
+    assert_eq!(sample(&dark, 5, 5), [26, 26, 26, 255]);
+    let chart = sample(&light, 20, 30);
+    assert_eq!(sample(&dark, 20, 30), super::dark_paint(chart));
+    assert_eq!(sample(&light, 20, 75), [127, 127, 127, 255]);
+    assert_eq!(sample(&dark, 20, 75), [128, 128, 128, 255]);
+    for y in 20..50 {
+        for x in 60..90 {
+            assert_eq!(sample(&light, x, y), sample(&dark, x, y));
+        }
+    }
+    assert_ne!(sample(&light, 65, 25), sample(&light, 80, 40));
+    let scan_light = doc.render(1, 100, Theme::Light).unwrap();
+    let scan_dark = doc.render(1, 100, Theme::Dark).unwrap();
+    assert_eq!(sample(&scan_light, 25, 25), [0, 0, 0, 255]);
+    assert_eq!(sample(&scan_dark, 25, 25), [230, 230, 230, 255]);
+    assert_eq!(sample(&scan_dark, 75, 75), [26, 26, 26, 255]);
 }
