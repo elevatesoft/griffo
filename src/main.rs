@@ -1,4 +1,7 @@
+mod colors;
 mod document;
+mod find;
+mod outline;
 #[cfg(target_os = "macos")]
 mod platform;
 

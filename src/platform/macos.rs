@@ -1,33 +1,50 @@
 mod canvas;
+mod control;
 mod layout;
 mod paper;
+mod prefs;
+mod reveal;
+mod settings;
+mod sidebar;
 mod worker;
 
 use std::{
     cell::RefCell,
+    fs::File,
+    io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::mpsc::Sender,
+    time::SystemTime,
 };
 
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
     rc::{Retained, autoreleasepool},
-    runtime::{NSObject, NSObjectProtocol, ProtocolObject, Sel},
+    runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSApplicationDelegateReply, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSColor, NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponseOK,
-    NSOpenPanel, NSScreen, NSScrollView, NSScrollerStyle, NSSecureTextField, NSView, NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertThirdButtonReturn, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationDelegateReply,
+    NSApplicationTerminateReply, NSBackingStoreType, NSBeep, NSColor, NSControl,
+    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFocusRingType, NSMenu,
+    NSMenuItem, NSMenuItemValidation, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen,
+    NSScrollView, NSScrollerStyle, NSSecureTextField, NSTextAlignment, NSTextField,
+    NSTextFieldDelegate, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSNotification, NSSize, NSString, NSURL, ns_string};
+use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL, ns_string};
 
-use crate::document::{OpenError, Page};
+use crate::{
+    colors::Appearance,
+    document::{OpenError, Page, Theme},
+};
 use canvas::Canvas;
+use control::{cancel_later, describe, later};
 use layout::{fit, rect};
-use paper::{Notice, STRIP, TitleStrip};
+use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
+use reveal::Outgoing;
+use sidebar::Sidebar;
 use worker::{Request, Response};
 
 thread_local! {
@@ -39,10 +56,52 @@ struct Reader {
     window: Option<Retained<NSWindow>>,
     scroll: Option<Retained<NSScrollView>>,
     canvas: Option<Retained<Canvas>>,
+    root: Option<Retained<NSView>>,
+    strip: Option<Retained<TitleStrip>>,
+    sidebar: Option<Retained<Sidebar>>,
+    opened: Option<Opened>,
+    settings: Option<Retained<NSWindow>>,
+    outgoing: Option<(Retained<Outgoing>, bool)>,
     pending: Option<(PathBuf, Option<String>)>,
     opening: Option<PathBuf>,
     working: bool,
-    problem_path: Option<PathBuf>,
+    thumbnail: bool,
+    path: Option<PathBuf>,
+    problem: Option<Problem>,
+    token: u64,
+    document: u64,
+    outline_wanted: bool,
+    undo: Vec<Vec<Page>>,
+    saving: Option<(PathBuf, Vec<usize>)>,
+    saving_to: Option<PathBuf>,
+    restore: Option<Restore>,
+}
+
+#[derive(Clone, Copy)]
+struct Opened {
+    moved: f64,
+    grown: f64,
+}
+
+struct Restore {
+    slot: usize,
+    fraction: f64,
+    sidebar: bool,
+}
+
+type Stamp = Option<(SystemTime, u64)>;
+
+struct Problem {
+    path: PathBuf,
+    app: bool,
+    failed: Stamp,
+    latest: Stamp,
+}
+
+struct Parts {
+    canvas: Option<Retained<Canvas>>,
+    strip: Option<Retained<TitleStrip>>,
+    sidebar: Option<Retained<Sidebar>>,
 }
 
 struct AppState {
@@ -74,7 +133,7 @@ define_class!(
         #[unsafe(method(application:openFiles:))]
         fn application_openFiles(&self, sender: &NSApplication, filenames: &NSArray<NSString>) {
             if let Some(path) = filenames.firstObject() {
-                self.queue_open(PathBuf::from(path.to_string()), None);
+                self.request_open(PathBuf::from(path.to_string()));
                 sender.replyToOpenOrPrint(NSApplicationDelegateReply::Success);
             } else {
                 sender.replyToOpenOrPrint(NSApplicationDelegateReply::Failure);
@@ -84,21 +143,75 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn applicationShouldTerminateAfterLastWindowClosed(&self, _: &NSApplication) -> bool { true }
+
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
+            if self.leave_edits() {
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
+        }
     }
 
     unsafe impl NSWindowDelegate for App {
         #[allow(non_snake_case)]
         #[unsafe(method(windowDidResize:))]
-        fn windowDidResize(&self, _: &NSNotification) {
-            let (scroll, canvas) = {
-                let s = self.ivars().reader.borrow();
-                (s.scroll.clone(), s.canvas.clone())
-            };
-            if let (Some(scroll), Some(canvas)) = (scroll, canvas) {
-                canvas.resize(scroll.bounds().size);
+        fn windowDidResize(&self, _: &NSNotification) { self.arrange(); }
+
+        #[unsafe(method(windowShouldClose:))]
+        fn should_close(&self, _: &NSWindow) -> bool { self.leave_edits() }
+    }
+
+    unsafe impl NSMenuItemValidation for App {
+        #[unsafe(method(validateMenuItem:))]
+        fn validate(&self, item: &NSMenuItem) -> bool {
+            let s = self.ivars().reader.borrow();
+            let action = item.action();
+            if action == Some(sel!(undoDeletion:)) || action == Some(sel!(saveDocument:)) {
+                !s.undo.is_empty()
+            } else if action == Some(sel!(toggleSidebar:)) {
+                let title = if s.opened.is_some() { "Hide Sidebar" } else { "Show Sidebar" };
+                item.setTitle(&NSString::from_str(title));
+                s.sidebar.is_some()
+            } else if [sel!(beginFind:), sel!(findNext:), sel!(findPrevious:), sel!(zoomIn:), sel!(zoomOut:), sel!(resetZoom:)]
+                .into_iter()
+                .any(|reading| action == Some(reading))
+            {
+                s.sidebar.is_some()
+            } else {
+                true
             }
         }
     }
+
+    unsafe impl NSControlTextEditingDelegate for App {
+        #[unsafe(method(controlTextDidChange:))]
+        fn find_changed(&self, notification: &NSNotification) {
+            let field = notification
+                .object()
+                .and_then(|object| object.downcast::<NSTextField>().ok());
+            if let Some(field) = field { self.find(field.stringValue().to_string()); }
+        }
+
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn find_command(&self, _: &NSControl, _: &NSTextView, command: Sel) -> bool {
+            if command == sel!(insertNewline:) {
+                let back = NSApplication::sharedApplication(self.mtm())
+                    .currentEvent()
+                    .is_some_and(|event| event.modifierFlags().contains(NSEventModifierFlags::Shift));
+                self.step_find(!back);
+                true
+            } else if command == sel!(cancelOperation:) {
+                self.end_find();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for App {}
 
     impl App {
         #[unsafe(method(openDocument:))]
@@ -112,7 +225,7 @@ define_class!(
             if panel.runModal() == NSModalResponseOK
                 && let Some(path) = panel.URL().and_then(|url| url.path())
             {
-                self.queue_open(PathBuf::from(path.to_string()), None);
+                self.request_open(PathBuf::from(path.to_string()));
             }
         }
 
@@ -127,14 +240,84 @@ define_class!(
 
         #[unsafe(method(revealDocument:))]
         fn reveal_document(&self, _: Option<&NSObject>) {
-            if let Some(path) = self.ivars().reader.borrow().problem_path.clone() {
+            let problem = {
+                let s = self.ivars().reader.borrow();
+                s.problem.as_ref().map(|problem| (problem.path.clone(), problem.app))
+            };
+            if let Some((path, app)) = problem {
                 let url = file_url(&path);
                 let workspace = NSWorkspace::sharedWorkspace();
-                if !is_keynote(&path) || !workspace.openURL(&url) {
+                if !app || !workspace.openURL(&url) {
                     workspace.activateFileViewerSelectingURLs(&NSArray::from_slice(&[&*url]));
                 }
             }
         }
+
+        #[unsafe(method(toggleSidebar:))]
+        fn toggle_sidebar(&self, _: Option<&AnyObject>) {
+            let open = self.ivars().reader.borrow().opened.is_none();
+            self.set_sidebar(open);
+        }
+
+        #[unsafe(method(toggleTheme:))]
+        fn toggle_theme(&self, _: Option<&AnyObject>) { self.switch_theme(); }
+
+        #[unsafe(method(openReveal:))]
+        fn open_reveal(&self, _: Option<&AnyObject>) { self.start_reveal(); }
+
+        #[unsafe(method(endReveal:))]
+        fn end_reveal(&self, _: Option<&AnyObject>) {
+            let outgoing = self.ivars().reader.borrow_mut().outgoing.take();
+            if let Some((view, _)) = outgoing { view.removeFromSuperview(); }
+        }
+
+        #[unsafe(method(showSettings:))]
+        fn show_settings(&self, _: Option<&AnyObject>) {
+            let existing = self.ivars().reader.borrow().settings.clone();
+            let window = existing.unwrap_or_else(|| {
+                let window = settings::window(self.mtm());
+                self.ivars().reader.borrow_mut().settings = Some(window.clone());
+                window
+            });
+            window.makeKeyAndOrderFront(None);
+        }
+
+        #[unsafe(method(beginFind:))]
+        fn begin_find(&self, _: Option<&AnyObject>) { self.show_find(); }
+
+        #[unsafe(method(findNext:))]
+        fn find_next(&self, _: Option<&AnyObject>) { self.step_find(true); }
+
+        #[unsafe(method(findPrevious:))]
+        fn find_previous(&self, _: Option<&AnyObject>) { self.step_find(false); }
+
+        #[unsafe(method(undoDeletion:))]
+        fn undo_deletion(&self, _: Option<&AnyObject>) {
+            let pages = self.ivars().reader.borrow_mut().undo.pop();
+            if let Some(pages) = pages { self.set_pages(pages, 0); }
+        }
+
+        #[unsafe(method(saveDocument:))]
+        fn save_document(&self, _: Option<&AnyObject>) { self.save(); }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, _: &NSEvent) {
+            if let Some(strip) = self.parts().strip { strip.show(true); }
+            cancel_later(self, sel!(hideTitle:));
+            later(self, sel!(hideTitle:), 1.5);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _: &NSEvent) {}
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _: &NSEvent) { self.fade_title(); }
+
+        #[unsafe(method(hideTitle:))]
+        fn hide_title(&self, _: Option<&AnyObject>) { self.fade_title(); }
+
+        #[unsafe(method(checkProblem:))]
+        fn check_problem(&self, _: Option<&AnyObject>) { self.recheck_problem(); }
     }
 );
 
@@ -158,6 +341,7 @@ pub(crate) fn run() {
         };
         DELEGATE.with_borrow_mut(|slot| *slot = Some(delegate.clone()));
         app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        prefs::apply_appearance(mtm);
         menus(&app, &delegate);
         if let Some(path) = path {
             app.activate();
@@ -181,13 +365,398 @@ fn pump() {
     with_app(App::pump);
 }
 fn open(path: PathBuf) {
-    with_app(|app| app.queue_open(path, None));
+    with_app(|app| app.request_open(path));
+}
+fn scrolled() {
+    with_app(App::follow);
+}
+fn go_to(slot: usize) {
+    with_app(|app| {
+        if let Some(canvas) = app.parts().canvas {
+            canvas.go_to(slot, 0.0);
+        }
+    });
+}
+fn delete_selected() {
+    with_app(App::delete_selected);
+}
+fn set_appearance(appearance: Appearance) {
+    prefs::update(|prefs| prefs.appearance = appearance);
+    with_app(|app| prefs::apply_appearance(app.mtm()));
+}
+fn prefs_changed() {
+    with_app(|app| {
+        let root = app.ivars().reader.borrow().root.clone();
+        if let Some(root) = root {
+            redraw(&root);
+        }
+    });
+}
+fn redraw(view: &NSView) {
+    view.setNeedsDisplay(true);
+    let children = view.subviews();
+    for index in 0..children.count() {
+        redraw(&children.objectAtIndex(index));
+    }
 }
 fn receive(response: Response) {
     with_app(|app| app.receive(response));
 }
 
 impl App {
+    fn parts(&self) -> Parts {
+        let s = self.ivars().reader.borrow();
+        Parts {
+            canvas: s.canvas.clone(),
+            strip: s.strip.clone(),
+            sidebar: s.sidebar.clone(),
+        }
+    }
+
+    fn fade_title(&self) {
+        if let Some(strip) = self.parts().strip {
+            strip.show(false);
+        }
+    }
+
+    fn arrange(&self) {
+        let (root, scroll, open) = {
+            let s = self.ivars().reader.borrow();
+            (s.root.clone(), s.scroll.clone(), s.opened.is_some())
+        };
+        let (Some(root), Some(scroll)) = (root, scroll) else {
+            return;
+        };
+        let parts = self.parts();
+        let size = root.bounds().size;
+        let body = (size.height - STRIP).max(0.0);
+        let inset = if open { SIDEBAR } else { 0.0 };
+        scroll.setFrame(rect(inset, 0.0, (size.width - inset).max(1.0), body));
+        if let Some(strip) = parts.strip {
+            strip.setFrame(rect(0.0, body, size.width, STRIP));
+            strip.set_inset(inset);
+        }
+        if let Some(sidebar) = parts.sidebar {
+            sidebar.setHidden(!open);
+            sidebar.setFrame(rect(0.0, 0.0, SIDEBAR, body));
+            sidebar.arrange();
+        }
+        if let Some(canvas) = parts.canvas {
+            canvas.resize(scroll.bounds().size);
+        }
+        self.follow();
+    }
+
+    fn set_sidebar(&self, open: bool) {
+        let (window, opened, sidebar) = {
+            let s = self.ivars().reader.borrow();
+            (s.window.clone(), s.opened, s.sidebar.clone())
+        };
+        let (Some(window), Some(sidebar)) = (window, sidebar) else {
+            return;
+        };
+        if opened.is_some() == open {
+            return;
+        }
+        let frame = window.frame();
+        let full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+        let (frame, state) = match opened {
+            Some(Opened { moved, grown }) => (widened(frame, -moved, -grown), None),
+            None => {
+                let visible = window
+                    .screen()
+                    .map_or(frame, |screen| screen.visibleFrame());
+                let opened = if full {
+                    Opened {
+                        moved: 0.0,
+                        grown: 0.0,
+                    }
+                } else {
+                    room_for_sidebar(frame, visible)
+                };
+                (widened(frame, opened.moved, opened.grown), Some(opened))
+            }
+        };
+        self.ivars().reader.borrow_mut().opened = state;
+        let minimum = if open { SIDEBAR + 220.0 } else { 220.0 };
+        window.setContentMinSize(NSSize::new(minimum, 96.0));
+        if !full {
+            window.setFrame_display(frame, false);
+        }
+        self.arrange();
+        if open {
+            sidebar.opened();
+        }
+        self.pump();
+    }
+
+    fn follow(&self) {
+        let parts = self.parts();
+        let (Some(canvas), Some(strip), Some(sidebar)) = (parts.canvas, parts.strip, parts.sidebar)
+        else {
+            return;
+        };
+        let current = canvas.current();
+        let status = canvas
+            .find_status()
+            .unwrap_or_else(|| format!("{} of {}", current + 1, canvas.page_indices().len()));
+        strip.set_status(status);
+        sidebar.set_current(current);
+    }
+
+    fn delete_selected(&self) {
+        let parts = self.parts();
+        let (Some(canvas), Some(sidebar)) = (parts.canvas, parts.sidebar) else {
+            return;
+        };
+        let selected = sidebar.ivars().pages.selected();
+        let pages = canvas.pages();
+        if selected.is_empty() {
+            return;
+        }
+        if canvas.has_unreadable() {
+            self.alert(
+                "Pages can’t be deleted from this file",
+                "Part of it can’t be read, and saving could lose that part.",
+            );
+            return;
+        }
+        if selected.len() == pages.len() {
+            NSBeep();
+            return;
+        }
+        let kept = pages
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| !selected.contains(slot))
+            .map(|(_, page)| *page)
+            .collect();
+        self.ivars().reader.borrow_mut().undo.push(pages);
+        self.set_pages(kept, selected.len());
+    }
+
+    fn set_pages(&self, pages: Vec<Page>, deleted: usize) {
+        let parts = self.parts();
+        let (Some(canvas), Some(strip), Some(sidebar)) = (parts.canvas, parts.strip, parts.sidebar)
+        else {
+            return;
+        };
+        let (window, path, edited) = {
+            let s = self.ivars().reader.borrow();
+            (s.window.clone(), s.path.clone(), !s.undo.is_empty())
+        };
+        canvas.set_pages(pages.clone());
+        sidebar.set_pages(pages);
+        sidebar.set_footer(deleted);
+        strip.set_title(&path.as_deref().map(file_name).unwrap_or_default(), edited);
+        if let Some(window) = window {
+            window.setDocumentEdited(edited);
+        }
+        if let Some(query) = canvas.query() {
+            self.find(query);
+        }
+        self.follow();
+        self.pump();
+    }
+
+    fn save(&self) {
+        let (path, pages, canvas) = {
+            let s = self.ivars().reader.borrow();
+            (s.path.clone(), !s.undo.is_empty(), s.canvas.clone())
+        };
+        let (Some(path), true, Some(canvas)) = (path, pages, canvas) else {
+            return;
+        };
+        let panel = NSSavePanel::savePanel(self.mtm());
+        let stem = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        panel.setNameFieldStringValue(&NSString::from_str(&format!("{stem} edited.pdf")));
+        if let Some(folder) = path.parent() {
+            panel.setDirectoryURL(Some(&file_url(folder)));
+        }
+        panel.setMessage(Some(ns_string!(
+            "Griffo saves a new file and leaves the original as it is."
+        )));
+        if panel.runModal() == NSModalResponseOK
+            && let Some(target) = panel.URL().and_then(|url| url.path())
+        {
+            self.ivars().reader.borrow_mut().saving =
+                Some((PathBuf::from(target.to_string()), canvas.page_indices()));
+            self.pump();
+        }
+    }
+
+    fn leave_edits(&self) -> bool {
+        let (count, path) = {
+            let s = self.ivars().reader.borrow();
+            let now = s
+                .canvas
+                .as_ref()
+                .map_or(0, |canvas| canvas.page_indices().len());
+            let before = s.undo.first().map_or(now, Vec::len);
+            (before - now, s.path.clone())
+        };
+        if count == 0 {
+            return true;
+        }
+        let alert = NSAlert::new(self.mtm());
+        let name = path.as_deref().map(file_name).unwrap_or_default();
+        alert.setMessageText(&NSString::from_str(&format!("Save the changes to {name}?")));
+        let pages = if count == 1 {
+            "1 page was".into()
+        } else {
+            format!("{count} pages were")
+        };
+        alert.setInformativeText(&NSString::from_str(&format!(
+            "{pages} deleted. The change is lost if you don’t save it."
+        )));
+        for title in ["Save…", "Cancel", "Don’t Save"] {
+            alert.addButtonWithTitle(&NSString::from_str(title));
+        }
+        let answer = alert.runModal();
+        if answer == NSAlertThirdButtonReturn {
+            self.ivars().reader.borrow_mut().undo.clear();
+            return true;
+        }
+        if answer == NSAlertFirstButtonReturn {
+            self.save();
+        }
+        false
+    }
+
+    fn show_find(&self) {
+        let parts = self.parts();
+        let (Some(strip), Some(_)) = (parts.strip, parts.sidebar) else {
+            return;
+        };
+        let existing = strip.ivars().field.borrow().clone();
+        if let Some(field) = existing {
+            unsafe { field.selectText(None) };
+            return;
+        }
+        let field = NSTextField::initWithFrame(self.mtm().alloc(), rect(0.0, 0.0, 10.0, 17.0));
+        field.setBordered(false);
+        field.setDrawsBackground(false);
+        field.setFocusRingType(NSFocusRingType::None);
+        field.setAlignment(NSTextAlignment::Center);
+        field.setFont(Some(&paper::font(13.0, paper::Weight::Regular)));
+        describe(&field, ns_string!("Find"));
+        unsafe { field.setDelegate(Some(ProtocolObject::from_ref(self))) };
+        strip.set_field(Some(field.clone()));
+        if let Some(window) = strip.window() {
+            window.makeFirstResponder(Some(&field));
+        }
+        self.find(String::new());
+    }
+
+    fn find(&self, query: String) {
+        let token = {
+            let mut s = self.ivars().reader.borrow_mut();
+            s.token += 1;
+            s.token
+        };
+        if let Some(canvas) = self.parts().canvas {
+            canvas.start_find(token, Some(query));
+        }
+        self.follow();
+        self.pump();
+    }
+
+    fn step_find(&self, forward: bool) {
+        if let Some(canvas) = self.parts().canvas {
+            if canvas.query().is_none() {
+                self.show_find();
+            } else {
+                canvas.step_find(forward);
+                self.follow();
+            }
+        }
+    }
+
+    fn end_find(&self) {
+        let parts = self.parts();
+        if let (Some(canvas), Some(strip)) = (parts.canvas, parts.strip) {
+            strip.set_field(None);
+            canvas.start_find(0, None);
+            if let Some(window) = canvas.window() {
+                window.makeFirstResponder(Some(&canvas));
+            }
+            self.follow();
+        }
+    }
+
+    fn switch_theme(&self) {
+        let (root, busy) = {
+            let s = self.ivars().reader.borrow();
+            (s.root.clone(), s.outgoing.is_some())
+        };
+        let Some(root) = root.filter(|_| !busy) else {
+            return;
+        };
+        let next = match theme(&root) {
+            Theme::Light => Appearance::Dark,
+            Theme::Dark => Appearance::Light,
+        };
+        let outgoing = Outgoing::cover(self.mtm(), &root);
+        set_appearance(next);
+        let settings = self.ivars().reader.borrow().settings.clone();
+        if let Some(settings) = settings.and_then(|window| window.contentView())
+            && let Ok(settings) = settings.downcast::<settings::Settings>()
+        {
+            settings.refresh();
+        }
+        if let Some(outgoing) = outgoing {
+            self.ivars().reader.borrow_mut().outgoing = Some((outgoing, false));
+            later(self, sel!(openReveal:), 0.15);
+        }
+        self.pump();
+    }
+
+    fn start_reveal(&self) {
+        let outgoing = {
+            let mut s = self.ivars().reader.borrow_mut();
+            match &mut s.outgoing {
+                Some((view, started)) if !*started => {
+                    *started = true;
+                    Some(view.clone())
+                }
+                _ => None,
+            }
+        };
+        if let (Some(view), Some(strip)) = (outgoing, self.parts().strip) {
+            cancel_later(self, sel!(openReveal:));
+            let seconds = view.open(strip.switch_centre());
+            later(self, sel!(endReveal:), seconds);
+        }
+    }
+
+    fn recheck_problem(&self) {
+        let reopen = {
+            let mut s = self.ivars().reader.borrow_mut();
+            let Some(problem) = &mut s.problem else {
+                return;
+            };
+            let now = stamp(&problem.path);
+            let settled = now.is_some() && now == problem.latest && now != problem.failed;
+            problem.latest = now;
+            settled.then(|| problem.path.clone())
+        };
+        if let Some(path) = reopen {
+            self.queue_open(path, None);
+        } else {
+            later(self, sel!(checkProblem:), 1.0);
+        }
+    }
+
+    fn request_open(&self, path: PathBuf) {
+        if self.leave_edits() {
+            self.queue_open(path, None);
+        }
+    }
+
     fn queue_open(&self, path: PathBuf, password: Option<String>) {
         let path = std::path::absolute(&path).unwrap_or(path);
         let mut s = self.ivars().reader.borrow_mut();
@@ -212,12 +781,36 @@ impl App {
         let request = if let Some((path, password)) = s.pending.take() {
             s.opening = Some(path.clone());
             Some(Request::Open(path, password))
+        } else if let Some((path, keep)) = s.saving.take() {
+            s.saving_to = Some(path.clone());
+            Some(Request::SaveCopy(s.document, path, keep))
         } else {
-            s.canvas.as_ref().and_then(|canvas| canvas.next())
+            self.background(&mut s)
         };
         if let Some(request) = request {
             s.working = self.ivars().worker.send(request).is_ok();
         }
+    }
+
+    fn background(&self, s: &mut Reader) -> Option<Request> {
+        s.thumbnail = false;
+        let canvas = s.canvas.clone()?;
+        if let Some(request) = canvas.next() {
+            return Some(request);
+        }
+        if s.opened.is_some()
+            && let Some(key) = s
+                .sidebar
+                .as_ref()
+                .and_then(|sidebar| sidebar.ivars().pages.next())
+        {
+            s.thumbnail = true;
+            return Some(Request::Render(key));
+        }
+        if std::mem::take(&mut s.outline_wanted) {
+            return Some(Request::Outline(s.document));
+        }
+        canvas.find_request()
     }
 
     fn receive(&self, response: Response) {
@@ -246,16 +839,24 @@ impl App {
                 }
             }
             Response::Rendered(key, result) => {
-                let canvas = self.ivars().reader.borrow().canvas.clone();
-                if let Some(canvas) = canvas {
-                    let failure = match result {
-                        Ok(raster) => (!canvas.bitmap(key, raster)).then_some(OpenError::Damaged),
-                        Err(error) => Some(error),
+                let parts = self.parts();
+                let thumbnail = self.ivars().reader.borrow().thumbnail;
+                if let (Some(canvas), Some(sidebar)) = (parts.canvas, parts.sidebar) {
+                    let pages = &sidebar.ivars().pages;
+                    let drawn = match result {
+                        Ok(raster) if thumbnail => {
+                            pages.bitmap(key, raster);
+                            true
+                        }
+                        Ok(raster) => canvas.bitmap(key, raster),
+                        Err(_) => false,
                     };
-                    if let Some(error) = failure
-                        && canvas.render_failed(key)
-                    {
-                        self.alert("Couldn’t draw this page", &error.to_string());
+                    if !drawn {
+                        canvas.mark_unreadable(key.page);
+                        pages.mark_unreadable(key.page);
+                    }
+                    if canvas.ready() {
+                        self.start_reveal();
                     }
                 }
             }
@@ -264,7 +865,39 @@ impl App {
                     canvas.text(page, glyphs);
                 }
             }
-            Response::Outline(..) | Response::SearchPage(..) | Response::SavedCopy(..) => {}
+            Response::Outline(document, _) | Response::SavedCopy(document, _)
+                if document != self.ivars().reader.borrow().document => {}
+            Response::Outline(_, entries) => {
+                let parts = self.parts();
+                if let (Some(canvas), Some(sidebar)) = (parts.canvas, parts.sidebar) {
+                    sidebar.set_outline(entries, canvas.pages());
+                }
+            }
+            Response::SearchPage(token, page, hits) => {
+                if let Some(canvas) = self.parts().canvas {
+                    canvas.found(token, page, hits);
+                }
+                self.follow();
+            }
+            Response::SavedCopy(_, result) => {
+                let path = self.ivars().reader.borrow_mut().saving_to.take();
+                match (result, path, self.parts().canvas) {
+                    (Ok(()), Some(path), Some(canvas)) => {
+                        let (slot, fraction) = canvas.place();
+                        let mut s = self.ivars().reader.borrow_mut();
+                        s.undo.clear();
+                        s.restore = Some(Restore {
+                            slot,
+                            fraction,
+                            sidebar: s.opened.is_some(),
+                        });
+                        drop(s);
+                        self.queue_open(path, None);
+                    }
+                    (Err(error), ..) => self.alert("Couldn’t save the PDF", &error.to_string()),
+                    _ => {}
+                }
+            }
         }
         self.ivars().reader.borrow_mut().working = false;
         self.pump();
@@ -338,10 +971,6 @@ impl App {
         let root = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, size.width, size.height));
         let scroll =
             NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, body.width, body.height));
-        scroll.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
         let reading = !pages.is_empty();
         scroll.setHasVerticalScroller(reading);
@@ -351,41 +980,74 @@ impl App {
         scroll.setAllowsMagnification(reading);
         scroll.setMinMagnification(0.5);
         scroll.setMaxMagnification(4.0);
+        let sidebar = reading.then(|| Sidebar::new(mtm, self, pages.clone(), body.height));
+        if let Some(sidebar) = &sidebar {
+            sidebar.setHidden(true);
+            root.addSubview(sidebar);
+        }
         let canvas = Canvas::new(mtm, body, pages);
         scroll.setDocumentView(Some(&canvas));
         root.addSubview(&scroll);
-        let strip = TitleStrip::new(mtm, rect(0.0, body.height, size.width, STRIP));
-        strip.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        let strip = TitleStrip::new(
+            mtm,
+            rect(0.0, body.height, size.width, STRIP),
+            self,
+            reading,
         );
         strip.setClipsToBounds(true);
         root.addSubview(&strip);
+        let events = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                objc2::AnyThread::alloc(),
+                rect(0.0, 0.0, 0.0, 0.0),
+                NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveInKeyWindow
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(self),
+                None,
+            )
+        };
+        root.addTrackingArea(&events);
+        let problem = error.zip(path).map(|(error, path)| explain(path, error));
+        let app = problem
+            .as_ref()
+            .is_some_and(|message| message.action != FINDER);
         if !reading {
-            let name = path.map(file_name);
-            let keynote = path.is_some_and(is_keynote);
-            let detail = error.map(|error| {
-                if keynote {
-                    "Griffo can’t open Keynote files.".into()
-                } else {
-                    error.to_string()
-                }
-            });
-            let notice = Notice::new(
-                &canvas,
-                self,
-                name.as_deref()
-                    .zip(detail.as_deref())
-                    .map(|(n, d)| (n, d, keynote)),
-            );
-            canvas.set_notice(notice);
+            canvas.set_notice(Notice::new(&canvas, self, problem));
         }
-        {
+        if let Some(path) = path.filter(|_| reading) {
+            strip.set_title(&file_name(path), false);
+        }
+        cancel_later(self, sel!(checkProblem:));
+        cancel_later(self, sel!(openReveal:));
+        let restore = {
             let mut s = self.ivars().reader.borrow_mut();
             s.window = Some(window.clone());
+            s.root = Some(root.clone());
             s.scroll = Some(scroll.clone());
             s.canvas = Some(canvas.clone());
-            s.problem_path = error.and(path).map(Path::to_owned);
+            s.strip = Some(strip);
+            s.sidebar = sidebar;
+            s.opened = None;
+            s.outgoing = None;
+            s.path = path.map(Path::to_owned);
+            s.problem = error.and(path).map(|path| Problem {
+                path: path.to_owned(),
+                app,
+                failed: stamp(path),
+                latest: stamp(path),
+            });
+            s.outline_wanted = reading;
+            s.document += 1;
+            s.undo.clear();
+            s.restore.take()
+        };
+        if error.is_some() {
+            later(self, sel!(checkProblem:), 1.0);
         }
+        window.setDocumentEdited(false);
+        window.setContentMinSize(NSSize::new(220.0, 96.0));
         window.setTitle(&NSString::from_str(
             &path.map_or_else(|| "Griffo".into(), file_name),
         ));
@@ -398,6 +1060,11 @@ impl App {
         canvas.watch_clip(&scroll.contentView());
         window.makeKeyAndOrderFront(None);
         window.makeFirstResponder(Some(&canvas));
+        if let Some(restore) = restore {
+            self.set_sidebar(restore.sidebar);
+            canvas.go_to(restore.slot, restore.fraction);
+        }
+        self.follow();
     }
 
     fn zoom(&self, factor: Option<f64>) {
@@ -453,9 +1120,92 @@ fn file_url(path: &Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
 }
 
-fn is_keynote(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("key"))
+const FINDER: &str = "Show in Finder";
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = path.metadata().ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn explain(path: &Path, error: &OpenError) -> Message {
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase());
+    let pdf = extension.as_deref() == Some("pdf");
+    let (detail, sheet) = match error {
+        OpenError::Damaged if ends_early(path) => (
+            "This PDF can’t be read. The end of the file is missing, which usually means a download stopped early.".into(),
+            Sheet::Torn,
+        ),
+        OpenError::Damaged => ("This PDF can’t be read. The file is damaged.".into(), Sheet::Torn),
+        OpenError::Unsupported if pdf => {
+            ("This PDF uses features Griffo can’t open.".into(), Sheet::Folded)
+        }
+        OpenError::Unsupported => (
+            match extension.as_deref() {
+                Some("key") => "Griffo can’t open Keynote files.".into(),
+                Some(extension) => format!("Griffo can’t open .{extension} files."),
+                None => "Griffo can’t open this kind of file.".into(),
+            },
+            Sheet::Folded,
+        ),
+        OpenError::TooLarge => {
+            ("This PDF is larger than Griffo can open.".into(), Sheet::Folded)
+        }
+        OpenError::Io(error) if error.kind() == ErrorKind::NotFound => {
+            ("This file is no longer here.".into(), Sheet::Blank)
+        }
+        error => (error.to_string(), Sheet::Blank),
+    };
+    let app = (sheet == Sheet::Folded).then(|| other_app(path)).flatten();
+    Message {
+        name: file_name(path),
+        detail,
+        action: app.map_or_else(|| FINDER.into(), |app| format!("Open in {app}")),
+        sheet,
+    }
+}
+
+fn ends_early(path: &Path) -> bool {
+    let read = || {
+        let mut file = File::open(path)?;
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(2048)))?;
+        let mut tail = Vec::new();
+        file.take(2048).read_to_end(&mut tail)?;
+        std::io::Result::Ok(!tail.windows(5).any(|bytes| bytes == b"%%EOF"))
+    };
+    read().unwrap_or(false)
+}
+
+fn other_app(path: &Path) -> Option<String> {
+    let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&file_url(path))?;
+    let app = PathBuf::from(app.path()?.to_string());
+    let own = std::env::current_exe().is_ok_and(|own| own.starts_with(&app));
+    (!own).then(|| {
+        app.file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+    })?
+}
+
+fn widened(frame: NSRect, moved: f64, grown: f64) -> NSRect {
+    rect(
+        frame.origin.x - moved,
+        frame.origin.y,
+        frame.size.width + grown,
+        frame.size.height,
+    )
+}
+
+fn room_for_sidebar(frame: NSRect, visible: NSRect) -> Opened {
+    let left = (frame.origin.x - visible.origin.x).max(0.0);
+    let right =
+        (visible.origin.x + visible.size.width - frame.origin.x - frame.size.width).max(0.0);
+    let moved = SIDEBAR.min(left);
+    Opened {
+        moved,
+        grown: moved + (SIDEBAR - moved).min(right),
+    }
 }
 
 fn menus(app: &NSApplication, delegate: &App) {
@@ -496,6 +1246,8 @@ fn menus(app: &NSApplication, delegate: &App) {
         false,
     );
     separator(&griffo);
+    add(&griffo, "Settings…", sel!(showSettings:), ",", true);
+    separator(&griffo);
     let services = add_menu_item(&griffo, mtm, "Services");
     app.setServicesMenu(Some(&services));
     separator(&griffo);
@@ -514,12 +1266,22 @@ fn menus(app: &NSApplication, delegate: &App) {
     let file = add_menu("File");
     add(&file, "Open…", sel!(openDocument:), "o", true);
     add(&file, "Close", sel!(performClose:), "w", false);
+    add(&file, "Save…", sel!(saveDocument:), "s", true);
     let edit = add_menu("Edit");
+    add(&edit, "Undo Delete Pages", sel!(undoDeletion:), "z", true);
+    separator(&edit);
     add(&edit, "Cut", sel!(cut:), "x", false);
     add(&edit, "Copy", sel!(copy:), "c", false);
     add(&edit, "Paste", sel!(paste:), "v", false);
     add(&edit, "Select All", sel!(selectAll:), "a", false);
+    separator(&edit);
+    add(&edit, "Find…", sel!(beginFind:), "f", true);
+    add(&edit, "Find Next", sel!(findNext:), "g", true);
+    add(&edit, "Find Previous", sel!(findPrevious:), "G", true);
     let view = add_menu("View");
+    add(&view, "Show Sidebar", sel!(toggleSidebar:), "s", true)
+        .setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    separator(&view);
     add(&view, "Zoom In", sel!(zoomIn:), "+", true);
     let equals = add(&view, "Zoom In", sel!(zoomIn:), "=", true);
     equals.setHidden(true);
@@ -550,4 +1312,24 @@ fn add_menu_item(parent: &NSMenu, mtm: MainThreadMarker, title: &str) -> Retaine
     item.setSubmenu(Some(&menu));
     parent.addItem(&item);
     menu
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_stays_put_when_there_is_room_on_the_left() {
+        let screen = rect(0., 0., 1600., 1000.);
+        let open = room_for_sidebar(rect(400., 50., 680., 912.), screen);
+        assert_eq!((open.moved, open.grown), (240., 240.));
+        let open = room_for_sidebar(rect(100., 50., 680., 912.), screen);
+        assert_eq!((open.moved, open.grown), (100., 240.));
+        let open = room_for_sidebar(rect(100., 50., 1450., 912.), screen);
+        assert_eq!((open.moved, open.grown), (100., 150.));
+        let open = room_for_sidebar(screen, screen);
+        assert_eq!((open.moved, open.grown), (0., 0.));
+        let frame = rect(100., 50., 680., 912.);
+        assert_eq!(widened(widened(frame, 100., 240.), -100., -240.), frame);
+    }
 }

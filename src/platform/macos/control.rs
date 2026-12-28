@@ -1,0 +1,452 @@
+use std::{
+    cell::{Cell, RefCell},
+    time::Instant,
+};
+
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, rc::Retained, runtime::AnyObject,
+    runtime::Sel, sel,
+};
+use objc2_app_kit::{
+    NSAttributedStringNSStringDrawing, NSBezierPath, NSButton, NSEvent, NSEventMask, NSEventType,
+    NSFocusRingType, NSGraphicsContext, NSLineCapStyle, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindingRule,
+};
+use objc2_foundation::{NSObject, NSPoint, NSRect, NSString};
+
+use crate::{
+    colors::{Rgb, ink},
+    document::Theme,
+};
+
+use super::{
+    layout::rect,
+    paper::{Weight, color, icon, label, secondary, text_width, theme},
+    prefs,
+};
+
+pub(super) const FRAME: f64 = 1.0 / 60.0;
+const MORPH: f64 = 0.28;
+
+pub(super) enum Kind {
+    Sidebar,
+    Switch,
+    Word(String),
+    Link(String),
+    Dot,
+}
+
+pub(super) struct ControlState {
+    kind: Kind,
+    current: Cell<bool>,
+    fill: Cell<Option<Rgb>>,
+    hovered: Cell<bool>,
+    hover: Cell<f64>,
+    ticking: Cell<bool>,
+    dark: Cell<Option<bool>>,
+    morphing: Cell<Option<Instant>>,
+    tracking: RefCell<Option<Retained<NSTrackingArea>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSButton))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GriffoControl"]
+    #[ivars = ControlState]
+    pub(super) struct Control;
+
+    impl Control {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _: NSRect) { self.paint(); }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn can_move_window(&self) -> bool { false }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn first_mouse(&self, _: Option<&NSEvent>) -> bool { true }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking(&self) {
+            unsafe { objc2::msg_send![super(self), updateTrackingAreas] }
+            track(self, &self.ivars().tracking, NSTrackingAreaOptions::MouseEnteredAndExited);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn entered(&self, _: &NSEvent) { self.set_hovered(true); }
+
+        #[unsafe(method(mouseExited:))]
+        fn exited(&self, _: &NSEvent) { self.set_hovered(false); }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            unsafe { objc2::msg_send![super(self), viewDidChangeEffectiveAppearance] }
+            if matches!(self.ivars().kind, Kind::Switch) { self.follow_theme(); }
+            self.redraw();
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first(&self) -> bool {
+            self.redraw();
+            unsafe { objc2::msg_send![super(self), becomeFirstResponder] }
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first(&self) -> bool {
+            self.redraw();
+            unsafe { objc2::msg_send![super(self), resignFirstResponder] }
+        }
+
+        #[unsafe(method(tick:))]
+        fn tick(&self, _: Option<&AnyObject>) { self.advance(); }
+    }
+);
+
+impl Control {
+    pub fn new(
+        mtm: MainThreadMarker,
+        kind: Kind,
+        name: &str,
+        frame: NSRect,
+        target: Option<&AnyObject>,
+        action: Sel,
+    ) -> Retained<Self> {
+        let on_press = matches!(kind, Kind::Word(_));
+        let state = ControlState {
+            kind,
+            current: Cell::new(false),
+            fill: Cell::new(None),
+            hovered: Cell::new(false),
+            hover: Cell::new(0.0),
+            ticking: Cell::new(false),
+            dark: Cell::new(None),
+            morphing: Cell::new(None),
+            tracking: RefCell::default(),
+        };
+        let view: Retained<Self> = unsafe {
+            objc2::msg_send![super(mtm.alloc::<Self>().set_ivars(state)), initWithFrame: frame]
+        };
+        let name = NSString::from_str(name);
+        view.setTitle(&name);
+        view.setBordered(false);
+        view.setFocusRingType(NSFocusRingType::None);
+        describe(&view, &name);
+        unsafe {
+            view.setTarget(target);
+            view.setAction(Some(action));
+        }
+        if on_press {
+            view.sendActionOn(NSEventMask::LeftMouseDown);
+        }
+        view
+    }
+
+    pub fn word(
+        mtm: MainThreadMarker,
+        text: &str,
+        x: f64,
+        y: f64,
+        target: Option<&AnyObject>,
+        action: Sel,
+    ) -> Retained<Self> {
+        let width = text_width(text, 13.0, Weight::Medium).ceil();
+        Self::new(
+            mtm,
+            Kind::Word(text.into()),
+            text,
+            rect(x - 8.0, y - 6.0, width + 16.0, 28.0),
+            target,
+            action,
+        )
+    }
+
+    pub fn link(
+        mtm: MainThreadMarker,
+        text: &str,
+        x: f64,
+        y: f64,
+        target: Option<&AnyObject>,
+        action: Sel,
+    ) -> Retained<Self> {
+        let width = text_width(text, 13.0, Weight::Regular).ceil();
+        Self::new(
+            mtm,
+            Kind::Link(text.into()),
+            text,
+            rect(x - 8.0, y - 6.0, width + 16.0, 28.0),
+            target,
+            action,
+        )
+    }
+
+    pub fn set_current(&self, current: bool) {
+        self.ivars().current.set(current);
+        let value = objc2_foundation::NSNumber::new_bool(current);
+        let _: () = unsafe { objc2::msg_send![self, setAccessibilityValue: &*value] };
+        self.redraw();
+    }
+
+    pub fn set_fill(&self, fill: Option<Rgb>) {
+        self.ivars().fill.set(fill);
+        self.redraw();
+    }
+
+    fn redraw(&self) {
+        let view: &NSView = self;
+        view.setNeedsDisplay(true);
+    }
+
+    fn set_hovered(&self, hovered: bool) {
+        self.ivars().hovered.set(hovered);
+        if prefs::reduce_motion() {
+            self.ivars().hover.set(f64::from(u8::from(hovered)));
+            self.redraw();
+        } else {
+            self.start_ticking();
+        }
+    }
+
+    fn follow_theme(&self) {
+        let dark = theme(self) == Theme::Dark;
+        let name = if dark {
+            "Switch to light"
+        } else {
+            "Switch to dark"
+        };
+        let name = NSString::from_str(name);
+        describe(self, &name);
+        self.setToolTip(Some(&name));
+        let before = self.ivars().dark.replace(Some(dark));
+        if before.is_some_and(|before| before != dark) && !prefs::reduce_motion() {
+            self.ivars().morphing.set(Some(Instant::now()));
+            self.start_ticking();
+        }
+    }
+
+    fn start_ticking(&self) {
+        if !self.ivars().ticking.replace(true) {
+            later(self, sel!(tick:), FRAME);
+        }
+    }
+
+    fn advance(&self) {
+        let s = self.ivars();
+        let goal = f64::from(u8::from(s.hovered.get()));
+        let step = FRAME / 0.1;
+        let hover = s.hover.get();
+        s.hover.set(hover + (goal - hover).clamp(-step, step));
+        if s.morphing
+            .get()
+            .is_some_and(|start| start.elapsed().as_secs_f64() > MORPH)
+        {
+            s.morphing.set(None);
+        }
+        self.redraw();
+        s.ticking.set(false);
+        if s.hover.get() != goal || s.morphing.get().is_some() {
+            self.start_ticking();
+        }
+    }
+
+    fn paint(&self) {
+        let s = self.ivars();
+        let theme = theme(self);
+        let bounds = self.bounds();
+        let middle = NSPoint::new(bounds.size.width / 2.0, bounds.size.height / 2.0);
+        let tint = |rest: Rgb| {
+            if self.isHighlighted() {
+                secondary(theme)
+            } else {
+                rest.mix(ink(theme), s.hover.get())
+            }
+        };
+        let focus = match &s.kind {
+            Kind::Sidebar => {
+                paint_sidebar(middle, tint(icon(theme)));
+                rect(0.0, 0.0, bounds.size.width, bounds.size.height)
+            }
+            Kind::Switch => {
+                let elapsed = s.morphing.get().map(|start| start.elapsed().as_secs_f64());
+                paint_switch(middle, tint(icon(theme)), theme == Theme::Dark, elapsed);
+                rect(0.0, 0.0, bounds.size.width, bounds.size.height)
+            }
+            Kind::Word(text) => {
+                let (weight, tint) = if s.current.get() || self.isHighlighted() {
+                    (Weight::Medium, ink(theme))
+                } else {
+                    (Weight::Regular, tint(secondary(theme)))
+                };
+                label(text, 13.0, weight, tint).drawAtPoint(NSPoint::new(8.0, 6.0));
+                rect(3.0, 3.0, bounds.size.width - 6.0, 22.0)
+            }
+            Kind::Link(text) => {
+                let tint = if self.isHighlighted() {
+                    secondary(theme)
+                } else {
+                    ink(theme)
+                };
+                label(text, 13.0, Weight::Regular, tint).drawAtPoint(NSPoint::new(8.0, 6.0));
+                color(tint).set();
+                objc2_app_kit::NSRectFill(rect(8.0, 21.0, bounds.size.width - 16.0, 1.0));
+                rect(3.0, 3.0, bounds.size.width - 6.0, 22.0)
+            }
+            Kind::Dot => {
+                let circle = |radius: f64| {
+                    NSBezierPath::bezierPathWithOvalInRect(rect(
+                        middle.x - radius,
+                        middle.y - radius,
+                        radius * 2.0,
+                        radius * 2.0,
+                    ))
+                };
+                if let Some(fill) = s.fill.get() {
+                    color(fill).set();
+                    circle(8.0).fill();
+                } else {
+                    color(secondary(theme)).set();
+                    circle(7.5).stroke();
+                }
+                if s.current.get() {
+                    color(ink(theme)).set();
+                    let ring = circle(11.0);
+                    ring.setLineWidth(2.0);
+                    ring.stroke();
+                }
+                rect(0.0, 0.0, bounds.size.width, bounds.size.height)
+            }
+        };
+        if is_focused(self) {
+            focus_ring(focus, theme);
+        }
+    }
+}
+
+pub(super) fn is_focused(view: &NSView) -> bool {
+    view.window().is_some_and(|window| {
+        window.isKeyWindow()
+            && window.firstResponder().is_some_and(|first| {
+                std::ptr::addr_eq(Retained::as_ptr(&first), std::ptr::from_ref(view))
+            })
+    })
+}
+
+pub(super) fn focus_ring(frame: NSRect, theme: Theme) {
+    let inset = rect(
+        frame.origin.x + 1.0,
+        frame.origin.y + 1.0,
+        frame.size.width - 2.0,
+        frame.size.height - 2.0,
+    );
+    color(prefs::marks(theme).accent).set();
+    let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 4.0, 4.0);
+    ring.setLineWidth(2.0);
+    ring.stroke();
+}
+
+pub(super) fn describe(view: &NSObject, name: &NSString) {
+    let _: () = unsafe { objc2::msg_send![view, setAccessibilityLabel: name] };
+}
+
+pub(super) fn arrived_by_keyboard(view: &NSView) -> bool {
+    view.window()
+        .and_then(|window| window.currentEvent())
+        .is_some_and(|event| event.r#type() == NSEventType::KeyDown)
+}
+
+pub(super) fn later(object: &NSObject, action: Sel, delay: f64) {
+    unsafe {
+        objc2::msg_send![object, performSelector: action, withObject: None::<&AnyObject>, afterDelay: delay]
+    }
+}
+
+pub(super) fn cancel_later(object: &NSObject, action: Sel) {
+    unsafe {
+        objc2::msg_send![
+            objc2::class!(NSObject),
+            cancelPreviousPerformRequestsWithTarget: object,
+            selector: action,
+            object: None::<&AnyObject>
+        ]
+    }
+}
+
+pub(super) fn track(
+    view: &NSView,
+    slot: &RefCell<Option<Retained<NSTrackingArea>>>,
+    events: NSTrackingAreaOptions,
+) {
+    if slot.borrow().is_some() {
+        return;
+    }
+    let area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            objc2::AnyThread::alloc(),
+            rect(0.0, 0.0, 0.0, 0.0),
+            events
+                | NSTrackingAreaOptions::ActiveInKeyWindow
+                | NSTrackingAreaOptions::InVisibleRect,
+            Some(view),
+            None,
+        )
+    };
+    view.addTrackingArea(&area);
+    *slot.borrow_mut() = Some(area);
+}
+
+fn paint_sidebar(middle: NSPoint, tint: Rgb) {
+    color(tint).set();
+    let outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        rect(middle.x - 6.3, middle.y - 5.3, 12.6, 10.6),
+        2.4,
+        2.4,
+    );
+    outline.setLineWidth(1.4);
+    outline.stroke();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        rect(middle.x - 4.6, middle.y - 3.6, 3.8, 7.2),
+        0.8,
+        0.8,
+    )
+    .fill();
+}
+
+fn paint_switch(middle: NSPoint, tint: Rgb, dark: bool, elapsed: Option<f64>) {
+    let ease = |t: f64| 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+    let toward = |progress: f64| if dark { progress } else { 1.0 - progress };
+    let sun = toward(elapsed.map_or(1.0, |t| ease(t / MORPH)));
+    let rays = toward(elapsed.map_or(1.0, |t| ease((t - if dark { 0.08 } else { 0.0 }) / 0.2)));
+    let circle =
+        |x: f64, y: f64, radius: f64| rect(x - radius, y - radius, radius * 2.0, radius * 2.0);
+    NSGraphicsContext::saveGraphicsState_class();
+    let clip = NSBezierPath::bezierPathWithRect(circle(middle.x, middle.y, 30.0));
+    clip.appendBezierPathWithOvalInRect(circle(
+        middle.x + 4.0 + 9.0 * sun,
+        middle.y - 3.8 - 9.0 * sun,
+        5.0,
+    ));
+    clip.setWindingRule(NSWindingRule::EvenOdd);
+    clip.addClip();
+    color(tint).set();
+    NSBezierPath::bezierPathWithOvalInRect(circle(middle.x, middle.y, 6.2 * (1.0 - 0.38 * sun)))
+        .fill();
+    NSGraphicsContext::restoreGraphicsState_class();
+    if rays > 0.0 {
+        color(tint).colorWithAlphaComponent(rays).set();
+        let path = NSBezierPath::bezierPath();
+        path.setLineWidth(1.4);
+        path.setLineCapStyle(NSLineCapStyle::Round);
+        for (x0, y0, x1, y1) in [
+            (8.0, 0.6, 8.0, 2.2),
+            (8.0, 13.8, 8.0, 15.4),
+            (0.6, 8.0, 2.2, 8.0),
+            (13.8, 8.0, 15.4, 8.0),
+            (2.8, 2.8, 3.9, 3.9),
+            (12.1, 12.1, 13.2, 13.2),
+            (2.8, 13.2, 3.9, 12.1),
+            (12.1, 3.9, 13.2, 2.8),
+        ] {
+            path.moveToPoint(NSPoint::new(middle.x - 8.0 + x0, middle.y - 8.0 + y0));
+            path.lineToPoint(NSPoint::new(middle.x - 8.0 + x1, middle.y - 8.0 + y1));
+        }
+        path.stroke();
+    }
+}

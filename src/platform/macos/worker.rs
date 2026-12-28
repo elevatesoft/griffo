@@ -20,11 +20,8 @@ pub(super) enum Request {
     Open(PathBuf, Option<String>),
     Render(RenderKey),
     Text(usize),
-    #[allow(dead_code)]
     Outline(u64),
-    #[allow(dead_code)]
     SearchPage(u64, usize, String),
-    #[allow(dead_code)]
     SaveCopy(u64, PathBuf, Vec<usize>),
 }
 
@@ -32,11 +29,8 @@ pub(super) enum Response {
     Opened(PathBuf, Result<Vec<Page>, OpenError>),
     Rendered(RenderKey, Result<Raster, OpenError>),
     Text(usize, Vec<Glyph>),
-    #[allow(dead_code)]
     Outline(u64, Vec<OutlineEntry>),
-    #[allow(dead_code)]
     SearchPage(u64, usize, Vec<SearchHit>),
-    #[allow(dead_code)]
     SavedCopy(u64, Result<(), SaveError>),
 }
 
