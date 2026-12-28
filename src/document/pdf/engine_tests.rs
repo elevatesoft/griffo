@@ -369,6 +369,40 @@ fn editability_reports_document_wide_restrictions_without_saving() {
 }
 
 #[test]
+fn raster_validation_rejects_a_changed_page_in_a_large_batch() {
+    let count = 36usize;
+    let last = count + 3;
+    let make = |change: bool| {
+        let kids: String = (3..last).map(|id| format!("{id} 0 R ")).collect();
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {count} /MediaBox [0 0 300 300] >>"),
+        ];
+        for id in 3..last {
+            let contents = if change && id == last - 1 {
+                format!("/Contents {last} 0 R")
+            } else {
+                String::new()
+            };
+            objects.push(format!("<< /Type /Page /Parent 2 0 R {contents} >>"));
+        }
+        let stream = "0 0 300 300 re f\n";
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}endstream",
+            stream.len()
+        ));
+        FixedPdf::from_bytes(pdf(&objects), None).unwrap()
+    };
+    let original = make(false);
+    let kept: Vec<_> = (0..count).collect();
+    assert!(original.validate_rasters(&make(false), &kept).is_ok());
+    assert!(matches!(
+        original.validate_rasters(&make(true), &kept),
+        Err(SaveError::Fidelity)
+    ));
+}
+
+#[test]
 fn in_place_save_preserves_mode_and_xattrs_and_refuses_external_edits() {
     let dir = std::env::temp_dir().join(format!("griffo-in-place-test-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
