@@ -10,8 +10,6 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod apple;
-#[cfg(target_os = "macos")]
-mod file_save;
 mod search;
 
 use hayro::{
@@ -33,9 +31,9 @@ use hayro::{
     vello_cpu::color::{AlphaColor, palette::css::WHITE},
 };
 
-use super::{Glyph, OpenError, Page, Raster, SearchHit, Theme};
 #[cfg(target_os = "macos")]
-use super::{OutlineEntry, SaveError};
+use super::OutlineEntry;
+use super::{Glyph, OpenError, Page, Raster, SearchHit, Theme};
 
 const FILE_LIMIT: u64 = 256 * 1024 * 1024;
 const PAGE_LIMIT: usize = 20_000;
@@ -49,20 +47,10 @@ pub(crate) struct FixedPdf {
     failed_geometry: Vec<usize>,
     #[cfg(target_os = "macos")]
     outline: std::cell::OnceCell<Vec<OutlineEntry>>,
-    #[cfg(target_os = "macos")]
-    source: Option<file_save::Source>,
 }
 
 impl FixedPdf {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, OpenError> {
-        #[cfg(target_os = "macos")]
-        let (requested, resolved) = {
-            let requested = std::path::absolute(path).map_err(OpenError::Io)?;
-            let resolved = std::fs::canonicalize(&requested).map_err(OpenError::Io)?;
-            (requested, resolved)
-        };
-        #[cfg(target_os = "macos")]
-        let path = resolved.as_path();
         let mut file = File::open(path).map_err(OpenError::Io)?;
         let meta = file.metadata().map_err(OpenError::Io)?;
         if !meta.is_file() {
@@ -79,15 +67,6 @@ impl FixedPdf {
         if bytes.len() as u64 > FILE_LIMIT {
             return Err(OpenError::TooLarge);
         }
-        #[cfg(target_os = "macos")]
-        {
-            let source = file_save::Source::for_open(requested, resolved, &meta);
-            source.check().map_err(|_| OpenError::Damaged)?;
-            let mut document = Self::from_bytes(bytes, password)?;
-            document.source = Some(source);
-            Ok(document)
-        }
-        #[cfg(not(target_os = "macos"))]
         Self::from_bytes(bytes, password)
     }
 
@@ -162,8 +141,6 @@ impl FixedPdf {
             failed_geometry,
             #[cfg(target_os = "macos")]
             outline,
-            #[cfg(target_os = "macos")]
-            source: None,
         })
     }
 
@@ -182,66 +159,6 @@ impl FixedPdf {
             return Vec::new();
         }
         search::find(&self.glyphs(index), query)
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn save_copy(&self, path: &Path, keep: &[usize]) -> Result<(), SaveError> {
-        self.check_save(keep)?;
-        file_save::check_destination(path)?;
-        apple::with_rewritten_pdf(self, keep, |bytes| file_save::publish_copy(path, bytes))
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
-        let source = self.source.as_ref().ok_or(SaveError::Unsupported)?;
-        source.check()?;
-        self.check_save(keep)?;
-        let original = self.pdf.data().as_ref();
-        apple::with_rewritten_pdf(self, keep, |bytes| source.replace(original, bytes))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn check_save(&self, keep: &[usize]) -> Result<(), SaveError> {
-        if keep.is_empty()
-            || keep.last().is_some_and(|&page| page >= self.pages.len())
-            || keep.windows(2).any(|pair| pair[0] >= pair[1])
-        {
-            return Err(SaveError::InvalidPages);
-        }
-        for object in self.pdf.objects() {
-            let dict = match &object {
-                Object::Dict(dict) => dict,
-                Object::Stream(stream) => stream.dict(),
-                _ => continue,
-            };
-            use hayro::hayro_syntax::object::Name;
-            if dict
-                .get::<Name<'_>>(b"Type")
-                .is_some_and(|name| matches!(name.as_ref(), b"Sig" | b"DocTimeStamp"))
-                || dict
-                    .get::<Name<'_>>(b"FT")
-                    .is_some_and(|name| name.as_ref() == b"Sig")
-                || dict.contains_key(b"ByteRange")
-                || dict.contains_key(b"Perms")
-            {
-                return Err(SaveError::Signed);
-            }
-            if dict
-                .get::<Name<'_>>(b"Type")
-                .is_some_and(|name| name.as_ref() == b"EmbeddedFile")
-                || dict.contains_key(b"XFA")
-                || dict.contains_key(b"Collection")
-                || dict.contains_key(b"EmbeddedFiles")
-            {
-                return Err(SaveError::Unsupported);
-            }
-        }
-        if !self.failed_geometry.is_empty()
-            || self.pdf.pages().iter().any(|page| !readable_contents(page))
-        {
-            return Err(SaveError::Damaged);
-        }
-        Ok(())
     }
 
     pub fn render(

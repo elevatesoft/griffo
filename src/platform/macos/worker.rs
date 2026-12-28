@@ -5,9 +5,7 @@ use std::{
     thread,
 };
 
-use crate::document::{
-    FixedPdf, Glyph, OpenError, OutlineEntry, Page, Raster, SaveError, SearchHit, Theme,
-};
+use crate::document::{FixedPdf, Glyph, OpenError, OutlineEntry, Page, Raster, SearchHit, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RenderKey {
@@ -16,14 +14,20 @@ pub(super) struct RenderKey {
     pub theme: Theme,
 }
 
+#[allow(dead_code)]
+pub(super) struct Save {
+    pub path: PathBuf,
+    pub copy: bool,
+    pub keep: Vec<usize>,
+}
+
 pub(super) enum Request {
     Open(PathBuf, Option<String>),
     Render(RenderKey),
     Text(usize),
     Outline(u64),
     SearchPage(u64, usize, String),
-    SaveCopy(u64, PathBuf, Vec<usize>),
-    SaveInPlace(u64, Vec<usize>),
+    Save(u64, Save),
 }
 
 pub(super) enum Response {
@@ -32,8 +36,7 @@ pub(super) enum Response {
     Text(usize, Vec<Glyph>),
     Outline(u64, Vec<OutlineEntry>),
     SearchPage(u64, usize, Vec<SearchHit>),
-    SavedCopy(u64, Result<(), SaveError>),
-    SavedInPlace(u64, Result<(), SaveError>),
+    Saved(u64, Result<(), String>),
 }
 
 pub(super) fn start() -> Sender<Request> {
@@ -42,12 +45,10 @@ pub(super) fn start() -> Sender<Request> {
         .name("griffo-pdf".into())
         .spawn(move || {
             let mut document = None::<FixedPdf>;
-            let mut damaged = false;
             while let Ok(request) = rx.recv() {
                 let response = match request {
                     Request::Open(path, password) => {
                         document = None;
-                        damaged = false;
                         let opened =
                             guarded(|| FixedPdf::open(&path, password.as_deref())).map(|pdf| {
                                 let pages = pdf.pages().to_vec();
@@ -63,9 +64,6 @@ pub(super) fn start() -> Sender<Request> {
                                 .ok_or(OpenError::Damaged)?
                                 .render(key.page, key.width, key.theme)
                         });
-                        damaged |= rendered
-                            .as_ref()
-                            .is_err_and(|e| matches!(e, OpenError::Damaged));
                         Response::Rendered(key, rendered)
                     }
                     Request::Text(page) => Response::Text(
@@ -92,16 +90,9 @@ pub(super) fn start() -> Sender<Request> {
                         })
                         .unwrap_or_default(),
                     ),
-                    Request::SaveCopy(token, path, keep) => Response::SavedCopy(
-                        token,
-                        save(document.as_ref(), damaged, |pdf| {
-                            pdf.save_copy(&path, &keep)
-                        }),
-                    ),
-                    Request::SaveInPlace(token, keep) => Response::SavedInPlace(
-                        token,
-                        save(document.as_ref(), damaged, |pdf| pdf.save_in_place(&keep)),
-                    ),
+                    Request::Save(token, _) => {
+                        Response::Saved(token, Err("Griffo can’t save PDFs yet.".into()))
+                    }
                 };
                 dispatch2::DispatchQueue::main().exec_async(move || super::receive(response));
             }
@@ -112,16 +103,4 @@ pub(super) fn start() -> Sender<Request> {
 
 fn guarded<T>(work: impl FnOnce() -> Result<T, OpenError>) -> Result<T, OpenError> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(OpenError::Damaged))
-}
-
-fn save(
-    pdf: Option<&FixedPdf>,
-    damaged: bool,
-    write: impl FnOnce(&FixedPdf) -> Result<(), SaveError>,
-) -> Result<(), SaveError> {
-    if damaged {
-        return Err(SaveError::Damaged);
-    }
-    let pdf = pdf.ok_or(SaveError::Damaged)?;
-    catch_unwind(AssertUnwindSafe(|| write(pdf))).unwrap_or(Err(SaveError::Damaged))
 }

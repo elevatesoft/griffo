@@ -1,26 +1,12 @@
-use std::fs;
-use std::{
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    process::Command,
-};
-
-use super::{FixedPdf, OpenError, OutlineEntry, SaveError, Theme};
-use hayro::hayro_syntax::object::{Name, Object};
+use super::{FixedPdf, OpenError, OutlineEntry, Theme};
 
 fn bookmarked_pdf() -> Vec<u8> {
-    bookmarked_pdf_with_section(b"/A << /S /GoTo /D [4 0 R /Fit] >>", false)
+    bookmarked_pdf_with_section(b"/A << /S /GoTo /D [4 0 R /Fit] >>")
 }
 
-fn bookmarked_pdf_with_invisible_text() -> Vec<u8> {
-    bookmarked_pdf_with_section(b"/A << /S /GoTo /D [4 0 R /Fit] >>", true)
-}
-
-fn bookmarked_pdf_with_section(section: &[u8], invisible: bool) -> Vec<u8> {
+fn bookmarked_pdf_with_section(section: &[u8]) -> Vec<u8> {
     let stream = |word, shade| {
-        let draw_mode = if invisible { "3 Tr " } else { "" };
-        let body = format!(
-            "{shade} g 30 150 45 55 re f\nBT /F1 24 Tf {draw_mode}50 55 Td ({word}) Tj ET\n"
-        );
+        let body = format!("{shade} g 30 150 45 55 re f\nBT /F1 24 Tf 50 55 Td ({word}) Tj ET\n");
         format!("<< /Length {} >>\nstream\n{body}endstream", body.len())
     };
     pdf(&[
@@ -39,7 +25,7 @@ fn bookmarked_pdf_with_section(section: &[u8], invisible: bool) -> Vec<u8> {
 
 #[test]
 fn outline_tolerates_a_bad_destination_and_next_cycle() {
-    let warning = bookmarked_pdf_with_section(b"/Dest [99 0 R /Fit] /Next 10 0 R", false);
+    let warning = bookmarked_pdf_with_section(b"/Dest [99 0 R /Fit] /Next 10 0 R");
     let doc = FixedPdf::from_bytes(warning, None).unwrap();
     let entries = doc.outline();
     assert!(
@@ -70,33 +56,6 @@ fn pdf(objects: &[String]) -> Vec<u8> {
     file.into_bytes()
 }
 
-fn incremental_fixture() -> Vec<u8> {
-    let mut bytes = bookmarked_pdf_with_invisible_text();
-    let text = std::str::from_utf8(&bytes).unwrap();
-    let prior = text
-        .rsplit_once("startxref\n")
-        .unwrap()
-        .1
-        .lines()
-        .next()
-        .unwrap();
-    let prior: usize = prior.parse().unwrap();
-    let size: usize = text
-        .rsplit_once("/Size ")
-        .unwrap()
-        .1
-        .split_ascii_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let object_offset = bytes.len();
-    bytes.extend(format!("{size} 0 obj\n<< /Title (Updated PDF) >>\nendobj\n").bytes());
-    let xref = bytes.len();
-    bytes.extend(format!("xref\n{size} 1\n{object_offset:010} 00000 n \ntrailer\n<< /Size {} /Root 1 0 R /Info {size} 0 R /Prev {prior} >>\nstartxref\n{xref}\n%%EOF\n", size+1).bytes());
-    bytes
-}
-
 #[test]
 fn outline_resolves_nested_bookmarks_and_local_go_to_actions() {
     let doc = FixedPdf::from_bytes(bookmarked_pdf(), None).unwrap();
@@ -115,98 +74,6 @@ fn outline_resolves_nested_bookmarks_and_local_go_to_actions() {
             },
         ],
     );
-}
-
-#[test]
-fn saves_a_readable_copy_without_touching_an_existing_file() {
-    let dir = std::env::temp_dir().join(format!("griffo-engine-test-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(dir.clone());
-    let input = dir.join("original.pdf");
-    let output = dir.join("edited.pdf");
-    let verbatim = bookmarked_pdf();
-    fs::write(&input, &verbatim).unwrap();
-    let verbatim_doc = FixedPdf::open(&input, None).unwrap();
-    assert!(matches!(
-        verbatim_doc.save_in_place(&[1]),
-        Err(SaveError::Fidelity)
-    ));
-    assert_eq!(fs::read(&input).unwrap(), verbatim);
-    let source = incremental_fixture();
-    fs::write(&input, &source).unwrap();
-    let doc = FixedPdf::open(&input, None).unwrap();
-    for invalid in [&[][..], &[1, 0], &[0, 0], &[2]] {
-        assert!(matches!(
-            doc.save_copy(&output, invalid),
-            Err(SaveError::InvalidPages)
-        ));
-    }
-    assert!(matches!(
-        doc.save_copy(&input, &[1]),
-        Err(SaveError::Exists)
-    ));
-    doc.save_copy(&output, &[1]).unwrap();
-    assert_eq!(doc.pages().len(), 2);
-    assert_eq!(fs::read(input).unwrap(), source);
-    let edited = fs::read(&output).unwrap();
-    let copy = FixedPdf::open(&output, None).unwrap();
-    assert_eq!(copy.pages().len(), 1);
-    assert_eq!(copy.search_page(0, "second page").len(), 1);
-    assert!(copy.search_page(0, "first page").is_empty());
-    assert!(
-        copy.outline()
-            .iter()
-            .any(|entry| entry.title == "Section" && entry.page == Some(0)),
-        "{:?}",
-        copy.outline()
-    );
-    let mut physical_pages = 0;
-    for object in copy.pdf.objects() {
-        match object {
-            Object::Dict(dict)
-                if dict
-                    .get::<Name<'_>>(b"Type")
-                    .is_some_and(|n| n.as_ref() == b"Page") =>
-            {
-                physical_pages += 1
-            }
-            Object::Stream(stream) => assert!(
-                !stream
-                    .decoded()
-                    .unwrap()
-                    .windows(b"REMOVED-7D92A1".len())
-                    .any(|w| w == b"REMOVED-7D92A1")
-            ),
-            _ => {}
-        }
-    }
-    assert_eq!(physical_pages, 1);
-    assert!(
-        !edited
-            .windows(b"REMOVED-7D92A1".len())
-            .any(|w| w == b"REMOVED-7D92A1")
-    );
-    assert_eq!(edited.windows(9).filter(|w| *w == b"startxref").count(), 1);
-    assert!(matches!(
-        doc.save_copy(&output, &[0]),
-        Err(SaveError::Exists)
-    ));
-    assert_eq!(fs::read(output).unwrap(), edited);
-
-    let truncated = source.strip_suffix(b"%%EOF\n").unwrap().to_vec();
-    let recovered = FixedPdf::from_bytes(truncated, None).unwrap();
-    let rejected = dir.join("rejected.pdf");
-    assert!(matches!(
-        recovered.save_copy(&rejected, &[1]),
-        Err(SaveError::Damaged)
-    ));
-    assert!(!rejected.exists());
 }
 
 #[test]
@@ -242,87 +109,6 @@ fn find_recognizes_a_tight_implicit_word_space() {
     .unwrap();
     assert_eq!(doc.search_page(0, "TYPE THEORY").len(), 1);
     assert!(doc.search_page(0, "typetheory").is_empty());
-}
-
-#[test]
-fn refuses_signed_documents_before_rewriting() {
-    let mut bytes = bookmarked_pdf();
-    let at = bytes.windows(11).position(|w| w == b"/Type /Font").unwrap();
-    bytes[at..at + 11].copy_from_slice(b"/Type /Sig ");
-    let doc = FixedPdf::from_bytes(bytes, None).unwrap();
-    assert!(matches!(
-        doc.save_copy(std::path::Path::new("unused.pdf"), &[1]),
-        Err(SaveError::Signed)
-    ));
-}
-
-#[test]
-fn in_place_save_preserves_mode_and_xattrs_and_refuses_external_edits() {
-    let dir = std::env::temp_dir().join(format!("griffo-in-place-test-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let source = dir.join("original.pdf");
-    let moved = dir.join("other.pdf");
-    let bytes = bookmarked_pdf_with_invisible_text();
-    fs::write(&source, &bytes).unwrap();
-    fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
-    let attr = "com.apple.metadata:_kMDItemUserTags";
-    assert!(
-        Command::new("/usr/bin/xattr")
-            .args(["-w", attr, "(Blue)"])
-            .arg(&source)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let before = FixedPdf::open(&source, None).unwrap();
-    let inode = fs::metadata(&source).unwrap().ino();
-    assert!(matches!(
-        before.save_in_place(&[]),
-        Err(SaveError::InvalidPages)
-    ));
-    assert_eq!(fs::read(&source).unwrap(), bytes);
-    before.save_in_place(&[1]).unwrap();
-    assert_eq!(before.pages().len(), 2);
-    let after = FixedPdf::open(&source, None).unwrap();
-    let meta = fs::metadata(&source).unwrap();
-    assert_ne!(meta.ino(), inode);
-    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
-    let xattr = Command::new("/usr/bin/xattr")
-        .args(["-p", attr])
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(xattr.status.success());
-    assert_eq!(xattr.stdout, b"(Blue)\n");
-    assert_eq!(after.pages().len(), 1);
-    assert_eq!(after.search_page(0, "second page").len(), 1);
-    let saved = fs::read(&source).unwrap();
-    assert!(matches!(
-        before.save_in_place(&[0]),
-        Err(SaveError::SourceChanged)
-    ));
-    assert_eq!(fs::read(&source).unwrap(), saved);
-
-    fs::rename(&source, &moved).unwrap();
-    fs::write(&source, &saved).unwrap();
-    assert!(matches!(
-        after.save_in_place(&[0]),
-        Err(SaveError::SourceChanged)
-    ));
-    assert_eq!(fs::read(&source).unwrap(), saved);
-    assert_eq!(fs::read(&moved).unwrap(), saved);
-
-    let external = FixedPdf::open(&source, None).unwrap();
-    fs::write(&source, &bytes).unwrap();
-    assert!(matches!(
-        external.save_in_place(&[0]),
-        Err(SaveError::SourceChanged)
-    ));
-    assert_eq!(fs::read(&source).unwrap(), bytes);
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-    fs::remove_file(source).unwrap();
-    fs::remove_file(moved).unwrap();
-    fs::remove_dir(dir).unwrap();
 }
 
 #[test]

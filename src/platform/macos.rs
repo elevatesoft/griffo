@@ -37,7 +37,7 @@ use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL,
 
 use crate::{
     colors::Appearance,
-    document::{OpenError, Page, SaveError, Theme},
+    document::{OpenError, Page, Theme},
     edits::Edits,
 };
 use canvas::Canvas;
@@ -46,7 +46,7 @@ use layout::{fit, rect};
 use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
 use reveal::Outgoing;
 use sidebar::Sidebar;
-use worker::{Request, Response};
+use worker::{Request, Response, Save};
 
 thread_local! {
     static DELEGATE: RefCell<Option<Retained<App>>> = const { RefCell::new(None) };
@@ -80,12 +80,6 @@ struct Reader {
 }
 
 const PAGE_DELETION: bool = false;
-
-struct Save {
-    path: PathBuf,
-    copy: bool,
-    keep: Vec<usize>,
-}
 
 enum Leave {
     Close,
@@ -663,13 +657,13 @@ impl App {
         self.pump();
     }
 
-    fn saved(&self, result: Result<(), SaveError>) {
+    fn saved(&self, result: Result<(), String>) {
         let (path, leave) = {
             let mut s = self.ivars().reader.borrow_mut();
             (s.saving.take(), s.after_save.take())
         };
         if let Err(error) = result {
-            self.alert("The PDF wasn’t saved", &error.to_string());
+            self.alert("The PDF wasn’t saved", &error);
             return;
         }
         let place = self.parts().canvas.map(|canvas| canvas.place());
@@ -893,13 +887,9 @@ impl App {
         let request = if let Some((path, password)) = s.pending.take() {
             s.opening = Some(path.clone());
             Some(Request::Open(path, password))
-        } else if let Some(Save { path, copy, keep }) = s.save.take() {
-            s.saving = Some(path.clone());
-            Some(if copy {
-                Request::SaveCopy(s.document, path, keep)
-            } else {
-                Request::SaveInPlace(s.document, keep)
-            })
+        } else if let Some(save) = s.save.take() {
+            s.saving = Some(save.path.clone());
+            Some(Request::Save(s.document, save))
         } else {
             self.background(&mut s)
         };
@@ -981,9 +971,7 @@ impl App {
                     canvas.text(page, glyphs);
                 }
             }
-            Response::Outline(document, _)
-            | Response::SavedCopy(document, _)
-            | Response::SavedInPlace(document, _)
+            Response::Outline(document, _) | Response::Saved(document, _)
                 if document != self.ivars().reader.borrow().document => {}
             Response::Outline(_, entries) => {
                 let parts = self.parts();
@@ -997,7 +985,7 @@ impl App {
                 }
                 self.follow();
             }
-            Response::SavedCopy(_, result) | Response::SavedInPlace(_, result) => {
+            Response::Saved(_, result) => {
                 self.saved(result);
             }
         }

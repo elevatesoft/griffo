@@ -54,43 +54,6 @@ pub(crate) struct SearchHit {
 }
 
 #[derive(Debug)]
-pub(crate) enum SaveError {
-    InvalidPages,
-    Unsupported,
-    Signed,
-    Encrypted,
-    Damaged,
-    Fidelity,
-    Exists,
-    SourceChanged,
-    Io(io::Error),
-}
-
-impl fmt::Display for SaveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidPages => f.write_str("A PDF copy must keep at least one page, in order."),
-            Self::Unsupported => f.write_str("This PDF can’t be edited safely."),
-            Self::Signed => {
-                f.write_str("This PDF is signed. Removing pages would invalidate its signature.")
-            }
-            Self::Encrypted => {
-                f.write_str("This PDF is encrypted. Griffo can open it, but can’t remove pages.")
-            }
-            Self::Damaged => f.write_str("A readable PDF copy couldn’t be created."),
-            Self::Fidelity => f.write_str(
-                "Saving would change content on the pages you kept. The PDF was not changed.",
-            ),
-            Self::Exists => f.write_str("A file already exists at that location."),
-            Self::SourceChanged => {
-                f.write_str("This PDF changed on disk. Reopen it before saving.")
-            }
-            Self::Io(error) => write!(f, "The PDF copy couldn’t be written: {error}"),
-        }
-    }
-}
-
-#[derive(Debug)]
 pub(crate) enum OpenError {
     Password,
     WrongPassword,
