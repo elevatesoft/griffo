@@ -1,11 +1,13 @@
 mod canvas;
 mod control;
+mod font_list;
 mod layout;
 mod paper;
 mod prefs;
 mod reveal;
 mod settings;
 mod sidebar;
+mod typeface;
 mod worker;
 
 use std::{
@@ -418,6 +420,39 @@ fn prefs_changed() {
         let root = app.ivars().reader.borrow().root.clone();
         if let Some(root) = root {
             redraw(&root);
+        }
+    });
+}
+fn font_changed() {
+    with_app(|app| {
+        let root = app.ivars().reader.borrow().root.clone();
+        if let Some(root) = root {
+            refit(&root);
+            redraw(&root);
+        }
+    });
+}
+fn refit(view: &NSView) {
+    if let Some(control) = view.downcast_ref::<control::Control>() {
+        control.refit();
+    } else if let Some(field) = view.downcast_ref::<Field>() {
+        field.refit();
+    }
+    let children = view.subviews();
+    for index in 0..children.count() {
+        refit(&children.objectAtIndex(index));
+    }
+    if let Some(sidebar) = view.downcast_ref::<Sidebar>() {
+        sidebar.refit();
+    }
+}
+fn with_settings(use_settings: impl FnOnce(&settings::Settings)) {
+    with_app(|app| {
+        let window = app.ivars().reader.borrow().settings.clone();
+        if let Some(view) = window.and_then(|window| window.contentView())
+            && let Ok(view) = view.downcast::<settings::Settings>()
+        {
+            use_settings(&view);
         }
     });
 }

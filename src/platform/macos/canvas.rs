@@ -13,13 +13,12 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAttributedStringNSStringDrawing, NSBezierPath, NSBitmapImageRep, NSClipView,
-    NSCompositingOperation, NSDeviceRGBColorSpace, NSDownArrowFunctionKey, NSDragOperation,
-    NSDraggingDestination, NSDraggingInfo, NSEndFunctionKey, NSEvent, NSEventModifierFlags,
-    NSHomeFunctionKey, NSImage, NSImageCacheMode, NSLeftArrowFunctionKey, NSMenuItem,
-    NSMenuItemValidation, NSPageDownFunctionKey, NSPageUpFunctionKey, NSPasteboard,
-    NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill, NSRightArrowFunctionKey,
-    NSUpArrowFunctionKey, NSView, NSViewBoundsDidChangeNotification,
+    NSBezierPath, NSBitmapImageRep, NSClipView, NSCompositingOperation, NSDeviceRGBColorSpace,
+    NSDownArrowFunctionKey, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
+    NSEndFunctionKey, NSEvent, NSEventModifierFlags, NSHomeFunctionKey, NSImage, NSImageCacheMode,
+    NSLeftArrowFunctionKey, NSMenuItem, NSMenuItemValidation, NSPageDownFunctionKey,
+    NSPageUpFunctionKey, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill,
+    NSRightArrowFunctionKey, NSUpArrowFunctionKey, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize, NSString,
@@ -629,10 +628,10 @@ impl Canvas {
                     Weight::Regular,
                     secondary(theme),
                 )
-                .drawAtPoint(NSPoint::new(
+                .draw(
                     frame.size.width * 0.13,
                     frame.origin.y + frame.size.width * 0.08,
-                ));
+                );
             }
             if slot + 1 < s.layout.len() {
                 color(hairline(theme)).set();

@@ -87,13 +87,13 @@ fn save_pick(key: &str, pick: Pick) {
     }
 }
 
-fn read(key: &str) -> Option<String> {
+pub(super) fn read(key: &str) -> Option<String> {
     NSUserDefaults::standardUserDefaults()
         .stringForKey(&NSString::from_str(key))
         .map(|value| value.to_string())
 }
 
-fn write(key: &str, value: &str) {
+pub(super) fn write(key: &str, value: &str) {
     let value = NSString::from_str(value);
     unsafe {
         NSUserDefaults::standardUserDefaults()

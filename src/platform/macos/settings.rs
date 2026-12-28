@@ -1,28 +1,37 @@
 use std::cell::{Cell, RefCell};
 
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
     rc::Retained,
     runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
-    NSAttributedStringNSStringDrawing, NSBackingStoreType, NSColorPanel, NSColorSpace, NSControl,
-    NSControlTextEditingDelegate, NSRectFill, NSTextField, NSTextFieldDelegate, NSTextView, NSView,
+    NSBackingStoreType, NSColorPanel, NSColorSpace, NSControl, NSControlTextEditingDelegate,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSRectFill, NSScrollView, NSScrollerStyle,
+    NSTextField, NSTextFieldDelegate, NSTextView, NSView, NSViewBoundsDidChangeNotification,
     NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
 };
-use objc2_foundation::{NSNotification, NSPoint, NSRect, NSString, ns_string};
+use objc2_foundation::{
+    NSMutableAttributedString, NSNotification, NSNotificationCenter, NSPoint, NSRange, NSRect,
+    NSString, ns_string,
+};
 
 use crate::colors::{ACCENTS, Appearance, Choice, Pick, Prefs, Rgb, SELECTS, by_theme, ink, paper};
 
 use super::{
     control::{Control, Field, Kind, cancel_later, later},
+    font_list::FontList,
     layout::rect,
     paper::{Weight, color, hairline, label, secondary, theme},
-    prefs,
+    prefs, typeface,
 };
 
 const ROWS: [f64; 2] = [100.0, 140.0];
+const FONT: f64 = 180.0;
+const FONT_TAG: isize = 2;
+const CLOSED: f64 = 224.0;
+const OPEN: f64 = 440.0;
 
 struct Row {
     dots: Vec<Retained<Control>>,
@@ -30,8 +39,20 @@ struct Row {
     field: Retained<Field>,
 }
 
+struct Fonts {
+    field: Retained<Field>,
+    pinned: Retained<FontList>,
+    list: Retained<FontList>,
+    scroll: Retained<NSScrollView>,
+}
+
 #[derive(Default)]
 pub(super) struct SettingsState {
+    fonts: RefCell<Option<Fonts>>,
+    installed: RefCell<Vec<String>>,
+    families: RefCell<Vec<Option<String>>>,
+    active: Cell<usize>,
+    open: Cell<bool>,
     words: RefCell<Vec<Retained<Control>>>,
     rows: RefCell<Vec<Row>>,
     editing: Cell<Option<usize>>,
@@ -125,20 +146,36 @@ define_class!(
 
         #[unsafe(method(settleHex:))]
         fn settle_hex(&self, _: Option<&AnyObject>) { self.commit(false); }
+
+        #[unsafe(method(openFonts:))]
+        fn open_fonts(&self, _: Option<&AnyObject>) { self.open(); }
+
+        #[unsafe(method(listDidScroll:))]
+        fn list_did_scroll(&self, _: &NSNotification) { self.setNeedsDisplay(true); }
     }
 
     unsafe impl NSControlTextEditingDelegate for Settings {
         #[unsafe(method(controlTextDidBeginEditing:))]
-        fn did_begin(&self, notification: &NSNotification) { self.begin(notification); }
+        fn did_begin(&self, notification: &NSNotification) {
+            if !edits_font(notification) { self.begin(notification); }
+        }
 
         #[unsafe(method(controlTextDidChange:))]
         fn did_change(&self, notification: &NSNotification) {
+            if edits_font(notification) {
+                self.filter();
+                return;
+            }
             self.begin(notification);
             self.typed();
         }
 
         #[unsafe(method(controlTextDidEndEditing:))]
-        fn did_end(&self, _: &NSNotification) {
+        fn did_end(&self, notification: &NSNotification) {
+            if edits_font(notification) {
+                self.close();
+                return;
+            }
             cancel_later(self, sel!(settleHex:));
             self.ivars().editing.set(None);
             self.ivars().invalid.set(None);
@@ -146,7 +183,10 @@ define_class!(
         }
 
         #[unsafe(method(control:textView:doCommandBySelector:))]
-        fn command(&self, _: &NSControl, _: &NSTextView, command: Sel) -> bool {
+        fn command(&self, field: &NSControl, _: &NSTextView, command: Sel) -> bool {
+            if field.tag() == FONT_TAG {
+                return self.font_command(command).into();
+            }
             if command == sel!(insertNewline:) {
                 self.commit(true);
                 true
@@ -178,7 +218,7 @@ pub(super) fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
-            rect(0.0, 0.0, 492.0, 184.0),
+            rect(0.0, 0.0, 492.0, CLOSED),
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::FullSizeContentView,
@@ -197,12 +237,59 @@ pub(super) fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     window
 }
 
+fn field_text(text: &str, tint: Rgb) -> Retained<NSMutableAttributedString> {
+    let string = NSMutableAttributedString::initWithString(
+        NSMutableAttributedString::alloc(),
+        &NSString::from_str(text),
+    );
+    let range = NSRange::new(0, string.length());
+    let face = typeface::face(13.0, Weight::Regular);
+    unsafe {
+        string.addAttribute_value_range(NSFontAttributeName, &face.font, range);
+        string.addAttribute_value_range(NSForegroundColorAttributeName, &color(tint), range);
+    }
+    string
+}
+
+fn edits_font(notification: &NSNotification) -> bool {
+    notification
+        .object()
+        .and_then(|object| object.downcast::<NSTextField>().ok())
+        .is_some_and(|field| field.tag() == FONT_TAG)
+}
+
+pub(super) fn focused(field: &Field) {
+    if field.tag() == FONT_TAG {
+        super::with_settings(|settings| later(settings, sel!(openFonts:), 0.0));
+    }
+}
+
+pub(super) fn point_at(index: usize) {
+    super::with_settings(|settings| {
+        if let Some(fonts) = settings.ivars().fonts.borrow().as_ref() {
+            settings.activate(fonts, index, false);
+        }
+    });
+}
+
+pub(super) fn choose_font(index: usize) {
+    super::with_settings(|settings| settings.choose(index));
+}
+
+pub(super) fn choose_first(row: usize) {
+    choose_font(row);
+}
+
+pub(super) fn choose_later(row: usize) {
+    choose_font(row + 1);
+}
+
 impl Settings {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let view: Retained<Self> = unsafe {
             objc2::msg_send![
                 super(mtm.alloc::<Self>().set_ivars(SettingsState::default())),
-                initWithFrame: rect(0.0, 0.0, 492.0, 184.0)
+                initWithFrame: rect(0.0, 0.0, 492.0, CLOSED)
             ]
         };
         let mut x = 152.0;
@@ -259,8 +346,154 @@ impl Settings {
                 field,
             });
         }
+        view.add_fonts();
         view.refresh();
         view
+    }
+
+    fn add_fonts(&self) {
+        let mtm = self.mtm();
+        let field = Field::new(mtm, "Interface font", rect(150.0, FONT, 320.0, 17.0));
+        field.setTag(FONT_TAG);
+        unsafe { field.setDelegate(Some(ProtocolObject::from_ref(self))) };
+        self.addSubview(&field);
+        let pinned = FontList::new(mtm);
+        pinned.setFrameOrigin(NSPoint::new(0.0, FONT + 26.0));
+        let list = FontList::new(mtm);
+        let scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 492.0, 10.0));
+        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        scroll.setDrawsBackground(false);
+        scroll.setAutomaticallyAdjustsContentInsets(false);
+        scroll.setDocumentView(Some(&list));
+        let clip = scroll.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                self,
+                sel!(listDidScroll:),
+                Some(NSViewBoundsDidChangeNotification),
+                Some(&clip),
+            );
+        }
+        pinned.setHidden(true);
+        scroll.setHidden(true);
+        self.addSubview(&pinned);
+        self.addSubview(&scroll);
+        *self.ivars().fonts.borrow_mut() = Some(Fonts {
+            field,
+            pinned,
+            list,
+            scroll,
+        });
+    }
+
+    fn open(&self) {
+        let s = self.ivars();
+        if s.open.replace(true) {
+            return;
+        }
+        *s.installed.borrow_mut() = typeface::installed(self.mtm());
+        if let Some(fonts) = s.fonts.borrow().as_ref() {
+            fonts.field.setStringValue(ns_string!(""));
+        }
+        self.resize(OPEN);
+        self.filter();
+    }
+
+    fn close(&self) {
+        let s = self.ivars();
+        if !s.open.replace(false) {
+            return;
+        }
+        if let Some(fonts) = s.fonts.borrow().as_ref() {
+            fonts.pinned.setHidden(true);
+            fonts.scroll.setHidden(true);
+        }
+        self.resize(CLOSED);
+        self.refresh();
+    }
+
+    fn resize(&self, height: f64) {
+        let Some(window) = self.window() else { return };
+        let mut frame = window.frame();
+        frame.origin.y += frame.size.height - height;
+        frame.size.height = height;
+        if let Some(screen) = window.screen() {
+            frame.origin.y = frame.origin.y.max(screen.visibleFrame().origin.y);
+        }
+        window.setFrame_display(frame, true);
+    }
+
+    fn filter(&self) {
+        let s = self.ivars();
+        let fonts = s.fonts.borrow();
+        let Some(fonts) = fonts.as_ref().filter(|_| s.open.get()) else {
+            return;
+        };
+        let query = fonts.field.stringValue().to_string();
+        let pinned = usize::from(query.trim().is_empty());
+        let families = typeface::search(&s.installed.borrow(), &query);
+        fonts.pinned.setHidden(pinned == 0);
+        fonts.pinned.set_families(vec![None], 0);
+        let top = FONT + 26.0 + if pinned == 1 { 34.0 } else { 0.0 };
+        fonts
+            .scroll
+            .setFrame(rect(0.0, top, 492.0, (OPEN - top).max(0.0)));
+        fonts
+            .list
+            .set_families(families.get(pinned..).unwrap_or_default().to_vec(), pinned);
+        fonts.list.scrollPoint(NSPoint::new(0.0, 0.0));
+        fonts.scroll.setHidden(false);
+        let chosen = typeface::chosen().map(|(name, _)| name);
+        let active = if pinned == 1 {
+            families.iter().position(|family| *family == chosen)
+        } else {
+            None
+        };
+        *s.families.borrow_mut() = families;
+        self.activate(fonts, active.unwrap_or(0), true);
+    }
+
+    fn activate(&self, fonts: &Fonts, index: usize, reveal: bool) {
+        self.ivars().active.set(index);
+        fonts.pinned.set_active(Some(index), false);
+        fonts.list.set_active(Some(index), reveal);
+        self.setNeedsDisplay(true);
+    }
+
+    fn font_command(&self, command: Sel) -> bool {
+        let s = self.ivars();
+        let count = s.families.borrow().len();
+        let active = s.active.get();
+        let step = |index: usize| {
+            if let Some(fonts) = s.fonts.borrow().as_ref() {
+                self.activate(fonts, index, true);
+            }
+        };
+        if command == sel!(insertNewline:) {
+            self.choose(active);
+        } else if command == sel!(cancelOperation:) {
+            self.stop_editing();
+        } else if command == sel!(moveUp:) {
+            step(active.saturating_sub(1));
+        } else if command == sel!(moveDown:) {
+            step((active + 1).min(count.saturating_sub(1)));
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn choose(&self, index: usize) {
+        let family = self.ivars().families.borrow().get(index).cloned();
+        let Some(family) = family else { return };
+        self.stop_editing();
+        typeface::choose(family);
+        super::refit(self);
+        super::font_changed();
+        self.refresh();
     }
 
     fn change(&self, row: usize, change: impl FnOnce(&mut Pick)) {
@@ -273,9 +506,13 @@ impl Settings {
         let theme = theme(self);
         let mut prefs = prefs::get();
         let chosen = prefs.appearance as usize;
+        let mut x = 144.0;
         for (index, word) in self.ivars().words.borrow().iter().enumerate() {
             word.set_current(index == chosen);
+            word.setFrameOrigin(NSPoint::new(x, 54.0));
+            x += word.frame().size.width + 4.0;
         }
+        self.name_font();
         for (index, row) in self.ivars().rows.borrow().iter().enumerate() {
             let pick = *pick(&mut prefs, index);
             for (preset, dot) in row.dots.iter().enumerate() {
@@ -290,6 +527,27 @@ impl Settings {
             }
         }
         self.setNeedsDisplay(true);
+    }
+
+    fn name_font(&self) {
+        let fonts = self.ivars().fonts.borrow();
+        let Some(fonts) = fonts.as_ref().filter(|_| !self.ivars().open.get()) else {
+            return;
+        };
+        let theme = theme(self);
+        let (name, missing) = match typeface::chosen() {
+            Some((name, installed)) => (name, !installed),
+            None => ("System font".into(), false),
+        };
+        let text = NSMutableAttributedString::new();
+        text.appendAttributedString(&field_text(&name, ink(theme)));
+        if missing {
+            text.appendAttributedString(&field_text(" — not installed", secondary(theme)));
+        }
+        fonts
+            .field
+            .setPlaceholderAttributedString(Some(&field_text(&name, secondary(theme))));
+        fonts.field.setAttributedStringValue(&text);
     }
 
     fn stop_editing(&self) {
@@ -366,14 +624,26 @@ impl Settings {
         color(paper(theme)).set();
         NSRectFill(self.bounds());
         let text = |text: &str, size: f64, tint: Rgb, x: f64, y: f64| {
-            label(text, size, Weight::Regular, tint).drawAtPoint(NSPoint::new(x, y));
+            label(text, size, Weight::Regular, tint).draw(x, y);
         };
         let title = label("Settings", 13.0, Weight::Semibold, ink(theme));
-        let x = ((self.bounds().size.width - title.size().width) / 2.0).round();
-        title.drawAtPoint(NSPoint::new(x, 8.0));
+        let x = ((self.bounds().size.width - title.width()) / 2.0).round();
+        title.draw(x, 8.0);
         text("Appearance", 13.0, ink(theme), 24.0, 60.0);
         text("Accent color", 13.0, ink(theme), 24.0, ROWS[0]);
         text("Select color", 13.0, ink(theme), 24.0, ROWS[1]);
+        text("Interface font", 13.0, ink(theme), 24.0, FONT);
+        let open = self.ivars().open.get();
+        color(if open { ink(theme) } else { hairline(theme) }).set();
+        let thick = if open { 2.0 } else { 1.0 };
+        NSRectFill(rect(152.0, FONT + 18.0, 316.0, thick));
+        if let Some(fonts) = self.ivars().fonts.borrow().as_ref()
+            && !fonts.pinned.isHidden()
+            && fonts.scroll.contentView().bounds().origin.y > 0.0
+        {
+            color(hairline(theme)).set();
+            NSRectFill(rect(152.0, 237.0, 316.0, 1.0));
+        }
         for (row, top) in ROWS.into_iter().enumerate() {
             let editing = self
                 .ivars()

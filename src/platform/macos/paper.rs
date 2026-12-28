@@ -6,9 +6,9 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSAttributedStringNSExtendedStringDrawing, NSAttributedStringNSStringDrawing, NSBezierPath,
-    NSColor, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSRectFill, NSStringDrawingOptions, NSTextAlignment, NSView,
+    NSColor, NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode,
+    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSRectFill, NSStringDrawingOptions,
+    NSTextAlignment, NSView,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize,
@@ -24,6 +24,7 @@ use super::{
     App,
     control::{Control, FRAME, Field, Kind, describe, later},
     layout::rect,
+    typeface::{Face, face},
 };
 
 pub(super) const STRIP: f64 = 32.0;
@@ -70,30 +71,50 @@ pub(super) fn color(value: Rgb) -> Retained<NSColor> {
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Weight {
     Regular,
     Medium,
     Semibold,
 }
 
-pub(super) fn font(size: f64, weight: Weight) -> Retained<NSFont> {
-    let weight = unsafe {
-        match weight {
-            Weight::Regular => NSFontWeightRegular,
-            Weight::Medium => NSFontWeightMedium,
-            Weight::Semibold => NSFontWeightSemibold,
-        }
-    };
-    NSFont::systemFontOfSize_weight(size, weight)
+pub(super) struct Text {
+    string: Retained<NSAttributedString>,
+    drop: f64,
 }
 
-pub(super) fn label(
-    text: &str,
-    size: f64,
-    weight: Weight,
-    tint: Rgb,
-) -> Retained<NSAttributedString> {
+impl Text {
+    pub fn width(&self) -> f64 {
+        self.string.size().width
+    }
+
+    pub fn height(&self, width: f64) -> f64 {
+        self.string
+            .boundingRectWithSize_options_context(
+                NSSize::new(width, 10_000.0),
+                NSStringDrawingOptions::UsesLineFragmentOrigin,
+                None,
+            )
+            .size
+            .height
+            .ceil()
+    }
+
+    pub fn draw(&self, x: f64, y: f64) {
+        self.string.drawAtPoint(NSPoint::new(x, y + self.drop));
+    }
+
+    pub fn draw_in(&self, frame: NSRect) {
+        self.string.drawInRect(rect(
+            frame.origin.x,
+            frame.origin.y + self.drop,
+            frame.size.width,
+            frame.size.height,
+        ));
+    }
+}
+
+pub(super) fn label(text: &str, size: f64, weight: Weight, tint: Rgb) -> Text {
     styled(
         text,
         size,
@@ -113,7 +134,20 @@ pub(super) fn styled(
     line: Option<f64>,
     align: NSTextAlignment,
     breaks: NSLineBreakMode,
-) -> Retained<NSAttributedString> {
+) -> Text {
+    compose(text, size, &face(size, weight), tint, line, align, breaks)
+}
+
+pub(super) fn compose(
+    text: &str,
+    size: f64,
+    face: &Face,
+    tint: Rgb,
+    line: Option<f64>,
+    align: NSTextAlignment,
+    breaks: NSLineBreakMode,
+) -> Text {
+    let line = line.or(face.drop.map(|_| if size > 12.0 { 16.0 } else { 14.0 }));
     let string = NSMutableAttributedString::initWithString(
         NSMutableAttributedString::alloc(),
         &NSString::from_str(text),
@@ -127,26 +161,18 @@ pub(super) fn styled(
         style.setMaximumLineHeight(line);
     }
     unsafe {
-        string.addAttribute_value_range(NSFontAttributeName, &font(size, weight), range);
+        string.addAttribute_value_range(NSFontAttributeName, &face.font, range);
         string.addAttribute_value_range(NSForegroundColorAttributeName, &color(tint), range);
         string.addAttribute_value_range(NSParagraphStyleAttributeName, &style, range);
     }
-    Retained::into_super(string)
+    Text {
+        string: Retained::into_super(string),
+        drop: face.drop.unwrap_or(0.0),
+    }
 }
 
 pub(super) fn text_width(text: &str, size: f64, weight: Weight) -> f64 {
-    label(text, size, weight, Rgb(0, 0, 0)).size().width
-}
-
-pub(super) fn wrapped_height(text: &NSAttributedString, width: f64) -> f64 {
-    text.boundingRectWithSize_options_context(
-        NSSize::new(width, 10_000.0),
-        NSStringDrawingOptions::UsesLineFragmentOrigin,
-        None,
-    )
-    .size
-    .height
-    .ceil()
+    label(text, size, weight, Rgb(0, 0, 0)).width()
 }
 
 pub(super) struct StripState {
@@ -280,7 +306,7 @@ impl TitleStrip {
             describe(sidebar, &NSString::from_str(name));
         }
         if let Some(field) = self.ivars().field.borrow().as_ref() {
-            field.setFrame(self.title_frame());
+            field.place(self.title_frame());
         }
         self.setNeedsDisplay(true);
     }
@@ -301,7 +327,7 @@ impl TitleStrip {
         }
         self.ivars().finding.set(field.is_some());
         if let Some(field) = field {
-            field.setFrame(self.title_frame());
+            field.place(self.title_frame());
             self.addSubview(&field);
             *self.ivars().field.borrow_mut() = Some(field);
         }
@@ -334,15 +360,15 @@ impl TitleStrip {
         let fade = |tint: Rgb| paper(theme).mix(tint, alpha);
         let status = s.status.borrow();
         let status = label(&status, 13.0, Weight::Regular, fade(secondary(theme)));
-        let width = status.size().width;
-        status.drawAtPoint(NSPoint::new(bounds.size.width - 16.0 - width, 8.0));
+        let width = status.width();
+        status.draw(bounds.size.width - 16.0 - width, 8.0);
         if finding {
             return;
         }
         let edited = if s.edited.get() { " — Edited" } else { "" };
         let frame = self.title_frame();
         let edited = label(edited, 13.0, Weight::Regular, fade(secondary(theme)));
-        let edited_width = edited.size().width.ceil();
+        let edited_width = edited.width().ceil();
         let room = (frame.size.width - edited_width).max(0.0);
         let name = styled(
             &s.name.borrow(),
@@ -353,10 +379,10 @@ impl TitleStrip {
             NSTextAlignment::Left,
             NSLineBreakMode::ByTruncatingMiddle,
         );
-        let name_width = name.size().width.ceil().min(room);
+        let name_width = name.width().ceil().min(room);
         let x = frame.origin.x + ((frame.size.width - name_width - edited_width) / 2.0).round();
-        name.drawInRect(rect(x, 8.0, name_width, 17.0));
-        edited.drawAtPoint(NSPoint::new(x + name_width, 8.0));
+        name.draw_in(rect(x, 8.0, name_width, 17.0));
+        edited.draw(x + name_width, 8.0);
     }
 }
 
@@ -407,7 +433,7 @@ impl Notice {
     pub fn paint(&self, width: f64, height: f64, theme: Theme) {
         let Some(message) = &self.message else {
             let x = self.link.frame().origin.x + self.link.frame().size.width - 8.0 + 11.0;
-            label("⌘O", 13.0, Weight::Regular, secondary(theme)).drawAtPoint(NSPoint::new(x, 59.0));
+            label("⌘O", 13.0, Weight::Regular, secondary(theme)).draw(x, 59.0);
             return;
         };
         paint_sheet(message.sheet, width, height, theme);
@@ -429,15 +455,15 @@ impl Notice {
             ink(theme),
             NSLineBreakMode::ByTruncatingMiddle,
         )
-        .drawInRect(rect(56.0, 54.0, room, 20.0));
+        .draw_in(rect(56.0, 54.0, room, 20.0));
         let detail = line(
             &message.detail,
             Weight::Regular,
             secondary(theme),
             NSLineBreakMode::ByWordWrapping,
         );
-        let height = wrapped_height(&detail, room);
-        detail.drawInRect(rect(56.0, 75.0, room, height));
+        let height = detail.height(room);
+        detail.draw_in(rect(56.0, 75.0, room, height));
         let origin = NSPoint::new(48.0, 75.0 + height + 9.0);
         if self.link.frame().origin != origin {
             self.link.setFrameOrigin(origin);

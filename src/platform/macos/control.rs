@@ -11,12 +11,14 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibilityElement, NSAttributedStringNSStringDrawing, NSBackgroundColorAttributeName,
-    NSBezierPath, NSButton, NSEvent, NSEventMask, NSEventType, NSFocusRingType,
-    NSForegroundColorAttributeName, NSGraphicsContext, NSLineCapStyle, NSTextField, NSTextView,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindingRule,
+    NSAccessibilityElement, NSBackgroundColorAttributeName, NSBezierPath, NSButton, NSEvent,
+    NSEventMask, NSEventType, NSFocusRingType, NSForegroundColorAttributeName, NSGraphicsContext,
+    NSLineCapStyle, NSTextField, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWindingRule,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSObject, NSPoint, NSRect, NSString, ns_string};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string,
+};
 
 use crate::{
     colors::{Rgb, ink},
@@ -25,8 +27,8 @@ use crate::{
 
 use super::{
     layout::rect,
-    paper::{Weight, color, font, icon, label, secondary, text_width, theme},
-    prefs,
+    paper::{Weight, color, icon, label, secondary, text_width, theme},
+    prefs, typeface,
 };
 
 pub(super) const FRAME: f64 = 1.0 / 60.0;
@@ -188,6 +190,16 @@ impl Control {
         )
     }
 
+    pub fn refit(&self) {
+        let (text, weight) = match &self.ivars().kind {
+            Kind::Word(text) => (text, Weight::Medium),
+            Kind::Link(text) => (text, Weight::Regular),
+            _ => return,
+        };
+        let width = text_width(text, 13.0, weight).ceil() + 16.0;
+        self.setFrameSize(NSSize::new(width, 28.0));
+    }
+
     pub fn set_current(&self, current: bool) {
         self.ivars().current.set(current);
         let value = objc2_foundation::NSNumber::new_bool(current);
@@ -285,7 +297,7 @@ impl Control {
                 } else {
                     (Weight::Regular, tint(secondary(theme)))
                 };
-                label(text, 13.0, weight, tint).drawAtPoint(NSPoint::new(8.0, 6.0));
+                label(text, 13.0, weight, tint).draw(8.0, 6.0);
                 rect(3.0, 3.0, bounds.size.width - 6.0, 22.0)
             }
             Kind::Link(text) => {
@@ -294,7 +306,7 @@ impl Control {
                 } else {
                     ink(theme)
                 };
-                label(text, 13.0, Weight::Regular, tint).drawAtPoint(NSPoint::new(8.0, 6.0));
+                label(text, 13.0, Weight::Regular, tint).draw(8.0, 6.0);
                 color(tint).set();
                 objc2_app_kit::NSRectFill(rect(8.0, 21.0, bounds.size.width - 16.0, 1.0));
                 rect(3.0, 3.0, bounds.size.width - 6.0, 22.0)
@@ -356,7 +368,7 @@ define_class!(
     #[unsafe(super(NSTextField))]
     #[thread_kind = MainThreadOnly]
     #[name = "GriffoField"]
-    #[ivars = ()]
+    #[ivars = Cell<NSRect>]
     pub(super) struct Field;
 
     impl Field {
@@ -364,6 +376,7 @@ define_class!(
         fn become_first(&self) -> bool {
             let accepted: bool = unsafe { objc2::msg_send![super(self), becomeFirstResponder] };
             self.style_editor();
+            super::settings::focused(self);
             accepted
         }
 
@@ -378,15 +391,43 @@ define_class!(
 impl Field {
     pub fn new(mtm: MainThreadMarker, name: &str, frame: NSRect) -> Retained<Self> {
         let field: Retained<Self> = unsafe {
-            objc2::msg_send![super(mtm.alloc::<Self>().set_ivars(())), initWithFrame: frame]
+            objc2::msg_send![super(mtm.alloc::<Self>().set_ivars(Cell::new(frame))), initWithFrame: frame]
         };
         field.setBordered(false);
         field.setDrawsBackground(false);
         field.setFocusRingType(NSFocusRingType::None);
-        field.setFont(Some(&font(13.0, Weight::Regular)));
         describe(&field, &NSString::from_str(name));
+        field.place(frame);
         field.style_editor();
         field
+    }
+
+    pub fn place(&self, frame: NSRect) {
+        self.ivars().set(frame);
+        let baseline = || -> f64 { unsafe { objc2::msg_send![self, firstBaselineOffsetFromTop] } };
+        let system = typeface::system(13.0, Weight::Regular);
+        self.setFont(Some(&system));
+        let face = typeface::face(13.0, Weight::Regular);
+        if face.drop.is_none() {
+            self.setFrame(frame);
+            return;
+        }
+        self.setFrameSize(frame.size);
+        let middle = baseline() - typeface::capital(&system) / 2.0;
+        self.setFont(Some(&face.font));
+        let down = middle - (baseline() - typeface::capital(&face.font) / 2.0);
+        let size: NSSize = unsafe { objc2::msg_send![self, intrinsicContentSize] };
+        let height = size.height.ceil();
+        self.setFrame(rect(
+            frame.origin.x,
+            frame.origin.y + down.round(),
+            frame.size.width,
+            height.max(frame.size.height),
+        ));
+    }
+
+    pub fn refit(&self) {
+        self.place(self.ivars().get());
     }
 
     fn style_editor(&self) {

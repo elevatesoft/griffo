@@ -11,10 +11,10 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAttributedStringNSStringDrawing, NSBezierPath, NSCompositingOperation, NSDeleteFunctionKey,
-    NSDownArrowFunctionKey, NSEvent, NSEventModifierFlags, NSImage, NSLineBreakMode, NSRectFill,
-    NSResponder, NSScrollView, NSScrollerStyle, NSTextAlignment, NSTrackingArea,
-    NSTrackingAreaOptions, NSUpArrowFunctionKey, NSView, NSViewBoundsDidChangeNotification,
+    NSBezierPath, NSCompositingOperation, NSDeleteFunctionKey, NSDownArrowFunctionKey, NSEvent,
+    NSEventModifierFlags, NSImage, NSLineBreakMode, NSRectFill, NSResponder, NSScrollView,
+    NSScrollerStyle, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions, NSUpArrowFunctionKey,
+    NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, ns_string,
@@ -35,8 +35,8 @@ use super::{
     },
     layout::rect,
     paper::{
-        SIDEBAR, STRIP, Weight, color, grey, hairline, label, secondary, styled, theme,
-        wrapped_height,
+        SIDEBAR, STRIP, Text, Weight, color, grey, hairline, label, secondary, styled, text_width,
+        theme,
     },
     prefs,
     worker::RenderKey,
@@ -376,7 +376,7 @@ impl Pages {
                 }
             } else if s.unreadable.contains(&page.index) {
                 label("Can’t be read", 11.0, Weight::Regular, secondary(theme))
-                    .drawAtPoint(NSPoint::new(THUMB_X + 20.0, top + 13.0));
+                    .draw(THUMB_X + 20.0, top + 13.0);
             }
             let current = slot == s.current;
             let line = if current { 2.0 } else { 1.0 };
@@ -408,7 +408,7 @@ impl Pages {
                 NSTextAlignment::Center,
                 NSLineBreakMode::ByClipping,
             )
-            .drawInRect(rect(THUMB_X, top + height + 5.0, THUMB, 16.0));
+            .draw_in(rect(THUMB_X, top + height + 5.0, THUMB, 16.0));
         }
     }
 }
@@ -615,6 +615,14 @@ impl Contents {
         let mut s = self.ivars().state.borrow_mut();
         let Some(outline) = &s.outline else { return };
         let rows = outline.rows(s.current, |page| s.slots.get(page).copied().flatten());
+        let mut columns = [22.0_f64, 34.0, 40.0];
+        for row in &rows {
+            if let Some(number) = &row.number {
+                let column = &mut columns[row.level.min(2)];
+                *column = column.max(text_width(number, 13.0, Weight::Semibold).ceil() + 6.0);
+            }
+        }
+        let starts = [20.0, 20.0 + columns[0], 20.0 + columns[0] + columns[1]];
         let mut y = s.top;
         let placed = rows
             .into_iter()
@@ -623,15 +631,15 @@ impl Contents {
                 if row.part && index > 0 {
                     y += 10.0;
                 }
-                let number_x = [20.0, 42.0, 76.0][row.level.min(2)];
-                let column = [22.0, 34.0, 40.0][row.level.min(2)];
+                let number_x = starts[row.level.min(2)];
+                let column = columns[row.level.min(2)];
                 let title_x = if row.number.is_some() {
                     number_x + column
                 } else {
                     number_x
                 };
                 let text = title(&row.title, Weight::Semibold, Theme::Light);
-                let height = wrapped_height(&text, 220.0 - title_x).max(17.0);
+                let height = text.height(220.0 - title_x).max(17.0);
                 let top = y;
                 y += height + 8.0;
                 Placed {
@@ -777,9 +785,9 @@ impl Contents {
                 )
             };
             if let Some(number) = &placed.row.number {
-                line(number).drawAtPoint(NSPoint::new(placed.number_x, placed.top));
+                line(number).draw(placed.number_x, placed.top);
             }
-            line(&placed.row.title).drawInRect(rect(
+            line(&placed.row.title).draw_in(rect(
                 placed.title_x,
                 placed.top,
                 220.0 - placed.title_x,
@@ -800,11 +808,7 @@ impl Contents {
     }
 }
 
-fn title(
-    text: &str,
-    weight: Weight,
-    theme: Theme,
-) -> Retained<objc2_foundation::NSAttributedString> {
+fn title(text: &str, weight: Weight, theme: Theme) -> Text {
     styled(
         text,
         13.0,
@@ -851,7 +855,7 @@ define_class!(
             if count > 0 {
                 let text = if count == 1 { "1 page deleted".into() } else { format!("{count} pages deleted") };
                 label(&text, 13.0, Weight::Regular, secondary(theme))
-                    .drawAtPoint(NSPoint::new(20.0, bounds.size.height - 55.0));
+                    .draw(20.0, bounds.size.height - 55.0);
             }
         }
 
@@ -990,6 +994,17 @@ impl Sidebar {
         prefs::set_shows_contents(contents);
         self.arrange();
         super::pump();
+    }
+
+    pub fn refit(&self) {
+        let s = self.ivars();
+        let words = s.pages_word.frame();
+        s.contents_word.setFrameOrigin(NSPoint::new(
+            words.origin.x + words.size.width,
+            words.origin.y,
+        ));
+        s.contents.place();
+        self.arrange();
     }
 
     pub fn arrange(&self) {
