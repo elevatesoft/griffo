@@ -264,7 +264,10 @@ impl App {
                     canvas.text(page, glyphs);
                 }
             }
-            Response::Outline(..) | Response::SearchPage(..) => {}
+            Response::Outline(..)
+            | Response::SearchPage(..)
+            | Response::SavedCopy(..)
+            | Response::SavedInPlace(..) => {}
         }
         self.ivars().reader.borrow_mut().working = false;
         self.pump();
