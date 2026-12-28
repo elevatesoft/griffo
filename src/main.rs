@@ -3,7 +3,7 @@ mod document;
 mod platform;
 
 #[cfg(target_os = "macos")]
-fn main() {
+fn  main() {
     platform::macos::run();
 }
 
