@@ -16,8 +16,9 @@ The worker adds these request/response pairs:
 
 The worker echoes the request token (`u64`). Invalidate outstanding tokens
 when the document or find query changes. Request search one page at a time to
-leave room in the queue for renders. No matches (including a blank query or a
-page without a text layer) returns an empty vector. Search is case-insensitive
+leave room in the queue for renders. To cancel, invalidate the token and stop
+scheduling pages; the one in-flight page may finish and should be discarded.
+No matches (including a blank query or a page without a text layer) returns an empty vector. Search is case-insensitive
 and treats runs of whitespace as a single space.
 This uses the PDF’s text layer, not OCR.
 
@@ -35,10 +36,13 @@ order. The list must be nonempty, strictly increasing and in range. The
 destination must not exist; this includes the original document. The save
 operation does not change the open engine document. `SaveError` implements
 `Display`; present it without discarding the pending edits on failure.
-Encrypted PDFs, truncated files, and documents with a known render failure
-cannot be saved this way.
+Encrypted PDFs, signatures, embedded files, XFA, incremental revisions, truncated files, and
+documents with a known render failure cannot be saved this way. This is page
+deletion, not secure redaction of content also found on retained pages.
 
 For PDF page appearance, call the existing `Render` with `Theme::Dark` or
 `Theme::Light`. No search, selection or page geometry changes with theme.
-Dark mode remaps the flattened raster, so embedded photographs are not
-excluded from its lightness transform.
+Dark mode maps vector and text paint before compositing, leaves regular
+embedded images unchanged, and recognizes opaque grayscale scans by their
+near-full-page coverage. A full-page grayscale photograph can be
+indistinguishable from a scan to this heuristic.
