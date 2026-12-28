@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-dark.svg">
+    <img src="docs/images/icon-light.svg" width="128" height="128" alt="Griffo app icon, a wing">
+  </picture>
+</p>
+
 <h1 align="center">Griffo</h1>
 
 <p align="center">
