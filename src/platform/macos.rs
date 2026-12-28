@@ -39,7 +39,7 @@ use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL,
 
 use crate::{
     colors::Appearance,
-    document::flow::{Block, FlowDoc},
+    document::flow::{Block, FlowDoc, Format},
     document::{OpenError, Page, Theme},
     edits::Edits,
     view::flow::FlowView,
@@ -612,7 +612,15 @@ impl App {
                 };
                 let current = flow.current_heading();
                 if changed {
-                    sidebar.set_headings(flow.outline(), current);
+                    let docx = self
+                        .ivars()
+                        .reader
+                        .borrow()
+                        .path
+                        .as_deref()
+                        .and_then(Format::for_path)
+                        .is_some_and(|format| matches!(format, Format::Docx));
+                    sidebar.set_headings(flow.outline(), current, docx);
                 } else {
                     sidebar.set_heading(current);
                 }

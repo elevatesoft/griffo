@@ -112,6 +112,16 @@ impl Text {
             frame.size.height,
         ));
     }
+
+    pub fn draw_truncated(&self, mut frame: NSRect) {
+        frame.origin.y += self.drop;
+        self.string.drawWithRect_options_context(
+            frame,
+            NSStringDrawingOptions::UsesLineFragmentOrigin
+                | NSStringDrawingOptions::TruncatesLastVisibleLine,
+            None,
+        );
+    }
 }
 
 pub(super) fn label(text: &str, size: f64, weight: Weight, tint: Rgb) -> Text {

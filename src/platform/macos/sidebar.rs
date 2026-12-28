@@ -419,6 +419,7 @@ struct Placed {
     height: f64,
     number_x: f64,
     title_x: f64,
+    truncated: bool,
 }
 
 pub(super) struct ContentsState {
@@ -433,6 +434,7 @@ pub(super) struct ContentsState {
     hover: f64,
     leave: f64,
     top: f64,
+    limit_title: bool,
     ticking: bool,
 }
 
@@ -565,6 +567,7 @@ impl Contents {
             hover: 1.0,
             leave: 0.0,
             top: 8.0,
+            limit_title: false,
             ticking: false,
         };
         let this = mtm.alloc::<Self>().set_ivars(ContentsIvars {
@@ -591,12 +594,13 @@ impl Contents {
         self.follow(true);
     }
 
-    fn set_headings(&self, entries: Vec<OutlineEntry>, slot: Option<usize>) {
+    fn set_headings(&self, entries: Vec<OutlineEntry>, slot: Option<usize>, limit_title: bool) {
         let mut s = self.ivars().state.borrow_mut();
         s.slots = (0..entries.len()).map(Some).collect();
         s.outline = Some(Outline::new(entries));
         s.slot = slot;
         s.top = 16.0;
+        s.limit_title = limit_title;
         drop(s);
         self.follow(true);
     }
@@ -652,6 +656,8 @@ impl Contents {
                 };
                 let text = title(&row.title, Weight::Semibold, Theme::Light);
                 let height = text.height(220.0 - title_x).max(17.0);
+                let truncated = s.limit_title && height > 34.0;
+                let height = if truncated { 34.0 } else { height };
                 let top = y;
                 y += height + 8.0;
                 Placed {
@@ -660,6 +666,7 @@ impl Contents {
                     height,
                     number_x,
                     title_x,
+                    truncated,
                 }
             })
             .collect::<Vec<_>>();
@@ -799,12 +806,18 @@ impl Contents {
             if let Some(number) = &placed.row.number {
                 line(number).draw(placed.number_x, placed.top);
             }
-            line(&placed.row.title).draw_in(rect(
+            let frame = rect(
                 placed.title_x,
                 placed.top,
                 220.0 - placed.title_x,
                 placed.height,
-            ));
+            );
+            let title = line(&placed.row.title);
+            if placed.truncated {
+                title.draw_truncated(frame);
+            } else {
+                title.draw_in(frame);
+            }
             if focused && s.cursor == Some(index) {
                 focus_ring(
                     rect(
@@ -992,8 +1005,15 @@ impl Sidebar {
         self.ivars().contents.set_slot(Some(slot));
     }
 
-    pub fn set_headings(&self, entries: Vec<OutlineEntry>, current: Option<usize>) {
-        self.ivars().contents.set_headings(entries, current);
+    pub fn set_headings(
+        &self,
+        entries: Vec<OutlineEntry>,
+        current: Option<usize>,
+        limit_title: bool,
+    ) {
+        self.ivars()
+            .contents
+            .set_headings(entries, current, limit_title);
     }
 
     pub fn set_heading(&self, current: Option<usize>) {
