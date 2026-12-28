@@ -6,6 +6,12 @@
 </p>
 
 <p align="center">
+  <a href="#get-griffo"><img src="https://img.shields.io/badge/macOS-14%2B-1f242e?logo=apple&amp;logoColor=white" alt="macOS 14 or later"></a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Felevatesoft%2Fgriffo%2Fmain%2Frust-toolchain.toml&amp;query=%24.toolchain.channel&amp;label=Rust&amp;logo=rust&amp;logoColor=white&amp;color=d25d47" alt="Rust version"></a>
+  <a href="https://github.com/elevatesoft/griffo/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/elevatesoft/griffo/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+</p>
+
+<p align="center">
   <a href="#what-it-does">What it does</a> ·
   <a href="#get-griffo">Get Griffo</a> ·
   <a href="#completely-local">Privacy</a> ·
