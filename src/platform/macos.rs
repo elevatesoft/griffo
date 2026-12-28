@@ -968,17 +968,18 @@ impl App {
         if let Some(request) = canvas.next() {
             return Some(request);
         }
-        if s.opened.is_some()
-            && let Some(key) = s
+        if s.opened.is_some() {
+            if std::mem::take(&mut s.outline_wanted) {
+                return Some(Request::Outline(s.document));
+            }
+            if let Some(key) = s
                 .sidebar
                 .as_ref()
                 .and_then(|sidebar| sidebar.ivars().pages.next())
-        {
-            s.thumbnail = true;
-            return Some(Request::Render(key));
-        }
-        if s.opened.is_some() && std::mem::take(&mut s.outline_wanted) {
-            return Some(Request::Outline(s.document));
+            {
+                s.thumbnail = true;
+                return Some(Request::Render(key));
+            }
         }
         canvas.find_request()
     }
