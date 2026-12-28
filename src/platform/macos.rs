@@ -27,11 +27,11 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertThirdButtonReturn, NSApplication,
     NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationDelegateReply,
     NSApplicationTerminateReply, NSBackingStoreType, NSBeep, NSColor, NSControl,
-    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFocusRingType, NSMenu,
-    NSMenuItem, NSMenuItemValidation, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen,
-    NSScrollView, NSScrollerStyle, NSSecureTextField, NSTextAlignment, NSTextField,
-    NSTextFieldDelegate, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem,
+    NSMenuItemValidation, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen, NSScrollView,
+    NSScrollerStyle, NSSecureTextField, NSTextAlignment, NSTextField, NSTextFieldDelegate,
+    NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL, ns_string};
 
@@ -40,7 +40,7 @@ use crate::{
     document::{OpenError, Page, Theme},
 };
 use canvas::Canvas;
-use control::{cancel_later, describe, later};
+use control::{Field, cancel_later, later};
 use layout::{fit, rect};
 use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
 use reveal::Outgoing;
@@ -637,13 +637,8 @@ impl App {
             unsafe { field.selectText(None) };
             return;
         }
-        let field = NSTextField::initWithFrame(self.mtm().alloc(), rect(0.0, 0.0, 10.0, 17.0));
-        field.setBordered(false);
-        field.setDrawsBackground(false);
-        field.setFocusRingType(NSFocusRingType::None);
+        let field = Field::new(self.mtm(), "Find", rect(0.0, 0.0, 10.0, 17.0));
         field.setAlignment(NSTextAlignment::Center);
-        field.setFont(Some(&paper::font(13.0, paper::Weight::Regular)));
-        describe(&field, ns_string!("Find"));
         unsafe { field.setDelegate(Some(ProtocolObject::from_ref(self))) };
         strip.set_field(Some(field.clone()));
         if let Some(window) = strip.window() {

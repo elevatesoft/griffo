@@ -328,7 +328,7 @@ impl Canvas {
         let x = self.visibleRect().origin.x;
         self.scrollPoint(NSPoint::new(
             x,
-            frame.origin.y + frame.size.height * fraction,
+            (frame.origin.y + frame.size.height * fraction).ceil(),
         ));
     }
 
@@ -588,13 +588,25 @@ impl Canvas {
                 if let Some((selected, range)) = selection_range(&s)
                     && selected == slot
                 {
-                    let lines = line_rects(&s.text.as_ref().unwrap().1[range]);
+                    let lines = line_rects(s.text.as_ref().unwrap().1[range].iter().map(|glyph| {
+                        PageRect {
+                            x: glyph.x,
+                            y: glyph.y,
+                            width: glyph.width,
+                            height: glyph.height,
+                        }
+                    }));
                     recolour(&lines, marks.highlight, marks.highlight_ink, false);
                 }
                 if let Some(find) = &s.find {
                     for (index, hit) in find.on_page(page).iter().enumerate() {
                         if find.current != Some((page, index)) {
-                            recolour(&hit.rects, marks.highlight, marks.highlight_ink, false);
+                            recolour(
+                                &line_rects(hit.rects.iter().copied()),
+                                marks.highlight,
+                                marks.highlight_ink,
+                                false,
+                            );
                         }
                     }
                     if let Some(hit) = find
@@ -602,7 +614,7 @@ impl Canvas {
                         .filter(|_| find.current.unwrap().0 == page)
                     {
                         recolour(
-                            &hit.rects,
+                            &line_rects(hit.rects.iter().copied()),
                             marks.accent,
                             paper(theme),
                             marks.outline_current,
@@ -722,30 +734,25 @@ fn view_rect(layout: &Layout, slot: usize, at: &PageRect) -> NSRect {
     )
 }
 
-fn line_rects(glyphs: &[Glyph]) -> Vec<PageRect> {
+fn line_rects(rects: impl IntoIterator<Item = PageRect>) -> Vec<PageRect> {
     let mut lines: Vec<PageRect> = Vec::new();
-    for glyph in glyphs {
+    for next in rects {
         if let Some(line) = lines.last_mut() {
-            let top = line.y.max(glyph.y);
-            let bottom = (line.y + line.height).min(glyph.y + glyph.height);
-            let near = glyph.x + glyph.width >= line.x
-                && glyph.x <= line.x + line.width + line.height * 2.0;
-            if near && bottom - top > 0.3 * line.height.min(glyph.height) {
-                let right = (line.x + line.width).max(glyph.x + glyph.width);
-                let bottom = (line.y + line.height).max(glyph.y + glyph.height);
-                line.x = line.x.min(glyph.x);
-                line.y = line.y.min(glyph.y);
+            let top = line.y.max(next.y);
+            let bottom = (line.y + line.height).min(next.y + next.height);
+            let near =
+                next.x + next.width >= line.x && next.x <= line.x + line.width + line.height * 2.0;
+            if near && bottom - top > 0.3 * line.height.min(next.height) {
+                let right = (line.x + line.width).max(next.x + next.width);
+                let bottom = (line.y + line.height).max(next.y + next.height);
+                line.x = line.x.min(next.x);
+                line.y = line.y.min(next.y);
                 line.width = right - line.x;
                 line.height = bottom - line.y;
                 continue;
             }
         }
-        lines.push(PageRect {
-            x: glyph.x,
-            y: glyph.y,
-            width: glyph.width,
-            height: glyph.height,
-        });
+        lines.push(next);
     }
     lines
 }
@@ -779,20 +786,35 @@ fn repaint(rep: &NSBitmapImageRep, frame: NSRect, at: NSRect, theme: Theme, back
         return;
     }
     let row = rep.bytesPerRow() as usize;
-    let light = |value: Rgb| {
-        0.2126 * f64::from(value.0) + 0.7152 * f64::from(value.1) + 0.0722 * f64::from(value.2)
-    };
-    let (blank, full) = (light(paper(theme)), light(ink(theme)));
-    let mut rgba = Vec::with_capacity((right - left) * (bottom - top) * 4);
-    for y in top..bottom {
-        let line = unsafe {
+    let lines = (top..bottom)
+        .map(|y| unsafe {
             std::slice::from_raw_parts(source.add(y * row + left * 4), (right - left) * 4)
-        };
-        for pixel in line.as_chunks::<4>().0 {
-            let amount = (light(Rgb(pixel[0], pixel[1], pixel[2])) - blank) / (full - blank);
-            let mixed = back.mix(fore, amount);
-            rgba.extend([mixed.0, mixed.1, mixed.2, 255]);
-        }
+        })
+        .collect::<Vec<_>>();
+    let light = |pixel: &[u8; 4]| {
+        (54 * usize::from(pixel[0]) + 183 * usize::from(pixel[1]) + 19 * usize::from(pixel[2]))
+            / 256
+    };
+    let mut counts = [0_usize; 256];
+    for pixel in lines.iter().flat_map(|line| line.as_chunks::<4>().0) {
+        counts[light(pixel)] += 1;
+    }
+    let normal = |value: Rgb| light(&[value.0, value.1, value.2, 255]) as f64;
+    let blank = (0..256).max_by_key(|&value| counts[value]).unwrap_or(0) as f64;
+    let reach = (0..256)
+        .filter(|&value| counts[value] > 0)
+        .map(|value| value as f64 - blank)
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .unwrap_or(0.0);
+    let reach = if reach.abs() < 48.0 {
+        normal(ink(theme)) - normal(paper(theme))
+    } else {
+        reach
+    };
+    let mut rgba = Vec::with_capacity((right - left) * (bottom - top) * 4);
+    for pixel in lines.iter().flat_map(|line| line.as_chunks::<4>().0) {
+        let mixed = back.mix(fore, (light(pixel) as f64 - blank) / reach);
+        rgba.extend([mixed.0, mixed.1, mixed.2, 255]);
     }
     let raster = Raster {
         width: right - left,
@@ -853,6 +875,25 @@ fn dropped_file(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glyph_boxes_join_into_one_box_per_line() {
+        let glyph = |x, y, height| PageRect {
+            x,
+            y,
+            width: 6.0,
+            height,
+        };
+        let lines = line_rects([
+            glyph(10.0, 20.0, 9.0),
+            glyph(17.0, 23.0, 8.0),
+            glyph(28.0, 22.0, 6.0),
+            glyph(5.0, 36.0, 9.0),
+        ]);
+        assert_eq!(lines.len(), 2);
+        assert_eq!((lines[0].x, lines[0].width), (10.0, 24.0));
+        assert_eq!((lines[0].y, lines[0].height), (20.0, 11.0));
+    }
 
     #[test]
     fn visible_rasters_share_one_cache_budget() {

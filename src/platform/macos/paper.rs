@@ -8,8 +8,7 @@ use objc2_app_kit::{
     NSAttributedStringNSExtendedStringDrawing, NSAttributedStringNSStringDrawing, NSBezierPath,
     NSColor, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular,
     NSFontWeightSemibold, NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSRectFill, NSStringDrawingOptions, NSTextAlignment,
-    NSTextField, NSView,
+    NSParagraphStyleAttributeName, NSRectFill, NSStringDrawingOptions, NSTextAlignment, NSView,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize,
@@ -23,7 +22,7 @@ use crate::{
 
 use super::{
     App,
-    control::{Control, FRAME, Kind, later},
+    control::{Control, FRAME, Field, Kind, describe, later},
     layout::rect,
 };
 
@@ -153,7 +152,7 @@ pub(super) fn wrapped_height(text: &NSAttributedString, width: f64) -> f64 {
 pub(super) struct StripState {
     pub sidebar: RefCell<Option<Retained<Control>>>,
     pub switch: RefCell<Option<Retained<Control>>>,
-    pub field: RefCell<Option<Retained<NSTextField>>>,
+    pub field: RefCell<Option<Retained<Field>>>,
     name: RefCell<String>,
     edited: Cell<bool>,
     status: RefCell<String>,
@@ -272,6 +271,14 @@ impl TitleStrip {
 
     pub fn set_inset(&self, inset: f64) {
         self.ivars().inset.set(inset);
+        if let Some(sidebar) = self.ivars().sidebar.borrow().as_ref() {
+            let name = if inset > 0.0 {
+                "Hide sidebar"
+            } else {
+                "Show sidebar"
+            };
+            describe(sidebar, &NSString::from_str(name));
+        }
         if let Some(field) = self.ivars().field.borrow().as_ref() {
             field.setFrame(self.title_frame());
         }
@@ -288,7 +295,7 @@ impl TitleStrip {
         }
     }
 
-    pub fn set_field(&self, field: Option<Retained<NSTextField>>) {
+    pub fn set_field(&self, field: Option<Retained<Field>>) {
         if let Some(old) = self.ivars().field.borrow_mut().take() {
             old.removeFromSuperview();
         }

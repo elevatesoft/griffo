@@ -8,8 +8,8 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBackingStoreType, NSColorPanel, NSColorSpace, NSControl,
-    NSControlTextEditingDelegate, NSFocusRingType, NSRectFill, NSTextField, NSTextFieldDelegate,
-    NSTextView, NSView, NSWindow, NSWindowStyleMask,
+    NSControlTextEditingDelegate, NSRectFill, NSTextField, NSTextFieldDelegate, NSTextView, NSView,
+    NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSString, ns_string};
 
@@ -18,9 +18,9 @@ use crate::colors::{
 };
 
 use super::{
-    control::{Control, Kind, cancel_later, describe, later},
+    control::{Control, Field, Kind, cancel_later, later},
     layout::rect,
-    paper::{Weight, color, font, hairline, label, secondary, theme},
+    paper::{Weight, color, hairline, label, secondary, theme},
     prefs,
 };
 
@@ -29,7 +29,7 @@ const ROWS: [f64; 2] = [100.0, 140.0];
 struct Row {
     dots: Vec<Retained<Control>>,
     swatch: Retained<Control>,
-    field: Retained<NSTextField>,
+    field: Retained<Field>,
 }
 
 #[derive(Default)]
@@ -190,6 +190,7 @@ pub(super) fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(ns_string!("Settings"));
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     window.setTitlebarAppearsTransparent(true);
     let view = Settings::new(mtm);
     window.setContentView(Some(&view));
@@ -246,13 +247,12 @@ impl Settings {
                 })
                 .collect();
             let swatch = dot("Custom", 364.0, row, sel!(pickCustom:));
-            let field = NSTextField::initWithFrame(mtm.alloc(), rect(390.0, top, 82.0, 17.0));
-            field.setBordered(false);
-            field.setDrawsBackground(false);
-            field.setFocusRingType(NSFocusRingType::None);
-            field.setFont(Some(&font(13.0, Weight::Regular)));
+            let field = Field::new(
+                mtm,
+                &format!("Hex {part} colour"),
+                rect(390.0, top, 82.0, 17.0),
+            );
             field.setTag(row as isize);
-            describe(&field, &NSString::from_str(&format!("Hex {part} colour")));
             unsafe { field.setDelegate(Some(ProtocolObject::from_ref(&*view))) };
             view.addSubview(&field);
             view.ivars().rows.borrow_mut().push(Row {
@@ -286,7 +286,6 @@ impl Settings {
             }
             row.swatch.set_fill(pick.custom);
             row.swatch.set_current(pick.choice == Choice::Custom);
-            row.field.setTextColor(Some(&color(ink(theme))));
             if self.ivars().editing.get() != Some(index) {
                 let value = pick.typed(presets(index), theme).to_string();
                 row.field.setStringValue(&NSString::from_str(&value));
@@ -371,11 +370,19 @@ impl Settings {
         let text = |text: &str, size: f64, tint: Rgb, x: f64, y: f64| {
             label(text, size, Weight::Regular, tint).drawAtPoint(NSPoint::new(x, y));
         };
+        let title = label("Settings", 13.0, Weight::Semibold, ink(theme));
+        let x = ((self.bounds().size.width - title.size().width) / 2.0).round();
+        title.drawAtPoint(NSPoint::new(x, 8.0));
         text("Appearance", 13.0, ink(theme), 24.0, 60.0);
         text("Accent colour", 13.0, ink(theme), 24.0, ROWS[0]);
         text("Highlight colour", 13.0, ink(theme), 24.0, ROWS[1]);
         for (row, top) in ROWS.into_iter().enumerate() {
-            let editing = self.ivars().editing.get() == Some(row);
+            let editing = self
+                .ivars()
+                .rows
+                .borrow()
+                .get(row)
+                .is_some_and(|row| row.field.currentEditor().is_some());
             let (tint, height) = if editing {
                 (ink(theme), 2.0)
             } else {

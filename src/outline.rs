@@ -29,11 +29,20 @@ impl Outline {
             parents.push(open.last().copied());
             open.push(index);
         }
-        let chapter_depth = usize::from(
-            entries
-                .windows(2)
-                .any(|pair| pair[0].depth == 0 && pair[1].depth == 1 && is_part(&pair[0].title)),
-        );
+        let parts = entries
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| {
+                entry.depth == 1
+                    && parents[*index].is_some_and(|parent| {
+                        let title = &entries[parent].title;
+                        is_part(title)
+                            || is_roman(title)
+                                && entries.get(index + 1).is_some_and(|next| next.depth == 2)
+                    })
+            })
+            .count();
+        let chapter_depth = usize::from(parts > 0);
         Self {
             entries,
             parents,
@@ -87,7 +96,9 @@ impl Outline {
                     level: entry.depth.saturating_sub(self.chapter_depth),
                     number,
                     title,
-                    part: self.chapter_depth == 1 && entry.depth == 0 && is_part(&entry.title),
+                    part: self.chapter_depth == 1
+                        && entry.depth == 0
+                        && (is_part(&entry.title) || is_roman(&entry.title)),
                 })
             })
             .collect()
@@ -96,6 +107,14 @@ impl Outline {
 
 fn is_part(title: &str) -> bool {
     title.trim_start().to_lowercase().starts_with("part ")
+}
+
+fn is_roman(title: &str) -> bool {
+    title.split_whitespace().next().is_some_and(|word| {
+        word.trim_end_matches('.')
+            .bytes()
+            .all(|b| b"IVX".contains(&b))
+    })
 }
 
 fn split_number(title: &str) -> (Option<String>, String) {
@@ -164,6 +183,31 @@ mod tests {
         );
         assert_eq!(titles(1).len(), 4);
         assert_eq!(titles(23).last().unwrap(), "Types are higher groupoids");
+    }
+
+    #[test]
+    fn roman_parts_count_only_above_chapters_with_sections() {
+        let depth = |titles: &[(&str, usize)]| {
+            Outline::new(
+                titles
+                    .iter()
+                    .map(|&(title, depth)| OutlineEntry {
+                        title: title.into(),
+                        page: Some(0),
+                        depth,
+                    })
+                    .collect(),
+            )
+            .chapter_depth
+        };
+        assert_eq!(
+            depth(&[("I Foundations", 0), ("1 Types", 1), ("1.1 Sets", 2)]),
+            1
+        );
+        assert_eq!(
+            depth(&[("I Introduction", 0), ("A Scope", 1), ("B Terms", 1)]),
+            0
+        );
     }
 
     #[test]

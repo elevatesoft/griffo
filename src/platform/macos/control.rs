@@ -8,11 +8,12 @@ use objc2::{
     runtime::Sel, sel,
 };
 use objc2_app_kit::{
-    NSAttributedStringNSStringDrawing, NSBezierPath, NSButton, NSEvent, NSEventMask, NSEventType,
-    NSFocusRingType, NSGraphicsContext, NSLineCapStyle, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSWindingRule,
+    NSAttributedStringNSStringDrawing, NSBackgroundColorAttributeName, NSBezierPath, NSButton,
+    NSEvent, NSEventMask, NSEventType, NSFocusRingType, NSForegroundColorAttributeName,
+    NSGraphicsContext, NSLineCapStyle, NSTextField, NSTextView, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindingRule,
 };
-use objc2_foundation::{NSObject, NSPoint, NSRect, NSString};
+use objc2_foundation::{NSDictionary, NSObject, NSPoint, NSRect, NSString};
 
 use crate::{
     colors::{Rgb, ink},
@@ -21,7 +22,7 @@ use crate::{
 
 use super::{
     layout::rect,
-    paper::{Weight, color, icon, label, secondary, text_width, theme},
+    paper::{Weight, color, font, icon, label, secondary, text_width, theme},
     prefs,
 };
 
@@ -82,6 +83,12 @@ define_class!(
             unsafe { objc2::msg_send![super(self), viewDidChangeEffectiveAppearance] }
             if matches!(self.ivars().kind, Kind::Switch) { self.follow_theme(); }
             self.redraw();
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn moved_to_window(&self) {
+            unsafe { objc2::msg_send![super(self), viewDidMoveToWindow] }
+            if matches!(self.ivars().kind, Kind::Switch) { self.follow_theme(); }
         }
 
         #[unsafe(method(becomeFirstResponder))]
@@ -340,6 +347,69 @@ pub(super) fn focus_ring(frame: NSRect, theme: Theme) {
     let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inset, 4.0, 4.0);
     ring.setLineWidth(2.0);
     ring.stroke();
+}
+
+define_class!(
+    #[unsafe(super(NSTextField))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GriffoField"]
+    #[ivars = ()]
+    pub(super) struct Field;
+
+    impl Field {
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first(&self) -> bool {
+            let accepted: bool = unsafe { objc2::msg_send![super(self), becomeFirstResponder] };
+            self.style_editor();
+            accepted
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            unsafe { objc2::msg_send![super(self), viewDidChangeEffectiveAppearance] }
+            self.style_editor();
+        }
+    }
+);
+
+impl Field {
+    pub fn new(mtm: MainThreadMarker, name: &str, frame: NSRect) -> Retained<Self> {
+        let field: Retained<Self> = unsafe {
+            objc2::msg_send![super(mtm.alloc::<Self>().set_ivars(())), initWithFrame: frame]
+        };
+        field.setBordered(false);
+        field.setDrawsBackground(false);
+        field.setFocusRingType(NSFocusRingType::None);
+        field.setFont(Some(&font(13.0, Weight::Regular)));
+        describe(&field, &NSString::from_str(name));
+        field.style_editor();
+        field
+    }
+
+    fn style_editor(&self) {
+        let theme = theme(self);
+        let marks = prefs::marks(theme);
+        self.setTextColor(Some(&color(ink(theme))));
+        if let Some(parent) = unsafe { self.superview() } {
+            parent.setNeedsDisplay(true);
+        }
+        let editor = self
+            .currentEditor()
+            .and_then(|editor| editor.downcast::<NSTextView>().ok());
+        if let Some(editor) = editor {
+            editor.setInsertionPointColor(Some(&color(ink(theme))));
+            let (back, fore) = (color(marks.highlight), color(marks.highlight_ink));
+            let keys = unsafe {
+                [
+                    NSBackgroundColorAttributeName,
+                    NSForegroundColorAttributeName,
+                ]
+            };
+            let colors =
+                NSDictionary::from_slices(&keys, &[&**back as &AnyObject, &**fore as &AnyObject]);
+            unsafe { editor.setSelectedTextAttributes(&colors) };
+        }
+    }
 }
 
 pub(super) fn describe(view: &NSObject, name: &NSString) {
