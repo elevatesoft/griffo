@@ -1,0 +1,150 @@
+use super::{FixedPdf, OpenError, OutlineEntry, Theme};
+
+fn bookmarked_pdf() -> Vec<u8> {
+    bookmarked_pdf_with_section(b"/A << /S /GoTo /D [4 0 R /Fit] >>")
+}
+
+fn bookmarked_pdf_with_section(section: &[u8]) -> Vec<u8> {
+    let stream = |word, shade| {
+        let body = format!("{shade} g 30 150 45 55 re f\nBT /F1 24 Tf 50 55 Td ({word}) Tj ET\n");
+        format!("<< /Length {} >>\nstream\n{body}endstream", body.len())
+    };
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".into(),
+        stream("First page, REMOVED-7D92A1", 0.0),
+        stream("Second page", 0.5),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        "<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 2 >>".into(),
+        "<< /Title (Chapter) /Parent 8 0 R /First 10 0 R /Last 10 0 R /Count 1 /Dest [3 0 R /Fit] >>".into(),
+        format!("<< /Title (Section) /Parent 9 0 R {} >>", std::str::from_utf8(section).unwrap()),
+    ])
+}
+
+#[test]
+fn outline_tolerates_a_bad_destination_and_next_cycle() {
+    let warning = bookmarked_pdf_with_section(b"/Dest [99 0 R /Fit] /Next 10 0 R");
+    let doc = FixedPdf::from_bytes(warning, None).unwrap();
+    let entries = doc.outline();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.title == "Chapter" && entry.page == Some(0))
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.title != "Section" || entry.page.is_none())
+    );
+    assert!(entries.len() < 20_000);
+}
+
+fn pdf(objects: &[String]) -> Vec<u8> {
+    let mut file = String::from("%PDF-1.4\n");
+    let mut xref = String::from("0000000000 65535 f \n");
+    for (i, object) in objects.iter().enumerate() {
+        xref += &format!("{:010} 00000 n \n", file.len());
+        file += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+    }
+    let start = file.len();
+    let size = objects.len() + 1;
+    file += &format!(
+        "xref\n0 {size}\n{xref}trailer\n<< /Root 1 0 R /Size {size} >>\nstartxref\n{start}\n%%EOF\n"
+    );
+    file.into_bytes()
+}
+
+#[test]
+fn outline_resolves_nested_bookmarks_and_local_go_to_actions() {
+    let doc = FixedPdf::from_bytes(bookmarked_pdf(), None).unwrap();
+    assert_eq!(
+        doc.outline(),
+        &[
+            OutlineEntry {
+                title: "Chapter".into(),
+                page: Some(0),
+                depth: 0
+            },
+            OutlineEntry {
+                title: "Section".into(),
+                page: Some(1),
+                depth: 1
+            },
+        ],
+    );
+}
+
+#[test]
+fn corrupt_page_content_does_not_prevent_rendering_other_pages() {
+    let mut bytes = bookmarked_pdf();
+    let at = bytes
+        .windows(15)
+        .position(|w| w == b"/Contents 5 0 R")
+        .unwrap();
+    bytes[at + 10] = b'0';
+    let doc = FixedPdf::from_bytes(bytes, None).unwrap();
+    assert_eq!(doc.pages().len(), 2);
+    assert!(matches!(
+        doc.render(0, 300, Theme::Light),
+        Err(OpenError::Damaged)
+    ));
+    assert!(doc.render(1, 300, Theme::Light).is_ok());
+}
+
+#[test]
+fn find_recognizes_a_tight_implicit_word_space() {
+    let content = "BT /F1 20 Tf 30 40 Td [(type) -190 (theory)] TJ ET\n";
+    let doc = FixedPdf::from_bytes(
+        pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        ]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(doc.search_page(0, "TYPE THEORY").len(), 1);
+    assert!(doc.search_page(0, "typetheory").is_empty());
+}
+
+#[test]
+fn maps_paper_chart_and_scan_without_recoloring_rgb_images_or_changing_opacity() {
+    let content = "1 g 0 0 100 100 re f\n0.7 0.45 0.2 rg 10 50 30 30 re f\nq /Fade gs 0 g 10 10 30 30 re f Q\nq 30 0 0 30 60 50 cm /Photo Do Q\n";
+    let scan = "q 100 0 0 100 0 0 cm /Scan Do Q\n";
+    let doc = FixedPdf::from_bytes(pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /Fade << /ca 0.5 >> >> /XObject << /Photo 7 0 R >> >> /Contents 5 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Scan 8 0 R >> >> /Contents 6 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+        format!("<< /Length {} >>\nstream\n{scan}endstream", scan.len()),
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 26 >>\nstream\n644c329acb318a1d4a0959aa>\nendstream".into(),
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 10 >>\nstream\n002080ff>\nendstream".into(),
+    ]), None).unwrap();
+    let light = doc.render(0, 100, Theme::Light).unwrap();
+    let dark = doc.render(0, 100, Theme::Dark).unwrap();
+    let sample = |raster: &crate::document::Raster, x: usize, y: usize| {
+        raster.rgba.as_chunks::<4>().0[y * raster.width + x]
+    };
+    assert_eq!(sample(&light, 5, 5), [255; 4]);
+    assert_eq!(sample(&dark, 5, 5), [26, 26, 26, 255]);
+    let chart = sample(&light, 20, 30);
+    assert_eq!(sample(&dark, 20, 30), super::dark_paint(chart));
+    assert_eq!(sample(&light, 20, 75), [127, 127, 127, 255]);
+    assert_eq!(sample(&dark, 20, 75), [128, 128, 128, 255]);
+    for y in 20..50 {
+        for x in 60..90 {
+            assert_eq!(sample(&light, x, y), sample(&dark, x, y));
+        }
+    }
+    assert_ne!(sample(&light, 65, 25), sample(&light, 80, 40));
+    let scan_light = doc.render(1, 100, Theme::Light).unwrap();
+    let scan_dark = doc.render(1, 100, Theme::Dark).unwrap();
+    assert_eq!(sample(&scan_light, 25, 25), [0, 0, 0, 255]);
+    assert_eq!(sample(&scan_dark, 25, 25), [230, 230, 230, 255]);
+    assert_eq!(sample(&scan_dark, 75, 75), [26, 26, 26, 255]);
+}

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-hayro = "=0.10.0"
+hayro = { version = "=0.10.0", path = "vendor/hayro" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
@@ -17,7 +17,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSSecureTextField", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSAttributedString", "NSGeometry", "NSNotification", "NSRange", "NSString", "NSURL", "NSValue",
+    "std", "NSArray", "NSAttributedString", "NSBundle", "NSData", "NSGeometry", "NSNotification", "NSRange", "NSString", "NSURL", "NSValue",
 ] }
 
 [profile.release]

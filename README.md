@@ -9,4 +9,4 @@ sh scripts/bundle-macos.sh
 open -a "$PWD/target/bundle/Griffo.app" /path/to/document.pdf
 ```
 
-Griffo reads PDFs without modifying them. Open a PDF with Command–O, through Finder, or by dropping it on the window. Use Command–Plus, Command–Minus, and Command–0 to zoom, and Command–C to copy selected text. Scanned pages without a text layer render normally but have no selectable text. PDF colors are preserved in both system appearances.
+Griffo opens PDFs without modifying the original. Open a PDF with Command–O, through Finder, or by dropping it on the window. Use Command–Plus, Command–Minus, and Command–0 to zoom, and Command–C to copy selected text. Scanned pages without a text layer render normally but have no selectable text. Dark appearance adapts PDF paper and ink while preserving ordinary embedded photographs.
