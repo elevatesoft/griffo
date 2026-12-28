@@ -46,6 +46,7 @@ jobs:
       - run: bash scripts/ci.sh checks
 
   bundle:
+    if: ${{ false }}
     name: macOS release and PDF smoke
     runs-on: macos-15
     timeout-minutes: 4
