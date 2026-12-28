@@ -387,7 +387,7 @@ impl Notice {
                 mtm,
                 "Open a document",
                 56.0,
-                56.0,
+                59.0,
                 Some(target),
                 sel!(openDocument:),
             ),
@@ -407,7 +407,7 @@ impl Notice {
     pub fn paint(&self, width: f64, height: f64, theme: Theme) {
         let Some(message) = &self.message else {
             let x = self.link.frame().origin.x + self.link.frame().size.width - 8.0 + 11.0;
-            label("⌘O", 13.0, Weight::Regular, secondary(theme)).drawAtPoint(NSPoint::new(x, 56.0));
+            label("⌘O", 13.0, Weight::Regular, secondary(theme)).drawAtPoint(NSPoint::new(x, 59.0));
             return;
         };
         paint_sheet(message.sheet, width, height, theme);
@@ -437,8 +437,8 @@ impl Notice {
             NSLineBreakMode::ByWordWrapping,
         );
         let height = wrapped_height(&detail, room);
-        detail.drawInRect(rect(56.0, 74.0, room, height));
-        let origin = NSPoint::new(48.0, 74.0 + height + 6.0);
+        detail.drawInRect(rect(56.0, 75.0, room, height));
+        let origin = NSPoint::new(48.0, 75.0 + height + 9.0);
         if self.link.frame().origin != origin {
             self.link.setFrameOrigin(origin);
         }
