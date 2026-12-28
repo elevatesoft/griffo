@@ -15,7 +15,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Sender},
+    sync::mpsc::Sender,
     time::{Duration, SystemTime},
 };
 
@@ -634,7 +634,7 @@ impl App {
         let current = canvas.current();
         let status = canvas
             .find_status()
-            .unwrap_or_else(|| format!("{} of {}", current + 1, canvas.page_indices().len()));
+            .unwrap_or_else(|| format!("{} of {}", current + 1, canvas.page_count()));
         strip.set_status(status);
         sidebar.set_current(current);
     }
@@ -821,10 +821,7 @@ impl App {
     fn may_leave(&self, leave: impl FnOnce() -> Leave) -> bool {
         let (count, path, busy) = {
             let s = self.ivars().reader.borrow();
-            let now = s
-                .canvas
-                .as_ref()
-                .map_or(0, |canvas| canvas.page_indices().len());
+            let now = s.canvas.as_ref().map_or(0, |canvas| canvas.page_count());
             (s.edits.deleted(now), s.path.clone(), s.busy_saving())
         };
         if busy {
@@ -1096,7 +1093,8 @@ impl App {
                 if !newer {
                     match opened {
                         OpenedDocument::Pdf(pages) => {
-                            if self.show(Some(&path), pages, None, None) {
+                            let rendering = self.show(Some(&path), pages, None, None);
+                            if rendering {
                                 return;
                             }
                         }
@@ -1267,10 +1265,8 @@ impl App {
         };
         let size = fullscreen_size.unwrap_or(NSSize::new(body.width, body.height + STRIP));
         let body = NSSize::new(size.width, size.height - STRIP);
-        let first_page = pages
-            .first()
-            .filter(|_| existing.is_none())
-            .and_then(|page| {
+        let rendering = existing.is_none()
+            && pages.first().is_some_and(|page| {
                 let scale = screen.map_or(1.0, |screen| screen.backingScaleFactor());
                 let key = worker::RenderKey {
                     page: page.index,
@@ -1279,9 +1275,7 @@ impl App {
                         &NSApplication::sharedApplication(mtm).effectiveAppearance(),
                     ),
                 };
-                let (tx, rx) = mpsc::sync_channel(0);
-                self.ivars().worker.send(Request::FirstPage(key, tx)).ok()?;
-                Some(rx)
+                self.ivars().worker.send(Request::Render(key)).is_ok()
             });
         let frame = rect(
             available.origin.x + (available.size.width - size.width) / 2.0,
@@ -1412,11 +1406,6 @@ impl App {
             self.enable_flow_sidebar(flow);
             flow.watch_scroll(scrolled);
         }
-        if let Some(first) = &first_page
-            && let Ok(response) = first.try_recv()
-        {
-            self.receive(response);
-        }
         window.makeKeyAndOrderFront(None);
         if let Some(canvas) = canvas {
             window.makeFirstResponder(Some(&canvas));
@@ -1429,7 +1418,7 @@ impl App {
             window.makeFirstResponder(Some(flow.text()));
         }
         self.follow();
-        first_page.is_some()
+        rendering
     }
 
     fn zoom(&self, factor: Option<f64>) {

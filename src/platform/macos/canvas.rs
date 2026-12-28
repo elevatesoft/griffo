@@ -289,6 +289,10 @@ impl Canvas {
         self.ivars().borrow_mut().notice = Some(notice);
     }
 
+    pub fn page_count(&self) -> usize {
+        self.ivars().borrow().pages.len()
+    }
+
     pub fn page_indices(&self) -> Vec<usize> {
         self.ivars()
             .borrow()
