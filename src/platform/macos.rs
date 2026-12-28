@@ -1,5 +1,6 @@
 mod canvas;
 mod layout;
+mod paper;
 mod worker;
 
 use std::{
@@ -18,14 +19,15 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSApplicationDelegateReply, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSColor, NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponseOK,
-    NSOpenPanel, NSScreen, NSScrollView, NSScrollerStyle, NSSecureTextField, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSOpenPanel, NSScreen, NSScrollView, NSScrollerStyle, NSSecureTextField, NSView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSNotification, NSSize, NSString, NSURL, ns_string};
 
 use crate::document::{OpenError, Page};
 use canvas::Canvas;
 use layout::{fit, rect};
+use paper::{Notice, STRIP, TitleStrip};
 use worker::{Request, Response};
 
 thread_local! {
@@ -38,9 +40,10 @@ struct Reader {
     scroll: Option<Retained<NSScrollView>>,
     canvas: Option<Retained<Canvas>>,
     pending: Option<(PathBuf, Option<String>)>,
+    opening: Option<PathBuf>,
     working: bool,
     modal: bool,
-    finder_reply: bool,
+    problem_path: Option<PathBuf>,
 }
 
 struct AppState {
@@ -58,32 +61,34 @@ define_class!(
     unsafe impl NSObjectProtocol for App {}
 
     unsafe impl NSApplicationDelegate for App {
+        #[allow(non_snake_case)]
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn applicationDidFinishLaunching(&self, _: &NSNotification) {
-            let app = NSApplication::sharedApplication(self.mtm());
-            app.activate();
             let show_empty = {
                 let s = self.ivars().reader.borrow();
                 s.window.is_none() && !s.working && s.pending.is_none()
             };
-            if show_empty { self.show(None, Vec::new()); }
+            if show_empty { self.show(None, Vec::new(), None); }
         }
 
+        #[allow(non_snake_case)]
         #[unsafe(method(application:openFiles:))]
         fn application_openFiles(&self, sender: &NSApplication, filenames: &NSArray<NSString>) {
             if let Some(path) = filenames.firstObject() {
-                self.ivars().reader.borrow_mut().finder_reply = true;
                 self.queue_open(PathBuf::from(path.to_string()), None);
+                sender.replyToOpenOrPrint(NSApplicationDelegateReply::Success);
             } else {
                 sender.replyToOpenOrPrint(NSApplicationDelegateReply::Failure);
             }
         }
 
+        #[allow(non_snake_case)]
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn applicationShouldTerminateAfterLastWindowClosed(&self, _: &NSApplication) -> bool { true }
     }
 
     unsafe impl NSWindowDelegate for App {
+        #[allow(non_snake_case)]
         #[unsafe(method(windowDidResize:))]
         fn windowDidResize(&self, _: &NSNotification) {
             let (scroll, canvas) = {
@@ -105,10 +110,10 @@ define_class!(
             panel.setAllowsMultipleSelection(false);
             #[allow(deprecated)]
             panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[ns_string!("pdf")])));
-            if panel.runModal() == NSModalResponseOK {
-                if let Some(path) = panel.URL().and_then(|url| url.path()) {
-                    self.queue_open(PathBuf::from(path.to_string()), None);
-                }
+            if panel.runModal() == NSModalResponseOK
+                && let Some(path) = panel.URL().and_then(|url| url.path())
+            {
+                self.queue_open(PathBuf::from(path.to_string()), None);
             }
         }
 
@@ -120,6 +125,17 @@ define_class!(
 
         #[unsafe(method(resetZoom:))]
         fn reset_zoom(&self, _: Option<&NSObject>) { self.zoom(None); }
+
+        #[unsafe(method(revealDocument:))]
+        fn reveal_document(&self, _: Option<&NSObject>) {
+            if let Some(path) = self.ivars().reader.borrow().problem_path.clone() {
+                let url = file_url(&path);
+                let workspace = NSWorkspace::sharedWorkspace();
+                if !is_keynote(&path) || !workspace.openURL(&url) {
+                    workspace.activateFileViewerSelectingURLs(&NSArray::from_slice(&[&*url]));
+                }
+            }
+        }
     }
 );
 
@@ -145,6 +161,7 @@ pub(crate) fn run() {
         app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         menus(&app, &delegate);
         if let Some(path) = path {
+            app.activate();
             delegate.queue_open(path, None);
         }
         app.run();
@@ -173,7 +190,18 @@ fn receive(response: Response) {
 
 impl App {
     fn queue_open(&self, path: PathBuf, password: Option<String>) {
-        self.ivars().reader.borrow_mut().pending = Some((path, password));
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let mut s = self.ivars().reader.borrow_mut();
+        if password.is_none()
+            && (s.opening.as_ref() == Some(&path)
+                || s.pending
+                    .as_ref()
+                    .is_some_and(|(pending, _)| *pending == path))
+        {
+            return;
+        }
+        s.pending = Some((path, password));
+        drop(s);
         self.pump();
     }
 
@@ -183,6 +211,7 @@ impl App {
             return;
         }
         let request = if let Some((path, password)) = s.pending.take() {
+            s.opening = Some(path.clone());
             Some(Request::Open(path, password))
         } else {
             s.canvas.as_ref().and_then(|canvas| canvas.next())
@@ -196,23 +225,21 @@ impl App {
         self.ivars().reader.borrow_mut().working = false;
         match response {
             Response::Opened(path, Ok(pages)) => {
-                self.show(Some(&path), pages);
-                self.reply_to_finder(NSApplicationDelegateReply::Success);
+                self.ivars().reader.borrow_mut().opening = None;
+                self.show(Some(&path), pages, None);
             }
             Response::Opened(path, Err(error)) => {
-                self.ensure_empty();
-                self.ivars().reader.borrow_mut().modal = true;
+                self.ivars().reader.borrow_mut().opening = None;
                 if matches!(error, OpenError::Password | OpenError::WrongPassword) {
+                    self.ensure_empty();
+                    self.ivars().reader.borrow_mut().modal = true;
                     if let Some(password) = self.password(&path, &error) {
                         self.queue_open(path, Some(password));
-                    } else {
-                        self.reply_to_finder(NSApplicationDelegateReply::Cancel);
                     }
+                    self.ivars().reader.borrow_mut().modal = false;
                 } else {
-                    self.alert("Couldn’t open PDF", &error.to_string());
-                    self.reply_to_finder(NSApplicationDelegateReply::Failure);
+                    self.show(Some(&path), Vec::new(), Some(&error));
                 }
-                self.ivars().reader.borrow_mut().modal = false;
             }
             Response::Rendered(key, result) => {
                 let canvas = self.ivars().reader.borrow().canvas.clone();
@@ -221,12 +248,12 @@ impl App {
                         Ok(raster) => (!canvas.bitmap(key, raster)).then_some(OpenError::Damaged),
                         Err(error) => Some(error),
                     };
-                    if let Some(error) = failure {
-                        if canvas.render_failed(key) {
-                            self.ivars().reader.borrow_mut().modal = true;
-                            self.alert("Couldn’t draw this page", &error.to_string());
-                            self.ivars().reader.borrow_mut().modal = false;
-                        }
+                    if let Some(error) = failure
+                        && canvas.render_failed(key)
+                    {
+                        self.ivars().reader.borrow_mut().modal = true;
+                        self.alert("Couldn’t draw this page", &error.to_string());
+                        self.ivars().reader.borrow_mut().modal = false;
                     }
                 }
             }
@@ -239,19 +266,13 @@ impl App {
         self.pump();
     }
 
-    fn reply_to_finder(&self, reply: NSApplicationDelegateReply) {
-        if std::mem::take(&mut self.ivars().reader.borrow_mut().finder_reply) {
-            NSApplication::sharedApplication(self.mtm()).replyToOpenOrPrint(reply);
-        }
-    }
-
     fn ensure_empty(&self) {
         if self.ivars().reader.borrow().window.is_none() {
-            self.show(None, Vec::new());
+            self.show(None, Vec::new(), None);
         }
     }
 
-    fn show(&self, path: Option<&Path>, pages: Vec<Page>) {
+    fn show(&self, path: Option<&Path>, pages: Vec<Page>, error: Option<&OpenError>) {
         let mtm = self.mtm();
         let existing = self.ivars().reader.borrow().window.clone();
         let screen = existing
@@ -259,18 +280,22 @@ impl App {
             .and_then(|window| window.screen())
             .or_else(|| NSScreen::mainScreen(mtm));
         let available = screen.map_or(rect(0., 0., 900., 650.), |screen| screen.visibleFrame());
-        let size = pages.first().copied().map_or(
+        let body = pages.first().copied().map_or(
             NSSize::new(
-                440.0_f64.min(available.size.width),
-                330.0_f64.min(available.size.height),
+                480.0_f64.min(available.size.width),
+                621.0_f64.min(available.size.height - STRIP),
             ),
             |page| {
                 fit(
                     page,
-                    NSSize::new(available.size.width * 0.94, available.size.height * 0.94),
+                    NSSize::new(
+                        available.size.width * 0.94,
+                        available.size.height * 0.94 - STRIP,
+                    ),
                 )
             },
         );
+        let size = NSSize::new(body.width, body.height + STRIP);
         let frame = rect(
             available.origin.x + (available.size.width - size.width) / 2.0,
             available.origin.y + (available.size.height - size.height) / 2.0,
@@ -299,38 +324,64 @@ impl App {
             window.setDelegate(Some(ProtocolObject::from_ref(self)));
             window
         });
+        let root = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, size.width, size.height));
         let scroll =
-            NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, size.width, size.height));
+            NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, body.width, body.height));
         scroll.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
-        scroll.setHasVerticalScroller(true);
-        scroll.setHasHorizontalScroller(true);
+        let reading = !pages.is_empty();
+        scroll.setHasVerticalScroller(reading);
+        scroll.setHasHorizontalScroller(reading);
         scroll.setAutohidesScrollers(true);
         scroll.setBackgroundColor(&NSColor::windowBackgroundColor());
-        scroll.setAllowsMagnification(path.is_some());
+        scroll.setAllowsMagnification(reading);
         scroll.setMinMagnification(0.5);
         scroll.setMaxMagnification(4.0);
-        let canvas = Canvas::new(mtm, size, pages);
+        let canvas = Canvas::new(mtm, body, pages);
         scroll.setDocumentView(Some(&canvas));
+        root.addSubview(&scroll);
+        let strip = TitleStrip::new(mtm, rect(0.0, body.height, size.width, STRIP));
+        strip.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
+        strip.setClipsToBounds(true);
+        root.addSubview(&strip);
+        if !reading {
+            let name = path.map(file_name);
+            let keynote = path.is_some_and(is_keynote);
+            let detail = error.map(|error| {
+                if keynote {
+                    "Griffo can’t open Keynote files.".into()
+                } else {
+                    error.to_string()
+                }
+            });
+            let notice = Notice::new(
+                &canvas,
+                self,
+                name.as_deref()
+                    .zip(detail.as_deref())
+                    .map(|(n, d)| (n, d, keynote)),
+            );
+            canvas.set_notice(notice);
+        }
         {
             let mut s = self.ivars().reader.borrow_mut();
             s.window = Some(window.clone());
             s.scroll = Some(scroll.clone());
             s.canvas = Some(canvas.clone());
+            s.problem_path = error.and(path).map(Path::to_owned);
         }
-        window.setTitle(&path.map_or_else(
-            || NSString::from_str("Griffo"),
-            |p| NSString::from_str(&p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()),
+        window.setTitle(&NSString::from_str(
+            &path.map_or_else(|| "Griffo".into(), file_name),
         ));
-        window.setRepresentedURL(
-            path.map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy())))
-                .as_deref(),
-        );
-        window.setContentView(Some(&scroll));
+        window.setRepresentedURL(path.map(file_url).as_deref());
+        window.setContentView(Some(&root));
         window.setFrame_display(frame, false);
+        canvas.resize(scroll.bounds().size);
         window.makeKeyAndOrderFront(None);
         window.makeFirstResponder(Some(&canvas));
     }
@@ -375,6 +426,22 @@ impl App {
         alert.window().setInitialFirstResponder(Some(&field));
         (alert.runModal() == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string())
     }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn file_url(path: &Path) -> Retained<NSURL> {
+    NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
+}
+
+fn is_keynote(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("key"))
 }
 
 fn menus(app: &NSApplication, delegate: &App) {
@@ -451,6 +518,7 @@ fn menus(app: &NSApplication, delegate: &App) {
         false,
     );
     app.setWindowsMenu(Some(&windows));
+    app.setHelpMenu(Some(&add_menu("Help")));
     app.setMainMenu(Some(&bar));
 }
 

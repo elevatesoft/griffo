@@ -10,14 +10,14 @@ hayro = "=0.10.0"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "NSAlert", "NSAppearance", "NSApplication", "NSBitmapImageRep", "NSButton",
-    "NSCell", "NSClipView", "NSColor", "NSControl", "NSDragging", "NSEvent", "NSGraphics",
+    "std", "NSAlert", "NSAppearance", "NSApplication", "NSAttributedString", "NSBitmapImageRep", "NSButton",
+    "NSCell", "NSClipView", "NSColor", "NSControl", "NSDragging", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics",
     "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard",
     "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScrollView", "NSScroller",
-    "NSSecureTextField", "NSTextField", "NSView", "NSWindow", "objc2-core-foundation",
+    "NSSecureTextField", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSGeometry", "NSNotification", "NSString", "NSURL",
+    "std", "NSArray", "NSAttributedString", "NSGeometry", "NSNotification", "NSRange", "NSString", "NSURL", "NSValue",
 ] }
 
 [profile.release]

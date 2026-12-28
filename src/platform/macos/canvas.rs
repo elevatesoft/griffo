@@ -7,17 +7,18 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBitmapImageRep,
-    NSColor, NSCompositingOperation, NSDeviceRGBColorSpace, NSDragOperation, NSDraggingDestination,
-    NSDraggingInfo, NSEvent, NSImage, NSMenuItem, NSMenuItemValidation, NSPasteboard,
-    NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill, NSView,
+    NSBitmapImageRep, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace, NSDragOperation,
+    NSDraggingDestination, NSDraggingInfo, NSEvent, NSImage, NSImageCacheMode, NSMenuItem,
+    NSMenuItemValidation, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
+    NSRectFill, NSView,
 };
 use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, NSURL};
 
-use crate::document::{Glyph, Page, Raster, Theme};
+use crate::document::{Glyph, Page, Raster, Theme, raster_bytes};
 
 use super::{
     layout::{Layout, rect},
+    paper::{Notice, gray, theme},
     worker::{RenderKey, Request},
 };
 
@@ -43,6 +44,7 @@ pub(super) struct CanvasState {
     failed: VecDeque<RenderKey>,
     text: Option<(usize, Vec<Glyph>)>,
     selection: Option<Selection>,
+    notice: Option<Notice>,
 }
 
 define_class!(
@@ -77,6 +79,9 @@ define_class!(
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             unsafe { objc2::msg_send![super(self), viewDidChangeEffectiveAppearance] }
+            if let Some(notice) = &self.ivars().borrow().notice {
+                notice.tint(theme(self));
+            }
             self.setNeedsDisplay(true);
         }
 
@@ -121,6 +126,7 @@ define_class!(
     unsafe impl NSObjectProtocol for Canvas {}
 
     unsafe impl NSMenuItemValidation for Canvas {
+        #[allow(non_snake_case)]
         #[unsafe(method(validateMenuItem:))]
         fn validateMenuItem(&self, item: &NSMenuItem) -> bool {
             item.action() != Some(sel!(copy:)) || self.selected_range().is_some()
@@ -128,11 +134,13 @@ define_class!(
     }
 
     unsafe impl NSDraggingDestination for Canvas {
+        #[allow(non_snake_case)]
         #[unsafe(method(draggingEntered:))]
         fn draggingEntered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
             if dropped_file(sender).is_some() { NSDragOperation::Copy } else { NSDragOperation::None }
         }
 
+        #[allow(non_snake_case)]
         #[unsafe(method(performDragOperation:))]
         fn performDragOperation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
             if let Some(path) = dropped_file(sender) {
@@ -153,6 +161,7 @@ impl Canvas {
             failed: VecDeque::new(),
             text: None,
             selection: None,
+            notice: None,
         };
         let this = mtm.alloc::<Self>().set_ivars(RefCell::new(state));
         let view: Retained<Self> = unsafe {
@@ -174,34 +183,28 @@ impl Canvas {
         self.setNeedsDisplay(true);
     }
 
-    fn theme(&self) -> Theme {
-        let names =
-            unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
-        let appearance = self
-            .effectiveAppearance()
-            .bestMatchFromAppearancesWithNames(&names);
-        if appearance.as_deref() == Some(unsafe { NSAppearanceNameDarkAqua }) {
-            Theme::Dark
-        } else {
-            Theme::Light
-        }
+    pub fn set_notice(&self, notice: Notice) {
+        notice.tint(theme(self));
+        self.ivars().borrow_mut().notice = Some(notice);
     }
 
-    fn render_target(&self) -> (u32, Theme) {
+    fn render_target(&self) -> (u32, Theme, Range<usize>) {
         let backing = self
             .window()
             .map_or(1.0, |window| window.backingScaleFactor());
         let magnification = self
             .enclosingScrollView()
             .map_or(1.0, |scroll| scroll.magnification());
-        (
-            (self.bounds().size.width * backing * magnification).ceil() as u32,
-            self.theme(),
-        )
+        let visible = self.visibleRect();
+        let width = (self.bounds().size.width * backing * magnification).ceil() as u32;
+        let s = self.ivars().borrow();
+        let visible = s.layout.visible(visible);
+        let (width, slots) = raster_plan(&s.layout, visible, width.max(1));
+        (width, theme(self), slots)
     }
 
     pub fn next(&self) -> Option<Request> {
-        let (width, theme) = self.render_target();
+        let (width, theme, slots) = self.render_target();
         let s = self.ivars().borrow();
         if let Some(selection) = &s.selection {
             let page = s.layout.page(selection.slot).index;
@@ -210,12 +213,9 @@ impl Canvas {
             }
         }
         let visible = s.layout.visible(self.visibleRect());
-        if visible.is_empty() {
-            return None;
-        }
-        let next = (visible.end < s.layout.len()).then_some(visible.end);
-        let previous = visible.start.checked_sub(1);
-        visible.chain(next).chain(previous).find_map(|slot| {
+        let before = slots.start..visible.start;
+        let after = visible.end..slots.end;
+        visible.chain(after).chain(before).find_map(|slot| {
             let key = RenderKey {
                 page: s.layout.page(slot).index,
                 width,
@@ -227,15 +227,31 @@ impl Canvas {
     }
 
     pub fn bitmap(&self, key: RenderKey, raster: Raster) -> bool {
+        let (width, theme, slots) = self.render_target();
         let bytes = raster.rgba.len();
+        let mut s = self.ivars().borrow_mut();
+        let wanted = |candidate: RenderKey, layout: &Layout| {
+            candidate.theme == theme
+                && candidate.width == width
+                && slots
+                    .clone()
+                    .any(|slot| layout.page(slot).index == candidate.page)
+        };
+        if !wanted(key, &s.layout) {
+            return true;
+        }
         let Some(image) = bitmap_image(raster) else {
             return false;
         };
-        let mut s = self.ivars().borrow_mut();
         while s.bytes + bytes > CACHE_BYTES {
-            let Some(evicted) = s.cache.pop_front() else {
+            let Some(index) = s
+                .cache
+                .iter()
+                .position(|entry| !wanted(entry.key, &s.layout))
+            else {
                 return false;
             };
+            let evicted = s.cache.remove(index).unwrap();
             s.bytes -= evicted.bytes;
         }
         s.bytes += bytes;
@@ -261,9 +277,9 @@ impl Canvas {
     }
 
     fn paint(&self, dirty: NSRect) {
-        let (width, theme) = self.render_target();
+        let (width, theme, _) = self.render_target();
         if self.ivars().borrow().pages.is_empty() {
-            NSColor::windowBackgroundColor().set();
+            gray(theme, 0xFF, 0x1A).set();
             NSRectFill(dirty);
             return;
         }
@@ -299,7 +315,7 @@ impl Canvas {
             }
             if slot + 1 < s.layout.len() {
                 let frame = s.layout.frame(slot);
-                NSColor::colorWithWhite_alpha(0.82, 1.0).set();
+                gray(theme, 0xDA, 0x3D).set();
                 NSRectFill(rect(
                     0.0,
                     frame.origin.y + frame.size.height,
@@ -312,7 +328,7 @@ impl Canvas {
             let frame = s.layout.frame(slot);
             let scale = frame.size.width / s.layout.page(slot).width;
             let glyphs = &s.text.as_ref().unwrap().1;
-            NSColor::colorWithWhite_alpha(0.40, 0.25).set();
+            NSColor::colorWithWhite_alpha(0.32, 0.23).set();
             for glyph in &glyphs[range] {
                 NSRectFill(rect(
                     glyph.x * scale,
@@ -340,6 +356,38 @@ impl Canvas {
         }
         Some(selected)
     }
+}
+
+fn raster_plan(layout: &Layout, visible: Range<usize>, mut width: u32) -> (u32, Range<usize>) {
+    if visible.is_empty() {
+        return (width, visible);
+    }
+    let charge = |width| {
+        visible
+            .clone()
+            .map(|slot| raster_bytes(layout.page(slot), width))
+            .sum::<usize>()
+    };
+    let mut bytes = charge(width);
+    while width > 1 && bytes > CACHE_BYTES {
+        let factor = (CACHE_BYTES as f64 / bytes as f64).sqrt().min(0.9);
+        width = ((f64::from(width) * factor) as u32).max(1);
+        bytes = charge(width);
+    }
+    let mut slots = visible;
+    if slots.end < layout.len() {
+        let next = raster_bytes(layout.page(slots.end), width);
+        if bytes + next <= CACHE_BYTES {
+            bytes += next;
+            slots.end += 1;
+        }
+    }
+    if let Some(previous) = slots.start.checked_sub(1)
+        && bytes + raster_bytes(layout.page(previous), width) <= CACHE_BYTES
+    {
+        slots.start = previous;
+    }
+    (width, slots)
 }
 
 fn selection_range(s: &CanvasState) -> Option<(usize, Range<usize>)> {
@@ -383,6 +431,7 @@ fn bitmap_image(raster: Raster) -> Option<Retained<NSImage>> {
     }
     unsafe { ptr::copy_nonoverlapping(raster.rgba.as_ptr(), dst, raster.rgba.len()) }
     let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w as f64, h as f64));
+    image.setCacheMode(NSImageCacheMode::Never);
     image.addRepresentation(&bitmap);
     Some(image)
 }

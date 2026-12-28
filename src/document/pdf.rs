@@ -111,15 +111,15 @@ impl FixedPdf {
         theme: Theme,
     ) -> Result<Raster, OpenError> {
         let page = self.pages.get(index).ok_or(OpenError::Damaged)?;
-        let scale = raster_scale(*page, pixel_width);
+        let (x_scale, y_scale) = raster_scales(*page, pixel_width);
         let pixmap = hayro::render(
             &self.pdf.pages()[index],
             &RenderCache::new(),
             &Default::default(),
             &RenderSettings::default(),
             &PixmapSettings {
-                x_scale: scale.max(1.0 / page.width) as f32,
-                y_scale: scale.max(1.0 / page.height) as f32,
+                x_scale,
+                y_scale,
                 bg_color: paper(theme),
             },
         );
@@ -162,6 +162,20 @@ fn raster_scale(page: Page, width: u32) -> f64 {
     (f64::from(width.max(1)) / page.width)
         .min(MAX_EDGE / page.width.max(page.height))
         .min((MAX_PIXELS / (page.width * page.height)).sqrt())
+}
+
+fn raster_scales(page: Page, width: u32) -> (f32, f32) {
+    let scale = raster_scale(page, width);
+    let minimum = |extent: f64| f64::from((1.0_f32 / extent as f32).next_up());
+    (
+        scale.max(minimum(page.width)) as f32,
+        scale.max(minimum(page.height)) as f32,
+    )
+}
+
+pub(crate) fn raster_bytes(page: Page, width: u32) -> usize {
+    let (x, y) = raster_scales(page, width);
+    (page.width as f32 * x) as usize * (page.height as f32 * y) as usize * 4
 }
 
 fn paper(theme: Theme) -> AlphaColor<Srgb> {

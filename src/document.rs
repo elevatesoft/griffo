@@ -1,6 +1,6 @@
 mod pdf;
 
-pub(crate) use pdf::FixedPdf;
+pub(crate) use pdf::{FixedPdf, raster_bytes};
 
 use std::{fmt, io};
 
