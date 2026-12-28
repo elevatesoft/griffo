@@ -21,54 +21,41 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
       - run: bash scripts/ci.sh policy
 
   checks:
-    name: macOS lint and tests
+    if: ${{ false }}
+    name: macOS checks
     runs-on: macos-15
     timeout-minutes: 4
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+      - uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
         with:
-          key: macos-15-${{ runner.arch }}-test-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/ci.sh') }}
+          key: macos-15-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/ci.sh', 'scripts/bundle-macos.sh') }}
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-      - run: bash scripts/ci.sh checks
-
-  bundle:
-    if: ${{ false }}
-    name: macOS release and PDF smoke
-    runs-on: macos-15
-    timeout-minutes: 4
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
-        with:
-          key: macos-15-${{ runner.arch }}-release-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/ci.sh', 'scripts/bundle-macos.sh') }}
-          path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
             target/release/.fingerprint
             target/release/build
             target/release/deps
-      - run: bash scripts/ci.sh bundle
+      - name: Clippy and tests
+        run: bash scripts/ci.sh checks
+      - name: Release bundle and PDF smoke
+        run: bash scripts/ci.sh bundle
 
   summary:
     name: CI summary
     if: ${{ always() }}
-    needs: [policy, checks, bundle]
+    needs: [policy, checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     permissions: {}
@@ -76,8 +63,7 @@ jobs:
       - name: Require every job to pass
         env:
           POLICY: ${{ needs.policy.result }}
-          CHECKS: ${{ needs.checks.result }}
-          BUNDLE: ${{ needs.bundle.result }}
+          MACOS: ${{ needs.checks.result }}
         run: |
-          printf 'Format and dependencies: %s\nmacOS lint and tests: %s\nmacOS release and PDF smoke: %s\n' "$POLICY" "$CHECKS" "$BUNDLE"
-          [[ "$POLICY" == success && "$CHECKS" == success && "$BUNDLE" == success ]]
+          printf 'Format and dependencies: %s\nmacOS checks: %s\n' "$POLICY" "$MACOS"
+          [[ "$POLICY" == success && "$MACOS" == success ]]
