@@ -169,7 +169,7 @@ impl Pages {
             .iter()
             .map(|page| {
                 let height = (THUMB * page.height / page.width)
-                    .round()
+                    .floor()
                     .clamp(16.0, 304.0);
                 let slot = (y, height);
                 y += height + GAP;
