@@ -266,6 +266,7 @@ impl App {
             }
             Response::Outline(..)
             | Response::SearchPage(..)
+            | Response::Editability(..)
             | Response::SavedCopy(..)
             | Response::SavedInPlace(..) => {}
         }

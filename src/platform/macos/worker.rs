@@ -25,6 +25,8 @@ pub(super) enum Request {
     #[allow(dead_code)]
     SearchPage(u64, usize, String),
     #[allow(dead_code)]
+    CheckEditability(u64),
+    #[allow(dead_code)]
     SaveCopy(u64, PathBuf, Vec<usize>),
     #[allow(dead_code)]
     SaveInPlace(u64, Vec<usize>),
@@ -38,6 +40,8 @@ pub(super) enum Response {
     Outline(u64, Vec<OutlineEntry>),
     #[allow(dead_code)]
     SearchPage(u64, usize, Vec<SearchHit>),
+    #[allow(dead_code)]
+    Editability(u64, Result<(), SaveError>),
     #[allow(dead_code)]
     SavedCopy(u64, Result<(), SaveError>),
     #[allow(dead_code)]
@@ -99,6 +103,10 @@ pub(super) fn start() -> Sender<Request> {
                                 .search_page(page, &query))
                         })
                         .unwrap_or_default(),
+                    ),
+                    Request::CheckEditability(token) => Response::Editability(
+                        token,
+                        save(document.as_ref(), damaged, FixedPdf::check_editability),
                     ),
                     Request::SaveCopy(token, path, keep) => Response::SavedCopy(
                         token,

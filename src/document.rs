@@ -56,6 +56,7 @@ pub(crate) struct SearchHit {
 #[derive(Debug)]
 pub(crate) enum SaveError {
     InvalidPages,
+    OnePage,
     Unsupported,
     Signed,
     Encrypted,
@@ -73,6 +74,7 @@ impl fmt::Display for SaveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPages => f.write_str("A PDF copy must keep at least one page, in order."),
+            Self::OnePage => f.write_str("This PDF has only one page. There are no pages to remove."),
             Self::Unsupported => f.write_str("This PDF can’t be edited safely."),
             Self::Signed => {
                 f.write_str("This PDF is signed. Removing pages would invalidate its signature.")

@@ -3,7 +3,7 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -36,6 +36,7 @@ pub(super) struct Source {
     requested: PathBuf,
     resolved: PathBuf,
     stamp: Stamp,
+    copy_mode: u32,
 }
 
 impl Source {
@@ -44,6 +45,7 @@ impl Source {
             requested,
             resolved,
             stamp: meta.into(),
+            copy_mode: meta.mode() & 0o777,
         }
     }
 
@@ -60,6 +62,10 @@ impl Source {
 
     pub(super) fn check(&self) -> Result<(), SaveError> {
         self.path_still_matches()
+    }
+
+    pub(super) fn copy_mode(&self) -> u32 {
+        self.copy_mode
     }
 
     pub(super) fn replace(&self, original: &[u8], bytes: &[u8]) -> Result<(), SaveError> {
@@ -131,8 +137,11 @@ pub(super) fn check_destination(destination: &Path) -> Result<(), SaveError> {
     }
 }
 
-pub(super) fn publish_copy(destination: &Path, bytes: &[u8]) -> Result<(), SaveError> {
+pub(super) fn publish_copy(destination: &Path, bytes: &[u8], mode: u32) -> Result<(), SaveError> {
     let (temporary, staged) = stage(destination, bytes)?;
+    staged
+        .set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(SaveError::Io)?;
     staged.sync_all().map_err(SaveError::Io)?;
     fs::hard_link(&temporary.0, destination).map_err(|error| match error.kind() {
         io::ErrorKind::AlreadyExists => SaveError::Exists,

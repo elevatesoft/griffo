@@ -12,6 +12,7 @@ The worker adds these request/response pairs:
 | --- | --- |
 | `Outline(u64)` | `Outline(u64, Vec<OutlineEntry>)` |
 | `SearchPage(u64, usize, String)` | `SearchPage(u64, usize, Vec<SearchHit>)` |
+| `CheckEditability(u64)` | `Editability(u64, Result<(), SaveError>)` |
 | `SaveCopy(u64, PathBuf, Vec<usize>)` | `SavedCopy(u64, Result<(), SaveError>)` |
 | `SaveInPlace(u64, Vec<usize>)` | `SavedInPlace(u64, Result<(), SaveError>)` |
 
@@ -32,11 +33,21 @@ not present in the visible page list.
 `width`, and `height`, all `f64`, in top-left, cropped and rotated page points
 (the same coordinates as `Glyph`). One hit may have several rectangles.
 
+For a freshly opened document, schedule `CheckEditability` on the PDF
+worker **after** the initial visible-page render, ahead of thumbnails or
+outline work. Use the document token, ignore stale replies, and keep deletion
+disabled until a result arrives. `Editability` reports early reasons such as
+one page, encryption, signatures, and XFA. The check reads document metadata
+and form fields; it does not render pages or validate a save candidate. `Ok`
+is not a guarantee that a particular edit will save.
+
 `SaveCopy` takes the destination and the indices **to keep**, in source
 order. The list must be nonempty, strictly increasing and in range. The
 destination must not exist; this includes the original document. The save
 operation does not change the open engine document. `SaveError` implements
 `Display`; present it without discarding the pending edits on failure.
+The new file keeps the original's ordinary POSIX mode bits. It does not copy
+ownership, ACLs, extended attributes, or special mode bits.
 `SaveInPlace` takes the same kept indices and replaces only the opened file.
 It rejects a changed source with `SaveError::SourceChanged`. On failure the
 worker continues using the open document; keep the pending edits and undo
