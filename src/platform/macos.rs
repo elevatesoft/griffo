@@ -15,7 +15,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::mpsc::Sender,
+    sync::mpsc::{self, Sender},
     time::{Duration, SystemTime},
 };
 
@@ -977,7 +977,7 @@ impl App {
             s.thumbnail = true;
             return Some(Request::Render(key));
         }
-        if std::mem::take(&mut s.outline_wanted) {
+        if s.opened.is_some() && std::mem::take(&mut s.outline_wanted) {
             return Some(Request::Outline(s.document));
         }
         canvas.find_request()
@@ -1008,7 +1008,11 @@ impl App {
                 };
                 if !newer {
                     match opened {
-                        OpenedDocument::Pdf(pages) => self.show(Some(&path), pages, None, None),
+                        OpenedDocument::Pdf(pages) => {
+                            if self.show(Some(&path), pages, None, None) {
+                                return;
+                            }
+                        }
                         OpenedDocument::Flow(flow) => {
                             if preview {
                                 self.queue_flow_tail(flow.blocks);
@@ -1135,7 +1139,7 @@ impl App {
         pages: Vec<Page>,
         flow: Option<FlowDoc>,
         error: Option<&OpenError>,
-    ) {
+    ) -> bool {
         let mtm = self.mtm();
         let existing = self.ivars().reader.borrow().window.clone();
         let fullscreen_size = existing
@@ -1147,7 +1151,9 @@ impl App {
             .as_ref()
             .and_then(|window| window.screen())
             .or_else(|| NSScreen::mainScreen(mtm));
-        let available = screen.map_or(rect(0., 0., 900., 650.), |screen| screen.visibleFrame());
+        let available = screen
+            .as_ref()
+            .map_or(rect(0., 0., 900., 650.), |screen| screen.visibleFrame());
         let body = if let Some(doc) = &flow {
             NSSize::new(
                 FlowView::preferred_width(doc).min(available.size.width * 0.94),
@@ -1172,6 +1178,22 @@ impl App {
         };
         let size = fullscreen_size.unwrap_or(NSSize::new(body.width, body.height + STRIP));
         let body = NSSize::new(size.width, size.height - STRIP);
+        let first_page = pages
+            .first()
+            .filter(|_| existing.is_none())
+            .and_then(|page| {
+                let scale = screen.map_or(1.0, |screen| screen.backingScaleFactor());
+                let key = worker::RenderKey {
+                    page: page.index,
+                    width: (body.width * scale).ceil() as u32,
+                    theme: paper::appearance_theme(
+                        &NSApplication::sharedApplication(mtm).effectiveAppearance(),
+                    ),
+                };
+                let (tx, rx) = mpsc::sync_channel(0);
+                self.ivars().worker.send(Request::FirstPage(key, tx)).ok()?;
+                Some(rx)
+            });
         let frame = rect(
             available.origin.x + (available.size.width - size.width) / 2.0,
             available.origin.y + (available.size.height - size.height) / 2.0,
@@ -1298,6 +1320,11 @@ impl App {
         if let Some(flow) = &flow {
             flow.resize(scroll.contentSize());
         }
+        if let Some(first) = &first_page
+            && let Ok(response) = first.try_recv()
+        {
+            self.receive(response);
+        }
         window.makeKeyAndOrderFront(None);
         if let Some(canvas) = canvas {
             window.makeFirstResponder(Some(&canvas));
@@ -1310,6 +1337,7 @@ impl App {
             window.makeFirstResponder(Some(flow.text()));
         }
         self.follow();
+        first_page.is_some()
     }
 
     fn zoom(&self, factor: Option<f64>) {

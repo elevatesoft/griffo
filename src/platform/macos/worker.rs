@@ -25,6 +25,7 @@ pub(super) struct Save {
 pub(super) enum Request {
     Open(PathBuf, Option<String>),
     Render(RenderKey),
+    FirstPage(RenderKey, mpsc::SyncSender<Response>),
     Text(usize),
     Outline(u64),
     SearchPage(u64, usize, String),
@@ -72,14 +73,22 @@ pub(super) fn start() -> Sender<Request> {
                         };
                         Response::Opened(path, opened)
                     }
-                    Request::Render(key) => {
+                    Request::Render(key) | Request::FirstPage(key, _) => {
                         let rendered = guarded(|| {
                             document
                                 .as_ref()
                                 .ok_or(OpenError::Damaged)?
                                 .render(key.page, key.width, key.theme)
                         });
-                        Response::Rendered(key, rendered)
+                        let response = Response::Rendered(key, rendered);
+                        if let Request::FirstPage(_, first) = request {
+                            match first.send(response) {
+                                Ok(()) => continue,
+                                Err(late) => late.0,
+                            }
+                        } else {
+                            response
+                        }
                     }
                     Request::Text(page) => Response::Text(
                         page,

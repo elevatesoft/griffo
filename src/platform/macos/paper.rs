@@ -4,7 +4,7 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSAttributedStringNSExtendedStringDrawing, NSAttributedStringNSStringDrawing, NSBezierPath,
     NSColor, NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode,
     NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSRectFill, NSStringDrawingOptions,
@@ -31,10 +31,12 @@ pub(super) const STRIP: f64 = 32.0;
 pub(super) const SIDEBAR: f64 = 240.0;
 
 pub(super) fn theme(view: &NSView) -> Theme {
+    appearance_theme(&view.effectiveAppearance())
+}
+
+pub(super) fn appearance_theme(appearance: &NSAppearance) -> Theme {
     let names = unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
-    let appearance = view
-        .effectiveAppearance()
-        .bestMatchFromAppearancesWithNames(&names);
+    let appearance = appearance.bestMatchFromAppearancesWithNames(&names);
     if appearance.as_deref() == Some(unsafe { NSAppearanceNameDarkAqua }) {
         Theme::Dark
     } else {
