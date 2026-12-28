@@ -65,6 +65,7 @@ pub(super) struct PagesState {
     anchor: usize,
     cache: VecDeque<Thumb>,
     unreadable: HashSet<usize>,
+    editable: bool,
     hovered: Option<usize>,
     shown: f64,
     leaving: Option<(usize, f64)>,
@@ -244,6 +245,7 @@ impl Pages {
             anchor: 0,
             cache: VecDeque::new(),
             unreadable: HashSet::new(),
+            editable: false,
             hovered: None,
             shown: 0.0,
             leaving: None,
@@ -332,6 +334,11 @@ impl Pages {
         }
         s.cache.push_back(Thumb { key, image });
         drop(s);
+        self.setNeedsDisplay(true);
+    }
+
+    pub fn set_editable(&self, editable: bool) {
+        self.ivars().borrow_mut().editable = editable;
         self.setNeedsDisplay(true);
     }
 
@@ -627,7 +634,11 @@ impl PagesState {
 
     fn delete_title(&self, slot: usize) -> Option<String> {
         let count = self.targets(slot).len();
-        if !super::PAGE_DELETION || !self.unreadable.is_empty() || count >= self.pages.len() {
+        if !super::PAGE_DELETION
+            || !self.editable
+            || !self.unreadable.is_empty()
+            || count >= self.pages.len()
+        {
             return None;
         }
         Some(if count == 1 {

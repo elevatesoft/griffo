@@ -23,6 +23,7 @@ pub(super) enum Request {
     Text(usize),
     Outline(u64),
     SearchPage(u64, usize, String),
+    CheckEditability(u64),
     SaveCopy(u64, PathBuf, Vec<usize>),
     SaveInPlace(u64, Vec<usize>),
 }
@@ -34,6 +35,7 @@ pub(super) enum Response {
     Text(usize, Vec<Glyph>),
     Outline(u64, Vec<OutlineEntry>),
     SearchPage(u64, usize, Vec<SearchHit>),
+    Editability(u64, Result<(), SaveError>),
     SavedCopy(u64, Result<(), SaveError>),
     SavedInPlace(u64, Result<(), SaveError>),
 }
@@ -105,6 +107,10 @@ pub(super) fn start() -> Sender<Request> {
                                 .search_page(page, &query))
                         })
                         .unwrap_or_default(),
+                    ),
+                    Request::CheckEditability(token) => Response::Editability(
+                        token,
+                        save(document.as_ref(), damaged, FixedPdf::check_editability),
                     ),
                     Request::SaveCopy(token, path, keep) => Response::SavedCopy(
                         token,

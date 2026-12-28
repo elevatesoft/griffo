@@ -142,6 +142,16 @@ fn saves_a_readable_copy_without_touching_an_existing_file() {
     );
     let source = incremental_fixture();
     fs::write(&input, &source).unwrap();
+    let attr = "com.apple.metadata:_kMDItemUserTags";
+    assert!(
+        Command::new("/usr/bin/xattr")
+            .args(["-w", attr, "(Blue)"])
+            .arg(&input)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o4640)).unwrap();
     let doc = FixedPdf::open(&input, None).unwrap();
     for invalid in [&[][..], &[1, 0], &[0, 0], &[2]] {
         assert!(matches!(
@@ -154,6 +164,13 @@ fn saves_a_readable_copy_without_touching_an_existing_file() {
         Err(SaveError::Exists)
     ));
     doc.save_copy(&output, &[1]).unwrap();
+    assert_eq!(fs::metadata(&output).unwrap().mode() & 0o7777, 0o640);
+    let output_attrs = Command::new("/usr/bin/xattr")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(output_attrs.status.success());
+    assert!(!String::from_utf8_lossy(&output_attrs.stdout).contains(attr));
     assert_eq!(doc.pages().len(), 2);
     assert_eq!(fs::read(input).unwrap(), source);
     let edited = fs::read(&output).unwrap();
@@ -306,6 +323,82 @@ fn refuses_signed_documents_before_rewriting() {
     assert!(matches!(
         doc.save_copy(std::path::Path::new("unused.pdf"), &[1]),
         Err(SaveError::Signed)
+    ));
+}
+
+#[test]
+fn editability_reports_document_wide_restrictions_without_saving() {
+    let open = |catalog: &str, count: usize, form: &str, child: &str| {
+        let kids = if count == 1 { "3 0 R" } else { "3 0 R 4 0 R" };
+        FixedPdf::from_bytes(
+            pdf(&[
+                format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>"),
+                format!("<< /Type /Pages /Kids [{kids}] /Count {count} /MediaBox [0 0 300 300] >>"),
+                "<< /Type /Page /Parent 2 0 R >>".into(),
+                "<< /Type /Page /Parent 2 0 R >>".into(),
+                form.into(),
+                child.into(),
+            ]),
+            None,
+        )
+        .unwrap()
+    };
+    assert!(open("", 2, "null", "null").check_editability().is_ok());
+    assert!(matches!(
+        open("", 1, "null", "null").check_editability(),
+        Err(SaveError::OnePage)
+    ));
+    assert!(matches!(
+        open("/Perms <<>>", 2, "null", "null").check_editability(),
+        Err(SaveError::Signed)
+    ));
+    assert!(matches!(
+        open("/AcroForm 5 0 R", 2, "<< /XFA [] >>", "null").check_editability(),
+        Err(SaveError::Xfa)
+    ));
+    assert!(matches!(
+        open(
+            "/AcroForm 5 0 R",
+            2,
+            "<< /Fields [<< /T (group) /Kids [6 0 R] >>] >>",
+            "<< /FT /Sig /T (signature) >>",
+        )
+        .check_editability(),
+        Err(SaveError::Signed)
+    ));
+}
+
+#[test]
+fn raster_validation_rejects_a_changed_page_in_a_large_batch() {
+    let count = 36usize;
+    let last = count + 3;
+    let make = |change: bool| {
+        let kids: String = (3..last).map(|id| format!("{id} 0 R ")).collect();
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {count} /MediaBox [0 0 300 300] >>"),
+        ];
+        for id in 3..last {
+            let contents = if change && id == last - 1 {
+                format!("/Contents {last} 0 R")
+            } else {
+                String::new()
+            };
+            objects.push(format!("<< /Type /Page /Parent 2 0 R {contents} >>"));
+        }
+        let stream = "0 0 300 300 re f\n";
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}endstream",
+            stream.len()
+        ));
+        FixedPdf::from_bytes(pdf(&objects), None).unwrap()
+    };
+    let original = make(false);
+    let kept: Vec<_> = (0..count).collect();
+    assert!(original.validate_rasters(&make(false), &kept).is_ok());
+    assert!(matches!(
+        original.validate_rasters(&make(true), &kept),
+        Err(SaveError::Fidelity)
     ));
 }
 

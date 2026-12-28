@@ -84,6 +84,8 @@ struct Reader {
     token: u64,
     document: u64,
     outline_wanted: bool,
+    check_wanted: bool,
+    editable: Option<Result<(), SaveError>>,
     edits: Edits,
     save: Option<Save>,
     saving: Option<PathBuf>,
@@ -632,6 +634,17 @@ impl App {
             );
             return;
         }
+        let refused = match &self.ivars().reader.borrow().editable {
+            Some(result) => result.as_ref().err().map(reason),
+            None => {
+                NSBeep();
+                return;
+            }
+        };
+        if let Some(refused) = refused {
+            self.alert("Pages can’t be deleted from this file", &refused);
+            return;
+        }
         let kept = self
             .ivars()
             .reader
@@ -683,7 +696,14 @@ impl App {
             keep: canvas.page_indices(),
         });
         drop(s);
+        self.show_saving(true);
         self.pump();
+    }
+
+    fn show_saving(&self, saving: bool) {
+        if let Some(strip) = self.parts().strip {
+            strip.set_saving(saving);
+        }
     }
 
     fn save_as(&self) {
@@ -741,6 +761,7 @@ impl App {
             s.edits.edited()
         };
         if edited {
+            self.show_saving(true);
             self.pump();
         } else {
             let copied = std::fs::copy(&path, &written);
@@ -765,6 +786,7 @@ impl App {
             None => (path, result),
         };
         if let Err(error) = result {
+            self.show_saving(false);
             self.alert("The PDF wasn’t saved", &refusal(&error));
             return;
         }
@@ -1017,6 +1039,9 @@ impl App {
         if let Some(request) = canvas.next() {
             return Some(request);
         }
+        if std::mem::take(&mut s.check_wanted) {
+            return Some(Request::CheckEditability(s.document));
+        }
         if s.opened.is_some()
             && let Some(key) = s
                 .sidebar
@@ -1116,6 +1141,7 @@ impl App {
                 }
             }
             Response::Outline(document, _)
+            | Response::Editability(document, _)
             | Response::SavedCopy(document, _)
             | Response::SavedInPlace(document, _)
                 if document != self.ivars().reader.borrow().document => {}
@@ -1130,6 +1156,12 @@ impl App {
                     canvas.found(token, page, hits);
                 }
                 self.follow();
+            }
+            Response::Editability(_, result) => {
+                if let Some(sidebar) = self.parts().sidebar {
+                    sidebar.ivars().pages.set_editable(result.is_ok());
+                }
+                self.ivars().reader.borrow_mut().editable = Some(result);
             }
             Response::SavedCopy(_, result) | Response::SavedInPlace(_, result) => {
                 self.saved(result);
@@ -1330,6 +1362,8 @@ impl App {
                 latest: stamp(path),
             });
             s.outline_wanted = fixed;
+            s.check_wanted = fixed;
+            s.editable = None;
             s.document += 1;
             s.edits.clear();
         }
@@ -1474,12 +1508,11 @@ fn explain(path: &Path, error: &OpenError) -> Message {
     }
 }
 
-fn refusal(error: &SaveError) -> String {
-    let reason = match error {
+fn reason(error: &SaveError) -> String {
+    match error {
+        SaveError::OnePage => "This PDF has only one page.",
         SaveError::Signed => "This PDF is signed, and deleting pages would break the signature.",
-        SaveError::Encrypted => {
-            "This PDF is locked with a password, so Griffo can’t delete its pages."
-        }
+        SaveError::Encrypted => "This PDF is locked with a password, so Griffo can’t delete its pages.",
         SaveError::Xfa => "This PDF is an interactive form that Griffo can’t delete pages from.",
         SaveError::PageReferences => {
             "Something on a page you kept still depends on a page you deleted."
@@ -1488,15 +1521,23 @@ fn refusal(error: &SaveError) -> String {
         SaveError::Fidelity => "Saving would have changed something on the pages you kept.",
         SaveError::Damaged => "Griffo couldn’t make a copy that opens correctly.",
         SaveError::SourceChanged => {
-            return "Another app changed this file after Griffo opened it. Open it again, then delete the pages.".into();
+            "Another app changed this file after Griffo opened it. Open it again, then delete the pages."
         }
-        SaveError::Exists => return "A file with that name already exists.".into(),
+        SaveError::Exists => "A file with that name already exists.",
         SaveError::InvalidPages | SaveError::Unsupported => {
             "This PDF is built in a way Griffo can’t edit safely."
         }
         SaveError::Io(error) => return format!("The file couldn’t be written: {error}."),
-    };
-    format!("{reason} The file has not been changed.")
+    }
+    .into()
+}
+
+fn refusal(error: &SaveError) -> String {
+    let reason = reason(error);
+    match error {
+        SaveError::SourceChanged | SaveError::Exists | SaveError::Io(_) => reason,
+        _ => format!("{reason} The file has not been changed."),
+    }
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
