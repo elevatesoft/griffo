@@ -13,6 +13,6 @@ Griffo reads PDFs without modifying them. Open a PDF with Command–O, through F
 
 ## Continuous integration
 
-Run `bash scripts/ci.sh` on an Apple silicon Mac in a logged-in desktop session with Xcode Command Line Tools, Python 3, and Rust (the version in [`rust-toolchain.toml`](rust-toolchain.toml)). The optional `policy`, `checks`, and `bundle` arguments reproduce individual CI jobs.
+Run `bash scripts/ci.sh` on an Apple silicon Mac in a logged-in desktop session with Xcode Command Line Tools, Python 3, and Rust (the version in [`rust-toolchain.toml`](rust-toolchain.toml)). The optional `policy`, `checks`, and `bundle` arguments reproduce individual CI steps.
 
 GitHub Actions runs formatting, lockfile and dependency policy on Linux and runs Clippy (`-D warnings`), all Cargo tests, and a packaged release smoke test on Apple silicon. The smoke test requires AppKit to draw the fixture and the process to remain alive; it reports draw time without enforcing a launch-speed target. [`ci/budgets.env`](ci/budgets.env) caps the stripped arm64 executable and the unique external crates in the macOS normal/build graph. **CI summary** passes only if every job succeeds.
