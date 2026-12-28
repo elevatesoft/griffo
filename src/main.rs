@@ -4,6 +4,9 @@ mod platform;
 
 #[cfg(target_os = "macos")]
 fn main() {
+    if std::env::var_os("GRIFFO_CI_DRAW_MARKER").is_some() {
+        std::process::abort();
+    }
     platform::macos::run();
 }
 
