@@ -100,7 +100,7 @@ define_class!(
                     } else {
                         format!("Page {}", slot + 1)
                     };
-                    Entry { name, frame, current: slot == s.current }
+                    Entry { name, frame, current: slot == s.current, enabled: true }
                 })
                 .collect::<Vec<_>>();
             Some(list_items(&s.items, self, &items, super::go_to))
@@ -426,7 +426,7 @@ pub(super) struct ContentsState {
     slots: Vec<Option<usize>>,
     rows: Vec<Placed>,
     current: Option<usize>,
-    slot: usize,
+    slot: Option<usize>,
     cursor: Option<usize>,
     hovered: Option<usize>,
     leaving: Option<usize>,
@@ -466,7 +466,7 @@ define_class!(
                     };
                     let frame = rect(0.0, placed.top - 4.0, SIDEBAR - 1.0, placed.height + 8.0);
                     let current = s.current == Some(placed.row.entry);
-                    Entry { name, frame, current }
+                    Entry { name, frame, current, enabled: placed.row.slot.is_some() }
                 })
                 .collect::<Vec<_>>();
             Some(list_items(&self.ivars().items, self, &items, super::choose_content))
@@ -558,7 +558,7 @@ impl Contents {
             slots: Vec::new(),
             rows: Vec::new(),
             current: None,
-            slot: 0,
+            slot: Some(0),
             cursor: None,
             hovered: None,
             leaving: None,
@@ -591,7 +591,17 @@ impl Contents {
         self.follow(true);
     }
 
-    fn set_slot(&self, slot: usize) {
+    fn set_headings(&self, entries: Vec<OutlineEntry>, slot: Option<usize>) {
+        let mut s = self.ivars().state.borrow_mut();
+        s.slots = (0..entries.len()).map(Some).collect();
+        s.outline = Some(Outline::new(entries));
+        s.slot = slot;
+        s.top = 16.0;
+        drop(s);
+        self.follow(true);
+    }
+
+    fn set_slot(&self, slot: Option<usize>) {
         let mut s = self.ivars().state.borrow_mut();
         if s.slot != slot {
             s.slot = slot;
@@ -603,7 +613,9 @@ impl Contents {
     fn follow(&self, force: bool) {
         let mut s = self.ivars().state.borrow_mut();
         let Some(outline) = &s.outline else { return };
-        let current = outline.at_page(s.slot, |page| s.slots.get(page).copied().flatten());
+        let current = s
+            .slot
+            .and_then(|slot| outline.at_page(slot, |page| s.slots.get(page).copied().flatten()));
         if force || current != s.current {
             s.current = current;
             drop(s);
@@ -700,7 +712,7 @@ impl Contents {
             return;
         };
         s.current = Some(entry);
-        s.slot = slot;
+        s.slot = Some(slot);
         drop(s);
         self.place();
         super::go_to(slot);
@@ -828,6 +840,7 @@ pub(super) struct SidebarState {
     pages_word: Retained<Control>,
     contents_word: Retained<Control>,
     undo: Retained<Control>,
+    flowing: bool,
     outlined: Cell<bool>,
     footer: Cell<usize>,
 }
@@ -877,7 +890,13 @@ define_class!(
 );
 
 impl Sidebar {
-    pub fn new(mtm: MainThreadMarker, app: &App, pages: Vec<Page>, height: f64) -> Retained<Self> {
+    pub fn new(
+        mtm: MainThreadMarker,
+        app: &App,
+        pages: Vec<Page>,
+        height: f64,
+        flowing: bool,
+    ) -> Retained<Self> {
         let list = Pages::new(mtm);
         let contents = Contents::new(mtm);
         let scroll = |view: &NSView| {
@@ -921,6 +940,7 @@ impl Sidebar {
             pages_word,
             contents_word,
             undo,
+            flowing,
             outlined: Cell::new(false),
             footer: Cell::new(0),
         };
@@ -969,7 +989,15 @@ impl Sidebar {
 
     pub fn set_current(&self, slot: usize) {
         self.ivars().pages.set_current(slot);
-        self.ivars().contents.set_slot(slot);
+        self.ivars().contents.set_slot(Some(slot));
+    }
+
+    pub fn set_headings(&self, entries: Vec<OutlineEntry>, current: Option<usize>) {
+        self.ivars().contents.set_headings(entries, current);
+    }
+
+    pub fn set_heading(&self, current: Option<usize>) {
+        self.ivars().contents.set_slot(current);
     }
 
     pub fn opened(&self) {
@@ -1011,7 +1039,7 @@ impl Sidebar {
         let s = self.ivars();
         let height = self.bounds().size.height;
         let outlined = s.outlined.get();
-        let contents = outlined && prefs::shows_contents();
+        let contents = s.flowing || (outlined && prefs::shows_contents());
         let top = if outlined { 64.0 - STRIP } else { 0.0 };
         let footer = if s.footer.get() > 0 { FOOTER } else { 0.0 };
         let frame = rect(0.0, top, SIDEBAR - 1.0, (height - top - footer).max(0.0));
