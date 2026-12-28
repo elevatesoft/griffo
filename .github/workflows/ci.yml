@@ -28,6 +28,7 @@ jobs:
 
   checks:
     name: macOS checks
+    needs: policy
     runs-on: macos-15
     timeout-minutes: 4
     steps:
