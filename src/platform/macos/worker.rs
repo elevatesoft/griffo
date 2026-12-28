@@ -14,6 +14,7 @@ pub(super) struct RenderKey {
     pub theme: Theme,
 }
 
+#[allow(dead_code)]
 pub(super) struct Save {
     pub path: PathBuf,
     pub copy: bool,
