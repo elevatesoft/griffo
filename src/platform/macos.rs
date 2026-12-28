@@ -106,7 +106,9 @@ struct Opened {
 struct Restore {
     slot: usize,
     fraction: f64,
-    sidebar: bool,
+    opened: Option<Opened>,
+    frame: NSRect,
+    zoom: f64,
 }
 
 type Stamp = Option<(SystemTime, u64)>;
@@ -419,10 +421,10 @@ fn go_to(slot: usize) {
 fn delete_pages(slots: &BTreeSet<usize>) {
     with_app(|app| app.delete_pages(slots));
 }
-fn page_item(index: usize) {
+fn delete_from(slot: usize) {
     with_app(|app| {
         if let Some(sidebar) = app.parts().sidebar {
-            sidebar.ivars().pages.press_item(index);
+            sidebar.ivars().pages.delete_from(slot);
         }
     });
 }
@@ -756,10 +758,16 @@ impl App {
             (Some(Leave::Open(path)), _) => self.queue_open(path, None),
             (None, Some(path)) => {
                 let mut s = self.ivars().reader.borrow_mut();
-                s.restore = place.map(|(slot, fraction)| Restore {
+                let zoom = s
+                    .scroll
+                    .as_ref()
+                    .map_or(1.0, |scroll| scroll.magnification());
+                s.restore = place.zip(window).map(|((slot, fraction), window)| Restore {
                     slot,
                     fraction,
-                    sidebar: s.opened.is_some(),
+                    opened: s.opened,
+                    frame: window.frame(),
+                    zoom,
                 });
                 drop(s);
                 self.queue_open(path, None);
@@ -1079,6 +1087,8 @@ impl App {
 
     fn show(&self, path: Option<&Path>, pages: Vec<Page>, error: Option<&OpenError>) {
         let mtm = self.mtm();
+        let restore = self.ivars().reader.borrow_mut().restore.take();
+        let restore = restore.filter(|_| !pages.is_empty());
         let existing = self.ivars().reader.borrow().window.clone();
         let fullscreen_size = existing
             .as_ref()
@@ -1105,7 +1115,9 @@ impl App {
                 )
             },
         );
-        let size = fullscreen_size.unwrap_or(NSSize::new(body.width, body.height + STRIP));
+        let size = fullscreen_size
+            .or(restore.as_ref().map(|restore| restore.frame.size))
+            .unwrap_or(NSSize::new(body.width, body.height + STRIP));
         let body = NSSize::new(size.width, size.height - STRIP);
         let frame = rect(
             available.origin.x + (available.size.width - size.width) / 2.0,
@@ -1113,6 +1125,7 @@ impl App {
             size.width,
             size.height,
         );
+        let frame = restore.as_ref().map_or(frame, |restore| restore.frame);
         let window = existing.unwrap_or_else(|| {
             let window = unsafe {
                 NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -1190,7 +1203,7 @@ impl App {
         }
         cancel_later(self, sel!(checkProblem:));
         cancel_later(self, sel!(openReveal:));
-        let restore = {
+        {
             let mut s = self.ivars().reader.borrow_mut();
             s.window = Some(window.clone());
             s.root = Some(root.clone());
@@ -1210,8 +1223,7 @@ impl App {
             s.outline_wanted = reading;
             s.document += 1;
             s.edits.clear();
-            s.restore.take()
-        };
+        }
         if error.is_some() {
             later(self, sel!(checkProblem:), 1.0);
         }
@@ -1230,7 +1242,15 @@ impl App {
         window.makeKeyAndOrderFront(None);
         window.makeFirstResponder(Some(&canvas));
         if let Some(restore) = restore {
-            self.set_sidebar(restore.sidebar);
+            if restore.opened.is_some() {
+                self.ivars().reader.borrow_mut().opened = restore.opened;
+                window.setContentMinSize(NSSize::new(SIDEBAR + 220.0, 96.0));
+                self.arrange();
+                if let Some(sidebar) = self.parts().sidebar {
+                    sidebar.opened();
+                }
+            }
+            scroll.setMagnification(restore.zoom);
             canvas.go_to(restore.slot, restore.fraction);
         }
         self.follow();
