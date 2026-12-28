@@ -4,10 +4,14 @@ use objc2::{MainThreadMarker, Message, class, msg_send, rc::Retained, runtime::A
 use objc2_app_kit::NSScreen;
 use objc2_foundation::{NSObject, ns_string};
 
-use super::prefs;
+use super::{
+    control::{cancel_later, later},
+    prefs,
+};
 
 const PULL: f64 = 24.0;
 const LONGEST: f64 = 0.025;
+const STALLED: f64 = 0.25;
 
 thread_local! {
     static CLOCK: RefCell<Clock> = RefCell::default();
@@ -17,6 +21,7 @@ thread_local! {
 struct Clock {
     link: Option<Retained<AnyObject>>,
     last: Option<f64>,
+    seen: Option<f64>,
     moving: Vec<Retained<NSObject>>,
 }
 
@@ -28,6 +33,24 @@ pub(super) fn start(object: &NSObject) {
 
 pub(super) fn settle() {
     step_all(f64::INFINITY);
+}
+
+pub(super) fn check() {
+    let stalled = CLOCK.with_borrow_mut(|clock| {
+        let stalled = clock.seen == clock.last;
+        clock.seen = clock.last;
+        clock.link.is_some().then_some(stalled)
+    });
+    match stalled {
+        Some(true) => settle(),
+        Some(false) => super::with_app(watch),
+        None => {}
+    }
+}
+
+fn watch(app: &super::App) {
+    cancel_later(app, sel!(checkMotion:));
+    later(app, sel!(checkMotion:), STALLED);
 }
 
 pub(super) fn frame(link: &AnyObject) {
@@ -49,6 +72,7 @@ fn join(object: &NSObject) -> bool {
         if clock.link.is_none() {
             clock.link = link();
             clock.last = None;
+            clock.seen = None;
         }
         let running = clock.link.is_some();
         if running && !clock.moving.iter().any(|moving| **moving == *object) {
@@ -88,6 +112,7 @@ fn link() -> Option<Retained<AnyObject>> {
             let main: Retained<AnyObject> = msg_send![class!(NSRunLoop), mainRunLoop];
             let _: () = msg_send![&**link, addToRunLoop: &*main, forMode: ns_string!("kCFRunLoopCommonModes")];
         }
+        watch(app);
         made = link;
     });
     made

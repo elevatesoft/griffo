@@ -332,6 +332,9 @@ define_class!(
         #[unsafe(method(motionFrame:))]
         fn motion_frame(&self, link: &AnyObject) { motion::frame(link); }
 
+        #[unsafe(method(checkMotion:))]
+        fn check_motion(&self, _: Option<&AnyObject>) { motion::check(); }
+
         #[unsafe(method(advanceMotion:))]
         fn advance_motion(&self, seconds: f64) -> bool { self.slide(seconds) }
 
@@ -614,7 +617,9 @@ impl App {
         {
             canvas.resize(scroll.bounds().size);
         }
-        if let Some(flow) = parts.flow {
+        if let Some(flow) = parts.flow
+            && scroll.frame().size != before
+        {
             flow.resize(scroll.contentSize());
         }
         self.follow();
@@ -1064,10 +1069,11 @@ impl App {
                 from,
                 stage: Stage::Waiting,
             });
-            if prefs::reduce_motion() && self.drawn() {
+            let drawn = self.drawn();
+            if drawn && prefs::reduce_motion() {
                 self.finish_reveal();
             } else {
-                later(self, sel!(openReveal:), 0.15);
+                later(self, sel!(openReveal:), if drawn { 0.0 } else { 0.15 });
             }
         }
         self.pump();
