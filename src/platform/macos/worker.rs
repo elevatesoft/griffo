@@ -14,7 +14,6 @@ pub(super) struct RenderKey {
     pub theme: Theme,
 }
 
-#[allow(dead_code)]
 pub(super) struct Save {
     pub path: PathBuf,
     pub copy: bool,
@@ -27,6 +26,7 @@ pub(super) enum Request {
     Text(usize),
     Outline(u64),
     SearchPage(u64, usize, String),
+    #[allow(dead_code)]
     Save(u64, Save),
 }
 
