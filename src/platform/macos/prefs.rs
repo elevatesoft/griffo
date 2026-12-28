@@ -34,7 +34,7 @@ pub(super) fn update(change: impl FnOnce(&mut Prefs)) {
     };
     write("Appearance", appearance);
     save_pick("Accent", prefs.accent);
-    save_pick("Highlight", prefs.highlight);
+    save_pick("Select", prefs.select);
 }
 
 pub(super) fn apply_appearance(mtm: MainThreadMarker) {
@@ -63,7 +63,7 @@ fn load() -> Prefs {
             _ => Appearance::System,
         },
         accent: load_pick("Accent"),
-        highlight: load_pick("Highlight"),
+        select: load_pick("Select"),
     }
 }
 

@@ -21,7 +21,7 @@ pub(crate) const ACCENTS: [(Rgb, Rgb); 6] = [
     (hex(0x7A45C2), hex(0xC3A2FA)),
 ];
 
-pub(crate) const HIGHLIGHTS: [(Rgb, Rgb); 6] = [
+pub(crate) const SELECTS: [(Rgb, Rgb); 6] = [
     (hex(0xD4D4D4), hex(0x4F4F4F)),
     (hex(0xFFE27A), hex(0x665200)),
     (hex(0xFFCFA3), hex(0x6E431A)),
@@ -226,37 +226,34 @@ pub(crate) enum Appearance {
 pub(crate) struct Prefs {
     pub appearance: Appearance,
     pub accent: Pick,
-    pub highlight: Pick,
+    pub select: Pick,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Marks {
     pub accent: Rgb,
-    pub highlight: Rgb,
-    pub highlight_ink: Rgb,
+    pub select: Rgb,
+    pub select_ink: Rgb,
     pub outline_current: bool,
 }
 
 impl Prefs {
     pub fn marks(&self, theme: Theme) -> Marks {
         let accent = self.accent.typed(&ACCENTS, theme).readable(theme, 4.5);
-        let highlight = self
-            .highlight
-            .typed(&HIGHLIGHTS, theme)
-            .readable(theme, 1.25);
+        let select = self.select.typed(&SELECTS, theme).readable(theme, 1.25);
         let normal = ink(theme);
-        let highlight_ink = if normal.contrast(highlight) >= 4.5 {
+        let select_ink = if normal.contrast(select) >= 4.5 {
             normal
-        } else if BLACK.contrast(highlight) >= WHITE.contrast(highlight) {
+        } else if BLACK.contrast(select) >= WHITE.contrast(select) {
             BLACK
         } else {
             WHITE
         };
         Marks {
             accent,
-            highlight,
-            highlight_ink,
-            outline_current: accent.contrast(highlight) < 1.5,
+            select,
+            select_ink,
+            outline_current: accent.contrast(select) < 1.5,
         }
     }
 }
@@ -265,7 +262,7 @@ impl Prefs {
 mod tests {
     use super::*;
 
-    fn custom(accent: u32, highlight: u32) -> Prefs {
+    fn custom(accent: u32, select: u32) -> Prefs {
         let pick = |value| Pick {
             choice: Choice::Custom,
             custom: Some(hex(value)),
@@ -273,7 +270,7 @@ mod tests {
         Prefs {
             appearance: Appearance::System,
             accent: pick(accent),
-            highlight: pick(highlight),
+            select: pick(select),
         }
     }
 
@@ -299,11 +296,11 @@ mod tests {
         ] {
             let prefs = custom(0x000000, typed);
             let marks = prefs.marks(Theme::Light);
-            assert!(near(marks.highlight, hex(light)));
-            assert_eq!(marks.highlight_ink, hex(light_ink));
+            assert!(near(marks.select, hex(light)));
+            assert_eq!(marks.select_ink, hex(light_ink));
             let marks = prefs.marks(Theme::Dark);
-            assert!(near(marks.highlight, hex(dark)));
-            assert_eq!(marks.highlight_ink, hex(dark_ink));
+            assert!(near(marks.select, hex(dark)));
+            assert_eq!(marks.select_ink, hex(dark_ink));
         }
     }
 
@@ -317,13 +314,13 @@ mod tests {
                 };
                 let marks = Prefs {
                     accent: pick,
-                    highlight: pick,
+                    select: pick,
                     ..Prefs::default()
                 }
                 .marks(theme);
                 assert_eq!(marks.accent, by_theme(ACCENTS[index], theme));
-                assert_eq!(marks.highlight, by_theme(HIGHLIGHTS[index], theme));
-                assert_eq!(marks.highlight_ink, ink(theme));
+                assert_eq!(marks.select, by_theme(SELECTS[index], theme));
+                assert_eq!(marks.select_ink, ink(theme));
             }
         }
     }
@@ -336,8 +333,8 @@ mod tests {
             for theme in [Theme::Light, Theme::Dark] {
                 let marks = custom(value, value).marks(theme);
                 assert!(marks.accent.contrast(paper(theme)) >= 4.5);
-                assert!(marks.highlight.contrast(paper(theme)) >= 1.25);
-                assert!(marks.highlight_ink.contrast(marks.highlight) >= 4.5);
+                assert!(marks.select.contrast(paper(theme)) >= 1.25);
+                assert!(marks.select_ink.contrast(marks.select) >= 4.5);
             }
         }
     }

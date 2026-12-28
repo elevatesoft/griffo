@@ -37,7 +37,7 @@ use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL,
 
 use crate::{
     colors::Appearance,
-    document::{OpenError, Page, Theme},
+    document::{OpenError, Page, SaveError, Theme},
     edits::Edits,
 };
 use canvas::Canvas;
@@ -73,9 +73,22 @@ struct Reader {
     document: u64,
     outline_wanted: bool,
     edits: Edits,
-    saving: Option<(PathBuf, Vec<usize>)>,
-    saving_to: Option<PathBuf>,
+    save: Option<Save>,
+    saving: Option<PathBuf>,
+    after_save: Option<Leave>,
     restore: Option<Restore>,
+}
+
+struct Save {
+    path: PathBuf,
+    copy: bool,
+    keep: Vec<usize>,
+}
+
+enum Leave {
+    Close,
+    Quit,
+    Open(PathBuf),
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +116,12 @@ struct Parts {
     canvas: Option<Retained<Canvas>>,
     strip: Option<Retained<TitleStrip>>,
     sidebar: Option<Retained<Sidebar>>,
+}
+
+impl Reader {
+    fn busy_saving(&self) -> bool {
+        self.save.is_some() || self.saving.is_some()
+    }
 }
 
 struct AppState {
@@ -147,7 +166,7 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
-            if self.leave_edits() {
+            if self.may_leave(|| Leave::Quit) {
                 NSApplicationTerminateReply::TerminateNow
             } else {
                 NSApplicationTerminateReply::TerminateCancel
@@ -161,7 +180,7 @@ define_class!(
         fn windowDidResize(&self, _: &NSNotification) { self.arrange(); }
 
         #[unsafe(method(windowShouldClose:))]
-        fn should_close(&self, _: &NSWindow) -> bool { self.leave_edits() }
+        fn should_close(&self, _: &NSWindow) -> bool { self.may_leave(|| Leave::Close) }
     }
 
     unsafe impl NSMenuItemValidation for App {
@@ -175,7 +194,7 @@ define_class!(
                 let title = if s.opened.is_some() { "Hide Sidebar" } else { "Show Sidebar" };
                 item.setTitle(&NSString::from_str(title));
                 s.sidebar.is_some()
-            } else if [sel!(beginFind:), sel!(findNext:), sel!(findPrevious:), sel!(zoomIn:), sel!(zoomOut:), sel!(resetZoom:)]
+            } else if [sel!(saveDocumentAs:), sel!(beginFind:), sel!(findNext:), sel!(findPrevious:), sel!(zoomIn:), sel!(zoomOut:), sel!(resetZoom:)]
                 .into_iter()
                 .any(|reading| action == Some(reading))
             {
@@ -294,12 +313,18 @@ define_class!(
 
         #[unsafe(method(undoDeletion:))]
         fn undo_deletion(&self, _: Option<&AnyObject>) {
-            let pages = self.ivars().reader.borrow_mut().edits.undo();
+            let pages = {
+                let mut s = self.ivars().reader.borrow_mut();
+                if s.busy_saving() { None } else { s.edits.undo() }
+            };
             if let Some(pages) = pages { self.set_pages(pages, 0); }
         }
 
         #[unsafe(method(saveDocument:))]
         fn save_document(&self, _: Option<&AnyObject>) { self.save(); }
+
+        #[unsafe(method(saveDocumentAs:))]
+        fn save_document_as(&self, _: Option<&AnyObject>) { self.save_as(); }
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, _: &NSEvent) {
@@ -519,7 +544,7 @@ impl App {
         };
         let selected = sidebar.ivars().pages.selected();
         let pages = canvas.pages();
-        if selected.is_empty() {
+        if selected.is_empty() || self.ivars().reader.borrow().busy_saving() {
             return;
         }
         if canvas.has_unreadable() {
@@ -567,11 +592,31 @@ impl App {
     }
 
     fn save(&self) {
-        let (path, pages, canvas) = {
-            let s = self.ivars().reader.borrow();
-            (s.path.clone(), s.edits.edited(), s.canvas.clone())
+        let mut s = self.ivars().reader.borrow_mut();
+        if !s.edits.edited() || s.busy_saving() {
+            return;
+        }
+        let (Some(path), Some(canvas)) = (s.path.clone(), s.canvas.clone()) else {
+            return;
         };
-        let (Some(path), true, Some(canvas)) = (path, pages, canvas) else {
+        s.save = Some(Save {
+            path,
+            copy: false,
+            keep: canvas.page_indices(),
+        });
+        drop(s);
+        self.pump();
+    }
+
+    fn save_as(&self) {
+        let (path, canvas) = {
+            let s = self.ivars().reader.borrow();
+            (
+                s.path.clone(),
+                s.canvas.clone().filter(|_| !s.busy_saving()),
+            )
+        };
+        let (Some(path), Some(canvas)) = (path, canvas) else {
             return;
         };
         let panel = NSSavePanel::savePanel(self.mtm());
@@ -580,31 +625,91 @@ impl App {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        panel.setNameFieldStringValue(&NSString::from_str(&format!("{stem} edited.pdf")));
+        panel.setNameFieldStringValue(&NSString::from_str(&format!("{stem} copy.pdf")));
         if let Some(folder) = path.parent() {
             panel.setDirectoryURL(Some(&file_url(folder)));
         }
-        panel.setMessage(Some(ns_string!(
-            "Griffo saves a new file and leaves the original as it is."
-        )));
-        if panel.runModal() == NSModalResponseOK
-            && let Some(target) = panel.URL().and_then(|url| url.path())
-        {
-            self.ivars().reader.borrow_mut().saving =
-                Some((PathBuf::from(target.to_string()), canvas.page_indices()));
-            self.pump();
+        if panel.runModal() != NSModalResponseOK {
+            return;
+        }
+        let Some(target) = panel.URL().and_then(|url| url.path()) else {
+            return;
+        };
+        let target = PathBuf::from(target.to_string());
+        if same_file(&target, &path) {
+            self.save();
+            return;
+        }
+        if target.exists() {
+            self.alert(
+                "Choose a new name",
+                &format!(
+                    "{} already exists. Griffo doesn’t replace other files.",
+                    file_name(&target)
+                ),
+            );
+            return;
+        }
+        self.ivars().reader.borrow_mut().save = Some(Save {
+            path: target,
+            copy: true,
+            keep: canvas.page_indices(),
+        });
+        self.pump();
+    }
+
+    fn saved(&self, result: Result<(), SaveError>) {
+        let (path, leave) = {
+            let mut s = self.ivars().reader.borrow_mut();
+            (s.saving.take(), s.after_save.take())
+        };
+        if let Err(error) = result {
+            self.alert("The PDF wasn’t saved", &error.to_string());
+            return;
+        }
+        let place = self.parts().canvas.map(|canvas| canvas.place());
+        let window = {
+            let mut s = self.ivars().reader.borrow_mut();
+            s.edits.clear();
+            s.window.clone()
+        };
+        match (leave, path) {
+            (Some(Leave::Quit), _) => {
+                NSApplication::sharedApplication(self.mtm()).terminate(None);
+            }
+            (Some(Leave::Close), _) => {
+                if let Some(window) = window {
+                    window.close();
+                }
+            }
+            (Some(Leave::Open(path)), _) => self.queue_open(path, None),
+            (None, Some(path)) => {
+                let mut s = self.ivars().reader.borrow_mut();
+                s.restore = place.map(|(slot, fraction)| Restore {
+                    slot,
+                    fraction,
+                    sidebar: s.opened.is_some(),
+                });
+                drop(s);
+                self.queue_open(path, None);
+            }
+            (None, None) => {}
         }
     }
 
-    fn leave_edits(&self) -> bool {
-        let (count, path) = {
+    fn may_leave(&self, leave: impl FnOnce() -> Leave) -> bool {
+        let (count, path, busy) = {
             let s = self.ivars().reader.borrow();
             let now = s
                 .canvas
                 .as_ref()
                 .map_or(0, |canvas| canvas.page_indices().len());
-            (s.edits.deleted(now), s.path.clone())
+            (s.edits.deleted(now), s.path.clone(), s.busy_saving())
         };
+        if busy {
+            self.ivars().reader.borrow_mut().after_save = Some(leave());
+            return false;
+        }
         if count == 0 {
             return true;
         }
@@ -619,7 +724,7 @@ impl App {
         alert.setInformativeText(&NSString::from_str(&format!(
             "{pages} deleted. The change is lost if you don’t save it."
         )));
-        for title in ["Save…", "Cancel", "Don’t Save"] {
+        for title in ["Save", "Cancel", "Don’t Save"] {
             alert.addButtonWithTitle(&NSString::from_str(title));
         }
         let answer = alert.runModal();
@@ -628,6 +733,7 @@ impl App {
             return true;
         }
         if answer == NSAlertFirstButtonReturn {
+            self.ivars().reader.borrow_mut().after_save = Some(leave());
             self.save();
         }
         false
@@ -753,7 +859,7 @@ impl App {
     }
 
     fn request_open(&self, path: PathBuf) {
-        if self.leave_edits() {
+        if self.may_leave(|| Leave::Open(path.clone())) {
             self.queue_open(path, None);
         }
     }
@@ -782,9 +888,13 @@ impl App {
         let request = if let Some((path, password)) = s.pending.take() {
             s.opening = Some(path.clone());
             Some(Request::Open(path, password))
-        } else if let Some((path, keep)) = s.saving.take() {
-            s.saving_to = Some(path.clone());
-            Some(Request::SaveCopy(s.document, path, keep))
+        } else if let Some(Save { path, copy, keep }) = s.save.take() {
+            s.saving = Some(path.clone());
+            Some(if copy {
+                Request::SaveCopy(s.document, path, keep)
+            } else {
+                Request::SaveInPlace(s.document, keep)
+            })
         } else {
             self.background(&mut s)
         };
@@ -866,7 +976,9 @@ impl App {
                     canvas.text(page, glyphs);
                 }
             }
-            Response::Outline(document, _) | Response::SavedCopy(document, _)
+            Response::Outline(document, _)
+            | Response::SavedCopy(document, _)
+            | Response::SavedInPlace(document, _)
                 if document != self.ivars().reader.borrow().document => {}
             Response::Outline(_, entries) => {
                 let parts = self.parts();
@@ -880,24 +992,8 @@ impl App {
                 }
                 self.follow();
             }
-            Response::SavedCopy(_, result) => {
-                let path = self.ivars().reader.borrow_mut().saving_to.take();
-                match (result, path, self.parts().canvas) {
-                    (Ok(()), Some(path), Some(canvas)) => {
-                        let (slot, fraction) = canvas.place();
-                        let mut s = self.ivars().reader.borrow_mut();
-                        s.edits.clear();
-                        s.restore = Some(Restore {
-                            slot,
-                            fraction,
-                            sidebar: s.opened.is_some(),
-                        });
-                        drop(s);
-                        self.queue_open(path, None);
-                    }
-                    (Err(error), ..) => self.alert("Couldn’t save the PDF", &error.to_string()),
-                    _ => {}
-                }
+            Response::SavedCopy(_, result) | Response::SavedInPlace(_, result) => {
+                self.saved(result);
             }
         }
         self.ivars().reader.borrow_mut().working = false;
@@ -1168,6 +1264,13 @@ fn explain(path: &Path, error: &OpenError) -> Message {
     }
 }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn ends_early(path: &Path) -> bool {
     let read = || {
         let mut file = File::open(path)?;
@@ -1268,7 +1371,8 @@ fn menus(app: &NSApplication, delegate: &App) {
     let file = add_menu("File");
     add(&file, "Open…", sel!(openDocument:), "o", true);
     add(&file, "Close", sel!(performClose:), "w", false);
-    add(&file, "Save…", sel!(saveDocument:), "s", true);
+    add(&file, "Save", sel!(saveDocument:), "s", true);
+    add(&file, "Save As…", sel!(saveDocumentAs:), "S", true);
     let edit = add_menu("Edit");
     add(&edit, "Undo Delete Pages", sel!(undoDeletion:), "z", true);
     separator(&edit);

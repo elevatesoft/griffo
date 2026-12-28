@@ -13,9 +13,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSString, ns_string};
 
-use crate::colors::{
-    ACCENTS, Appearance, Choice, HIGHLIGHTS, Pick, Prefs, Rgb, by_theme, ink, paper,
-};
+use crate::colors::{ACCENTS, Appearance, Choice, Pick, Prefs, Rgb, SELECTS, by_theme, ink, paper};
 
 use super::{
     control::{Control, Field, Kind, cancel_later, later},
@@ -165,14 +163,14 @@ define_class!(
 );
 
 fn presets(row: usize) -> &'static [(Rgb, Rgb); 6] {
-    if row == 0 { &ACCENTS } else { &HIGHLIGHTS }
+    if row == 0 { &ACCENTS } else { &SELECTS }
 }
 
 fn pick(prefs: &mut Prefs, row: usize) -> &mut Pick {
     if row == 0 {
         &mut prefs.accent
     } else {
-        &mut prefs.highlight
+        &mut prefs.select
     }
 }
 
@@ -220,12 +218,12 @@ impl Settings {
             ["Gray", "Yellow", "Orange", "Green", "Blue", "Pink"],
         ];
         for (row, top) in ROWS.into_iter().enumerate() {
-            let part = ["accent", "highlight"][row];
+            let part = ["accent", "select"][row];
             let dot = |name: &str, centre: f64, tag: usize, action| {
                 let dot = Control::new(
                     mtm,
                     Kind::Dot,
-                    &format!("{name} {part}"),
+                    &format!("{name} {part} color"),
                     rect(centre - 15.0, top + 8.0 - 15.0, 30.0, 30.0),
                     Some(&view),
                     action,
@@ -375,7 +373,7 @@ impl Settings {
         title.drawAtPoint(NSPoint::new(x, 8.0));
         text("Appearance", 13.0, ink(theme), 24.0, 60.0);
         text("Accent color", 13.0, ink(theme), 24.0, ROWS[0]);
-        text("Highlight color", 13.0, ink(theme), 24.0, ROWS[1]);
+        text("Select color", 13.0, ink(theme), 24.0, ROWS[1]);
         for (row, top) in ROWS.into_iter().enumerate() {
             let editing = self
                 .ivars()

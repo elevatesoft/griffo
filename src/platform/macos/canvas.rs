@@ -596,15 +596,15 @@ impl Canvas {
                             height: glyph.height,
                         }
                     }));
-                    recolour(&lines, marks.highlight, marks.highlight_ink, false);
+                    recolour(&lines, marks.select, marks.select_ink, false);
                 }
                 if let Some(find) = &s.find {
                     for (index, hit) in find.on_page(page).iter().enumerate() {
                         if find.current != Some((page, index)) {
                             recolour(
                                 &line_rects(hit.rects.iter().copied()),
-                                marks.highlight,
-                                marks.highlight_ink,
+                                marks.select,
+                                marks.select_ink,
                                 false,
                             );
                         }

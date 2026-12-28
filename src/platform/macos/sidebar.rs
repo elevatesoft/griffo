@@ -30,7 +30,8 @@ use super::{
     App,
     canvas::bitmap_image,
     control::{
-        Control, FRAME, Item, arrived_by_keyboard, describe, focus_ring, is_focused, later, track,
+        Control, Entry, FRAME, Item, Items, arrived_by_keyboard, describe, focus_ring, is_focused,
+        later, list_items, track,
     },
     layout::rect,
     paper::{
@@ -60,6 +61,7 @@ pub(super) struct PagesState {
     anchor: usize,
     cache: VecDeque<Thumb>,
     unreadable: HashSet<usize>,
+    items: Items,
 }
 
 define_class!(
@@ -98,10 +100,10 @@ define_class!(
                     } else {
                         format!("Page {}", slot + 1)
                     };
-                    Item::new(self, slot, &name, frame, slot == s.current, super::go_to)
+                    Entry { name, frame, current: slot == s.current }
                 })
                 .collect::<Vec<_>>();
-            Some(NSArray::from_retained_slice(&items))
+            Some(list_items(&s.items, self, &items, super::go_to))
         }
 
         #[unsafe(method(acceptsFirstResponder))]
@@ -155,6 +157,7 @@ impl Pages {
             anchor: 0,
             cache: VecDeque::new(),
             unreadable: HashSet::new(),
+            items: Items::default(),
         };
         let this = mtm.alloc::<Self>().set_ivars(RefCell::new(state));
         unsafe { objc2::msg_send![super(this), initWithFrame: rect(0.0, 0.0, SIDEBAR - 1.0, 10.0)] }
@@ -436,6 +439,7 @@ pub(super) struct ContentsState {
 pub(super) struct ContentsIvars {
     state: RefCell<ContentsState>,
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
+    items: Items,
 }
 
 define_class!(
@@ -455,18 +459,17 @@ define_class!(
             let items = s
                 .rows
                 .iter()
-                .enumerate()
-                .map(|(index, placed)| {
+                .map(|placed| {
                     let name = match &placed.row.number {
                         Some(number) => format!("{number} {}", placed.row.title),
                         None => placed.row.title.clone(),
                     };
                     let frame = rect(0.0, placed.top - 4.0, SIDEBAR - 1.0, placed.height + 8.0);
                     let current = s.current == Some(placed.row.entry);
-                    Item::new(self, index, &name, frame, current, super::choose_content)
+                    Entry { name, frame, current }
                 })
                 .collect::<Vec<_>>();
-            Some(NSArray::from_retained_slice(&items))
+            Some(list_items(&self.ivars().items, self, &items, super::choose_content))
         }
 
         #[unsafe(method(acceptsFirstResponder))]
@@ -567,6 +570,7 @@ impl Contents {
         let this = mtm.alloc::<Self>().set_ivars(ContentsIvars {
             state: RefCell::new(state),
             tracking: RefCell::default(),
+            items: Items::default(),
         });
         unsafe { objc2::msg_send![super(this), initWithFrame: rect(0.0, 0.0, SIDEBAR - 1.0, 10.0)] }
     }

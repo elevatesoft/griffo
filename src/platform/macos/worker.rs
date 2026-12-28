@@ -23,6 +23,7 @@ pub(super) enum Request {
     Outline(u64),
     SearchPage(u64, usize, String),
     SaveCopy(u64, PathBuf, Vec<usize>),
+    SaveInPlace(u64, Vec<usize>),
 }
 
 pub(super) enum Response {
@@ -32,6 +33,7 @@ pub(super) enum Response {
     Outline(u64, Vec<OutlineEntry>),
     SearchPage(u64, usize, Vec<SearchHit>),
     SavedCopy(u64, Result<(), SaveError>),
+    SavedInPlace(u64, Result<(), SaveError>),
 }
 
 pub(super) fn start() -> Sender<Request> {
@@ -90,6 +92,9 @@ pub(super) fn start() -> Sender<Request> {
                         })
                         .unwrap_or_default(),
                     ),
+                    Request::SaveInPlace(token, _) => {
+                        Response::SavedInPlace(token, Err(SaveError::Unsupported))
+                    }
                     Request::SaveCopy(token, path, keep) => Response::SavedCopy(
                         token,
                         catch_unwind(AssertUnwindSafe(|| {

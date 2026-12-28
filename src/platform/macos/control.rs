@@ -4,8 +4,11 @@ use std::{
 };
 
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, rc::Retained, runtime::AnyObject,
-    runtime::Sel, sel,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
+    rc::{Retained, Weak},
+    runtime::AnyObject,
+    runtime::Sel,
+    sel,
 };
 use objc2_app_kit::{
     NSAccessibilityElement, NSAttributedStringNSStringDrawing, NSBackgroundColorAttributeName,
@@ -13,7 +16,7 @@ use objc2_app_kit::{
     NSForegroundColorAttributeName, NSGraphicsContext, NSLineCapStyle, NSTextField, NSTextView,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindingRule,
 };
-use objc2_foundation::{NSDictionary, NSObject, NSPoint, NSRect, NSString, ns_string};
+use objc2_foundation::{NSArray, NSDictionary, NSObject, NSPoint, NSRect, NSString, ns_string};
 
 use crate::{
     colors::{Rgb, ink},
@@ -398,7 +401,7 @@ impl Field {
             .and_then(|editor| editor.downcast::<NSTextView>().ok());
         if let Some(editor) = editor {
             editor.setInsertionPointColor(Some(&color(ink(theme))));
-            let (back, fore) = (color(marks.highlight), color(marks.highlight_ink));
+            let (back, fore) = (color(marks.select), color(marks.select_ink));
             let keys = unsafe {
                 [
                     NSBackgroundColorAttributeName,
@@ -412,8 +415,19 @@ impl Field {
     }
 }
 
+pub(super) struct Entry {
+    pub name: String,
+    pub frame: NSRect,
+    pub current: bool,
+}
+
+pub(super) type Items = RefCell<Vec<Retained<Item>>>;
+
 pub(super) struct ItemState {
     index: usize,
+    name: String,
+    frame: Cell<NSRect>,
+    view: Weak<NSView>,
     press: fn(usize),
 }
 
@@ -430,36 +444,63 @@ define_class!(
             (self.ivars().press)(self.ivars().index);
             true
         }
+
+        #[unsafe(method(accessibilityFrame))]
+        fn frame(&self) -> NSRect {
+            let frame = self.ivars().frame.get();
+            let Some(view) = self.ivars().view.load() else {
+                return frame;
+            };
+            let frame = view.convertRect_toView(frame, None);
+            view.window()
+                .map_or(frame, |window| window.convertRectToScreen(frame))
+        }
     }
 );
 
 impl Item {
-    pub fn new(
-        view: &NSView,
-        index: usize,
-        name: &str,
-        frame: NSRect,
-        current: bool,
-        press: fn(usize),
-    ) -> Retained<Self> {
-        let this = view
-            .mtm()
-            .alloc::<Self>()
-            .set_ivars(ItemState { index, press });
-        let frame = view.convertRect_toView(frame, None);
-        let frame = view
-            .window()
-            .map_or(frame, |window| window.convertRectToScreen(frame));
+    fn new(view: &NSView, index: usize, entry: &Entry, press: fn(usize)) -> Retained<Self> {
+        let this = view.mtm().alloc::<Self>().set_ivars(ItemState {
+            index,
+            name: entry.name.clone(),
+            frame: Cell::new(entry.frame),
+            view: Weak::new(view),
+            press,
+        });
         unsafe {
             let item: Retained<Self> = objc2::msg_send![super(this), init];
             let _: () = objc2::msg_send![&*item, setAccessibilityRole: ns_string!("AXButton")];
             let _: () = objc2::msg_send![&*item, setAccessibilityParent: view];
-            let _: () = objc2::msg_send![&*item, setAccessibilityFrame: frame];
-            let _: () = objc2::msg_send![&*item, setAccessibilitySelected: current];
-            describe(&item, &NSString::from_str(name));
+            describe(&item, &NSString::from_str(&entry.name));
             item
         }
     }
+}
+
+pub(super) fn list_items(
+    cache: &Items,
+    view: &NSView,
+    entries: &[Entry],
+    press: fn(usize),
+) -> Retained<NSArray<Item>> {
+    let mut items = cache.borrow_mut();
+    let same = items.len() == entries.len()
+        && items
+            .iter()
+            .zip(entries)
+            .all(|(item, entry)| item.ivars().name == entry.name);
+    if !same {
+        *items = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| Item::new(view, index, entry, press))
+            .collect();
+    }
+    for (item, entry) in items.iter().zip(entries) {
+        item.ivars().frame.set(entry.frame);
+        let _: () = unsafe { objc2::msg_send![&**item, setAccessibilitySelected: entry.current] };
+    }
+    NSArray::from_retained_slice(&items)
 }
 
 pub(super) fn describe(view: &NSObject, name: &NSString) {
