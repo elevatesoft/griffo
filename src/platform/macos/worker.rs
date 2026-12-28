@@ -5,7 +5,7 @@ use std::{
     thread,
 };
 
-use crate::document::{FixedPdf, Glyph, OpenError, Page, Raster, Theme};
+use crate::document::{FixedPdf, Glyph, OpenError, OutlineEntry, Page, Raster, SearchHit, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RenderKey {
@@ -18,12 +18,20 @@ pub(super) enum Request {
     Open(PathBuf, Option<String>),
     Render(RenderKey),
     Text(usize),
+    #[allow(dead_code)]
+    Outline(u64),
+    #[allow(dead_code)]
+    SearchPage(u64, usize, String),
 }
 
 pub(super) enum Response {
     Opened(PathBuf, Result<Vec<Page>, OpenError>),
     Rendered(RenderKey, Result<Raster, OpenError>),
     Text(usize, Vec<Glyph>),
+    #[allow(dead_code)]
+    Outline(u64, Vec<OutlineEntry>),
+    #[allow(dead_code)]
+    SearchPage(u64, usize, Vec<SearchHit>),
 }
 
 pub(super) fn start() -> Sender<Request> {
@@ -35,6 +43,7 @@ pub(super) fn start() -> Sender<Request> {
             while let Ok(request) = rx.recv() {
                 let response = match request {
                     Request::Open(path, password) => {
+                        document = None;
                         let opened =
                             guarded(|| FixedPdf::open(&path, password.as_deref())).map(|pdf| {
                                 let pages = pdf.pages().to_vec();
@@ -43,19 +52,38 @@ pub(super) fn start() -> Sender<Request> {
                             });
                         Response::Opened(path, opened)
                     }
-                    Request::Render(key) => Response::Rendered(
-                        key,
-                        guarded(|| {
+                    Request::Render(key) => {
+                        let rendered = guarded(|| {
                             document
                                 .as_ref()
                                 .ok_or(OpenError::Damaged)?
                                 .render(key.page, key.width, key.theme)
-                        }),
-                    ),
+                        });
+                        Response::Rendered(key, rendered)
+                    }
                     Request::Text(page) => Response::Text(
                         page,
                         guarded(|| Ok(document.as_ref().ok_or(OpenError::Damaged)?.glyphs(page)))
                             .unwrap_or_default(),
+                    ),
+                    Request::Outline(token) => Response::Outline(
+                        token,
+                        guarded(|| {
+                            let entries = document.as_ref().ok_or(OpenError::Damaged)?.outline();
+                            Ok(entries.to_vec())
+                        })
+                        .unwrap_or_default(),
+                    ),
+                    Request::SearchPage(token, page, query) => Response::SearchPage(
+                        token,
+                        page,
+                        guarded(|| {
+                            Ok(document
+                                .as_ref()
+                                .ok_or(OpenError::Damaged)?
+                                .search_page(page, &query))
+                        })
+                        .unwrap_or_default(),
                     ),
                 };
                 dispatch2::DispatchQueue::main().exec_async(move || super::receive(response));

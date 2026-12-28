@@ -36,7 +36,19 @@ audit() (
         -o "$tmp/$archive"
     (cd "$tmp" && printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c -)
     tar -xzf "$tmp/$archive" -C "$tmp" --strip-components=1 "$name/cargo-deny"
-    "$tmp/cargo-deny" --locked --all-features check advisories licenses
+    cargo metadata --locked --all-features --format-version 1 | python3 -c '
+import json
+import sys
+from pathlib import Path
+
+metadata = json.load(sys.stdin)
+manifest = Path(metadata["workspace_root"], "vendor/hayro/Cargo.toml")
+(hayro,) = (p for p in metadata["packages"]
+            if p["name"] == "hayro" and Path(p["manifest_path"]) == manifest)
+hayro["source"] = "registry+https://github.com/rust-lang/crates.io-index"
+json.dump(metadata, sys.stdout)
+' > "$tmp/audit-metadata.json"
+    "$tmp/cargo-deny" --metadata-path "$tmp/audit-metadata.json" check advisories licenses
 )
 
 policy() {

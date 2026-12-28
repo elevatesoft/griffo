@@ -341,7 +341,10 @@ impl Canvas {
             && CI_DRAW_MARKER
                 .get_or_init(|| std::env::var_os("GRIFFO_CI_DRAW_MARKER"))
                 .is_some()
-            && raster.rgba.get(center..center + 4) == Some(&[255, 0, 255, 255]);
+            && matches!(
+                raster.rgba.get(center..center + 4),
+                Some([r, g, b, 255]) if *r >= 200 && *g <= 40 && *b >= 200
+            );
         let Some(image) = bitmap_image(raster) else {
             return false;
         };
