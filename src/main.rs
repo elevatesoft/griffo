@@ -1,11 +1,10 @@
+mod document;
+#[cfg(target_os = "macos")]
+mod platform;
+
 #[cfg(target_os = "macos")]
 fn main() {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-
-    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    app.run();
+    platform::macos::run();
 }
 
 #[cfg(not(target_os = "macos"))]
