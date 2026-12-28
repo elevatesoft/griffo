@@ -17,7 +17,6 @@ struct Stamp {
     inode: u64,
     len: u64,
     modified: (i64, i64),
-    changed: (i64, i64),
 }
 
 impl From<&Metadata> for Stamp {
@@ -27,7 +26,6 @@ impl From<&Metadata> for Stamp {
             inode: meta.ino(),
             len: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),
-            changed: (meta.ctime(), meta.ctime_nsec()),
         }
     }
 }
@@ -65,7 +63,10 @@ impl Source {
     }
 
     pub(super) fn copy_mode(&self) -> u32 {
-        self.copy_mode
+        fs::metadata(&self.resolved)
+            .ok()
+            .filter(|meta| Stamp::from(meta) == self.stamp)
+            .map_or(self.copy_mode, |meta| meta.mode() & 0o777)
     }
 
     pub(super) fn replace(&self, original: &[u8], bytes: &[u8]) -> Result<(), SaveError> {
@@ -86,8 +87,14 @@ impl Source {
         self.check_fd(&source)?;
 
         let (temporary, staged) = stage(&self.resolved, bytes)?;
-        copy_metadata(&source, &staged).map_err(SaveError::Io)?;
-        staged.sync_all().map_err(SaveError::Io)?;
+        loop {
+            let before = change_time(&source)?;
+            copy_metadata(&source, &staged).map_err(SaveError::Io)?;
+            staged.sync_all().map_err(SaveError::Io)?;
+            if change_time(&source)? == before {
+                break;
+            }
+        }
         self.check_fd(&source)?;
         self.path_still_matches()?;
         fs::rename(&temporary.0, &self.resolved).map_err(SaveError::Io)
@@ -100,6 +107,11 @@ impl Source {
         }
         Ok(())
     }
+}
+
+fn change_time(file: &File) -> Result<(i64, i64), SaveError> {
+    let meta = file.metadata().map_err(|_| SaveError::SourceChanged)?;
+    Ok((meta.ctime(), meta.ctime_nsec()))
 }
 
 fn copy_metadata(source: &File, destination: &File) -> io::Result<()> {

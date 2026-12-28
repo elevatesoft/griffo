@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-use super::{FixedPdf, OpenError, OutlineEntry, SaveError, Theme};
+use super::{FixedPdf, OpenError, OutlineEntry, SaveError, Theme, file_save};
 use hayro::hayro_syntax::object::{Name, Object};
 
 fn bookmarked_pdf() -> Vec<u8> {
@@ -469,6 +469,58 @@ fn in_place_save_preserves_mode_and_xattrs_and_refuses_external_edits() {
     fs::remove_file(source).unwrap();
     fs::remove_file(moved).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn metadata_changes_neither_look_like_damage_nor_block_or_leave_a_save() {
+    let dir = std::env::temp_dir().join(format!("griffo-metadata-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let source = dir.join("original.pdf");
+    let copy = dir.join("copy.pdf");
+    fs::write(&source, bookmarked_pdf_with_invisible_text()).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    let set = |name: &str, value: &str| {
+        let done = Command::new("/usr/bin/xattr")
+            .args(["-w", name, value])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    };
+    let read = |name: &str| {
+        let shown = Command::new("/usr/bin/xattr")
+            .args(["-p", name])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(shown.status.success());
+        shown.stdout
+    };
+    let used = "com.elevatesoft.griffo.test-used";
+    let tags = "com.apple.metadata:_kMDItemUserTags";
+
+    let meta = fs::metadata(&source).unwrap();
+    let opening = file_save::Source::for_open(source.clone(), source.clone(), &meta);
+    set(used, "1");
+    let later = fs::metadata(&source).unwrap();
+    assert_ne!(
+        (meta.ctime(), meta.ctime_nsec()),
+        (later.ctime(), later.ctime_nsec())
+    );
+    opening.check().unwrap();
+
+    let document = FixedPdf::open(&source, None).unwrap();
+    set(tags, "(Red)");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    document.save_copy(&copy, &[1]).unwrap();
+    assert_eq!(fs::metadata(&copy).unwrap().mode() & 0o777, 0o600);
+    document.save_in_place(&[1]).unwrap();
+    assert_eq!(FixedPdf::open(&source, None).unwrap().pages().len(), 1);
+    assert_eq!(fs::metadata(&source).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(read(tags), b"(Red)\n");
+    assert_eq!(read(used), b"1\n");
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

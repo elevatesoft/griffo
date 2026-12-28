@@ -49,8 +49,9 @@ operation does not change the open engine document. `SaveError` implements
 The new file keeps the original's ordinary POSIX mode bits. It does not copy
 ownership, ACLs, extended attributes, or special mode bits.
 `SaveInPlace` takes the same kept indices and replaces only the opened file.
-It rejects a changed source with `SaveError::SourceChanged`. On failure the
-worker continues using the open document; keep the pending edits and undo
+It rejects a changed source with `SaveError::SourceChanged`. Tags, extended
+attributes, and permissions changed after opening do not count as a changed
+source; the saved file keeps them. On failure the worker continues using the open document; keep the pending edits and undo
 history. After success reopen the path to pick up the new source indices.
 Signed, encrypted, XFA, and unreliably parsed files are refused. Linearized
 and incrementally updated sources are eligible. The writer preserves the
