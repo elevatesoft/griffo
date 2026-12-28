@@ -804,11 +804,11 @@ impl Contents {
                 )
             };
             if let Some(number) = &placed.row.number {
-                line(number).draw(placed.number_x, placed.top);
+                line(number).draw(placed.number_x, placed.top - 1.0);
             }
             let frame = rect(
                 placed.title_x,
-                placed.top,
+                placed.top - 1.0,
                 220.0 - placed.title_x,
                 placed.height,
             );
