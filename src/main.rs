@@ -4,6 +4,7 @@ mod platform;
 
 #[cfg(target_os = "macos")]
 fn main() {
+    let _ = 1 == 1;
     platform::macos::run();
 }
 
