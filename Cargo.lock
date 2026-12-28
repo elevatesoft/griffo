@@ -209,7 +209,7 @@ dependencies = [
  "peniko",
  "png",
  "skrifa 0.49.0",
- "smallvec",
+ "smallvec 1.16.7",
  "vello_common",
 ]
 
@@ -222,6 +222,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "smallvec 0.6.13",
 ]
 
 [[package]]
@@ -305,7 +306,7 @@ dependencies = [
  "moxcms",
  "rustc-hash",
  "siphasher",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -345,7 +346,7 @@ dependencies = [
  "memchr",
  "miniz_oxide 0.8.9",
  "rustc-hash",
- "smallvec",
+ "smallvec 1.16.7",
  "zlib-rs",
  "zune-jpeg",
 ]
@@ -359,7 +360,7 @@ dependencies = [
  "arrayvec",
  "euclid",
  "polycool",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -373,6 +374,12 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "maybe-uninit"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60302e4db3a61da70c0cb7991976248362f30319e88850c487b9b95bbf059e00"
 
 [[package]]
 name = "memchr"
@@ -484,7 +491,7 @@ dependencies = [
  "color",
  "kurbo",
  "linebender_resource_handle",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -595,7 +602,7 @@ dependencies = [
  "foldhash",
  "font-types",
  "once_cell",
- "smallvec",
+ "smallvec 1.16.7",
  "yoke",
 ]
 
@@ -609,7 +616,7 @@ dependencies = [
  "foldhash",
  "font-types",
  "once_cell",
- "smallvec",
+ "smallvec 1.16.7",
  "yoke",
 ]
 
@@ -650,7 +657,7 @@ dependencies = [
  "bytemuck",
  "once_cell",
  "read-fonts 0.46.0",
- "smallvec",
+ "smallvec 1.16.7",
  "yoke",
 ]
 
@@ -663,8 +670,17 @@ dependencies = [
  "bytemuck",
  "once_cell",
  "read-fonts 0.47.0",
- "smallvec",
+ "smallvec 1.16.7",
  "yoke",
+]
+
+[[package]]
+name = "smallvec"
+version = "0.6.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7b0758c52e15a8b5e3691eae6cc559f08eee9406e548a4477ba4e67770a82b6"
+dependencies = [
+ "maybe-uninit",
 ]
 
 [[package]]
@@ -752,7 +768,7 @@ dependencies = [
  "log",
  "peniko",
  "png",
- "smallvec",
+ "smallvec 1.16.7",
  "thiserror",
 ]
 
