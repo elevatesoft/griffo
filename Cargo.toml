@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-hayro = "=0.10.0"
+hayro = { version = "=0.10.0", path = "vendor/hayro" }
 quick-xml = { version = "=0.41.0", default-features = false }
 zip = { version = "=7.3.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
@@ -21,8 +21,8 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSTextAttachmentCell", "NSTextContainer", "NSTextStorage", "NSTextTable", "NSTextView",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSAttributedString", "NSGeometry", "NSNotification", "NSRange", "NSString", "NSURL", "NSValue",
-    "NSData", "NSDictionary",
+    "std", "NSArray", "NSAttributedString", "NSBundle", "NSData", "NSDictionary", "NSGeometry",
+    "NSNotification", "NSRange", "NSString", "NSURL", "NSValue",
 ] }
 
 [profile.release]

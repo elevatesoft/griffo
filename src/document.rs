@@ -35,6 +35,26 @@ pub(crate) struct Glyph {
     pub separator: &'static str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutlineEntry {
+    pub title: String,
+    pub page: Option<usize>,
+    pub depth: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct SearchHit {
+    pub rects: Vec<PageRect>,
+}
+
 #[derive(Debug)]
 pub(crate) enum OpenError {
     Password,
