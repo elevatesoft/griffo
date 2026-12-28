@@ -112,6 +112,16 @@ impl Text {
             frame.size.height,
         ));
     }
+
+    pub fn draw_truncated(&self, mut frame: NSRect) {
+        frame.origin.y += self.drop;
+        self.string.drawWithRect_options_context(
+            frame,
+            NSStringDrawingOptions::UsesLineFragmentOrigin
+                | NSStringDrawingOptions::TruncatesLastVisibleLine,
+            None,
+        );
+    }
 }
 
 pub(super) fn label(text: &str, size: f64, weight: Weight, tint: Rgb) -> Text {
@@ -249,27 +259,40 @@ impl TitleStrip {
         let strip: Retained<Self> = unsafe {
             objc2::msg_send![super(mtm.alloc::<Self>().set_ivars(state)), initWithFrame: frame]
         };
-        let button = |kind, name: &str, x: f64, action| {
-            let button = Control::new(
-                mtm,
-                kind,
-                name,
-                rect(x - 12.0, 4.0, 24.0, 24.0),
-                Some(app),
-                action,
-            );
-            strip.addSubview(&button);
-            button
-        };
-        let mut x = 90.0;
-        if sidebar {
-            let button = button(Kind::Sidebar, "Show sidebar", x, sel!(toggleSidebar:));
-            *strip.ivars().sidebar.borrow_mut() = Some(button);
-            x = 118.0;
-        }
-        let switch = button(Kind::Switch, "Switch to dark", x, sel!(toggleTheme:));
+        let switch = Control::new(
+            mtm,
+            Kind::Switch,
+            "Switch to dark",
+            rect(78.0, 4.0, 24.0, 24.0),
+            Some(app),
+            sel!(toggleTheme:),
+        );
+        strip.addSubview(&switch);
         *strip.ivars().switch.borrow_mut() = Some(switch);
+        if sidebar {
+            strip.enable_sidebar(app);
+        }
         strip
+    }
+
+    pub fn enable_sidebar(&self, app: &App) {
+        let s = self.ivars();
+        if s.sidebar.borrow().is_some() {
+            return;
+        }
+        let button = Control::new(
+            self.mtm(),
+            Kind::Sidebar,
+            "Show sidebar",
+            rect(78.0, 4.0, 24.0, 24.0),
+            Some(app),
+            sel!(toggleSidebar:),
+        );
+        self.addSubview(&button);
+        *s.sidebar.borrow_mut() = Some(button);
+        if let Some(switch) = s.switch.borrow().as_ref() {
+            switch.setFrameOrigin(NSPoint::new(106.0, 4.0));
+        }
     }
 
     pub fn switch_centre(&self) -> NSPoint {
@@ -303,7 +326,11 @@ impl TitleStrip {
             } else {
                 "Show sidebar"
             };
-            describe(sidebar, &NSString::from_str(name));
+            let name = NSString::from_str(name);
+            if sidebar.title() != name {
+                sidebar.setTitle(&name);
+                describe(sidebar, &name);
+            }
         }
         if let Some(field) = self.ivars().field.borrow().as_ref() {
             field.place(self.title_frame());
