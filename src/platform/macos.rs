@@ -38,6 +38,7 @@ use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL,
 use crate::{
     colors::Appearance,
     document::{OpenError, Page, Theme},
+    edits::Edits,
 };
 use canvas::Canvas;
 use control::{Field, cancel_later, later};
@@ -71,7 +72,7 @@ struct Reader {
     token: u64,
     document: u64,
     outline_wanted: bool,
-    undo: Vec<Vec<Page>>,
+    edits: Edits,
     saving: Option<(PathBuf, Vec<usize>)>,
     saving_to: Option<PathBuf>,
     restore: Option<Restore>,
@@ -169,7 +170,7 @@ define_class!(
             let s = self.ivars().reader.borrow();
             let action = item.action();
             if action == Some(sel!(undoDeletion:)) || action == Some(sel!(saveDocument:)) {
-                !s.undo.is_empty()
+                s.edits.edited()
             } else if action == Some(sel!(toggleSidebar:)) {
                 let title = if s.opened.is_some() { "Hide Sidebar" } else { "Show Sidebar" };
                 item.setTitle(&NSString::from_str(title));
@@ -293,7 +294,7 @@ define_class!(
 
         #[unsafe(method(undoDeletion:))]
         fn undo_deletion(&self, _: Option<&AnyObject>) {
-            let pages = self.ivars().reader.borrow_mut().undo.pop();
+            let pages = self.ivars().reader.borrow_mut().edits.undo();
             if let Some(pages) = pages { self.set_pages(pages, 0); }
         }
 
@@ -369,6 +370,13 @@ fn open(path: PathBuf) {
 }
 fn scrolled() {
     with_app(App::follow);
+}
+fn choose_content(row: usize) {
+    with_app(|app| {
+        if let Some(sidebar) = app.parts().sidebar {
+            sidebar.choose_content(row);
+        }
+    });
 }
 fn go_to(slot: usize) {
     with_app(|app| {
@@ -521,17 +529,16 @@ impl App {
             );
             return;
         }
-        if selected.len() == pages.len() {
+        let kept = self
+            .ivars()
+            .reader
+            .borrow_mut()
+            .edits
+            .delete(pages, &selected);
+        let Some(kept) = kept else {
             NSBeep();
             return;
-        }
-        let kept = pages
-            .iter()
-            .enumerate()
-            .filter(|(slot, _)| !selected.contains(slot))
-            .map(|(_, page)| *page)
-            .collect();
-        self.ivars().reader.borrow_mut().undo.push(pages);
+        };
         self.set_pages(kept, selected.len());
     }
 
@@ -543,7 +550,7 @@ impl App {
         };
         let (window, path, edited) = {
             let s = self.ivars().reader.borrow();
-            (s.window.clone(), s.path.clone(), !s.undo.is_empty())
+            (s.window.clone(), s.path.clone(), s.edits.edited())
         };
         canvas.set_pages(pages.clone());
         sidebar.set_pages(pages);
@@ -562,7 +569,7 @@ impl App {
     fn save(&self) {
         let (path, pages, canvas) = {
             let s = self.ivars().reader.borrow();
-            (s.path.clone(), !s.undo.is_empty(), s.canvas.clone())
+            (s.path.clone(), s.edits.edited(), s.canvas.clone())
         };
         let (Some(path), true, Some(canvas)) = (path, pages, canvas) else {
             return;
@@ -596,8 +603,7 @@ impl App {
                 .canvas
                 .as_ref()
                 .map_or(0, |canvas| canvas.page_indices().len());
-            let before = s.undo.first().map_or(now, Vec::len);
-            (before - now, s.path.clone())
+            (s.edits.deleted(now), s.path.clone())
         };
         if count == 0 {
             return true;
@@ -618,7 +624,7 @@ impl App {
         }
         let answer = alert.runModal();
         if answer == NSAlertThirdButtonReturn {
-            self.ivars().reader.borrow_mut().undo.clear();
+            self.ivars().reader.borrow_mut().edits.clear();
             return true;
         }
         if answer == NSAlertFirstButtonReturn {
@@ -880,7 +886,7 @@ impl App {
                     (Ok(()), Some(path), Some(canvas)) => {
                         let (slot, fraction) = canvas.place();
                         let mut s = self.ivars().reader.borrow_mut();
-                        s.undo.clear();
+                        s.edits.clear();
                         s.restore = Some(Restore {
                             slot,
                             fraction,
@@ -959,6 +965,7 @@ impl App {
             }
             window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
             window.setTitlebarAppearsTransparent(true);
+            window.setAutorecalculatesKeyViewLoop(true);
             window.setContentMinSize(NSSize::new(220.0, 96.0));
             window.setDelegate(Some(ProtocolObject::from_ref(self)));
             window
@@ -1035,7 +1042,7 @@ impl App {
             });
             s.outline_wanted = reading;
             s.document += 1;
-            s.undo.clear();
+            s.edits.clear();
             s.restore.take()
         };
         if error.is_some() {

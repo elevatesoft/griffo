@@ -1,5 +1,6 @@
 mod colors;
 mod document;
+mod edits;
 mod find;
 mod outline;
 #[cfg(target_os = "macos")]

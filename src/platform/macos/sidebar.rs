@@ -16,7 +16,9 @@ use objc2_app_kit::{
     NSResponder, NSScrollView, NSScrollerStyle, NSTextAlignment, NSTrackingArea,
     NSTrackingAreaOptions, NSUpArrowFunctionKey, NSView, NSViewBoundsDidChangeNotification,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    NSArray, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, ns_string,
+};
 
 use crate::{
     colors::{ink, paper},
@@ -27,7 +29,9 @@ use crate::{
 use super::{
     App,
     canvas::bitmap_image,
-    control::{Control, FRAME, arrived_by_keyboard, focus_ring, is_focused, later, track},
+    control::{
+        Control, FRAME, Item, arrived_by_keyboard, describe, focus_ring, is_focused, later, track,
+    },
     layout::rect,
     paper::{
         SIDEBAR, STRIP, Weight, color, grey, hairline, label, secondary, styled, theme,
@@ -68,6 +72,37 @@ define_class!(
     impl Pages {
         #[unsafe(method(isFlipped))]
         fn flipped(&self) -> bool { true }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first(&self) -> bool {
+            if arrived_by_keyboard(self) {
+                let mut s = self.ivars().borrow_mut();
+                s.selected = BTreeSet::from([s.current]);
+                s.anchor = s.current;
+            }
+            self.setNeedsDisplay(true);
+            unsafe { objc2::msg_send![super(self), becomeFirstResponder] }
+        }
+
+        #[unsafe(method_id(accessibilityChildren))]
+        fn accessibility_children(&self) -> Option<Retained<NSArray<Item>>> {
+            let s = self.ivars().borrow();
+            let items = s
+                .tops
+                .iter()
+                .enumerate()
+                .map(|(slot, (top, height))| {
+                    let frame = rect(THUMB_X, *top, THUMB, *height);
+                    let name = if s.unreadable.contains(&s.pages[slot].index) {
+                        format!("Page {}, can’t be read", slot + 1)
+                    } else {
+                        format!("Page {}", slot + 1)
+                    };
+                    Item::new(self, slot, &name, frame, slot == s.current, super::go_to)
+                })
+                .collect::<Vec<_>>();
+            Some(NSArray::from_retained_slice(&items))
+        }
 
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool { true }
@@ -270,11 +305,17 @@ impl Pages {
             let s = self.ivars().borrow();
             (s.current, s.pages.len())
         };
+        let extend = event.modifierFlags().contains(NSEventModifierFlags::Shift);
         let go = |slot: usize| {
             let mut s = self.ivars().borrow_mut();
-            s.selected = BTreeSet::from([slot]);
-            s.anchor = slot;
+            if extend && !s.selected.is_empty() {
+                s.selected = (s.anchor.min(slot)..=s.anchor.max(slot)).collect();
+            } else {
+                s.selected = BTreeSet::from([slot]);
+                s.anchor = slot;
+            }
             drop(s);
+            self.setNeedsDisplay(true);
             super::go_to(slot);
         };
         match character as u32 {
@@ -407,6 +448,26 @@ define_class!(
     impl Contents {
         #[unsafe(method(isFlipped))]
         fn flipped(&self) -> bool { true }
+
+        #[unsafe(method_id(accessibilityChildren))]
+        fn accessibility_children(&self) -> Option<Retained<NSArray<Item>>> {
+            let s = self.ivars().state.borrow();
+            let items = s
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, placed)| {
+                    let name = match &placed.row.number {
+                        Some(number) => format!("{number} {}", placed.row.title),
+                        None => placed.row.title.clone(),
+                    };
+                    let frame = rect(0.0, placed.top - 4.0, SIDEBAR - 1.0, placed.height + 8.0);
+                    let current = s.current == Some(placed.row.entry);
+                    Item::new(self, index, &name, frame, current, super::choose_content)
+                })
+                .collect::<Vec<_>>();
+            Some(NSArray::from_retained_slice(&items))
+        }
 
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool { true }
@@ -871,6 +932,8 @@ impl Sidebar {
         }
         view.addSubview(&s.pages_scroll);
         view.addSubview(&s.contents_scroll);
+        describe(&s.pages, ns_string!("Pages"));
+        describe(&s.contents, ns_string!("Contents"));
         view.set_pages(pages);
         view
     }
@@ -904,6 +967,10 @@ impl Sidebar {
     pub fn opened(&self) {
         self.ivars().pages.reveal_current();
         self.ivars().contents.place();
+    }
+
+    pub fn choose_content(&self, row: usize) {
+        self.ivars().contents.choose(row);
     }
 
     pub fn set_footer(&self, count: usize) {

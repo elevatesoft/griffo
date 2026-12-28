@@ -217,7 +217,7 @@ impl Settings {
         }
         let names = [
             ["Black or white", "Red", "Orange", "Green", "Blue", "Violet"],
-            ["Grey", "Yellow", "Orange", "Green", "Blue", "Pink"],
+            ["Gray", "Yellow", "Orange", "Green", "Blue", "Pink"],
         ];
         for (row, top) in ROWS.into_iter().enumerate() {
             let part = ["accent", "highlight"][row];
@@ -249,7 +249,7 @@ impl Settings {
             let swatch = dot("Custom", 364.0, row, sel!(pickCustom:));
             let field = Field::new(
                 mtm,
-                &format!("Hex {part} colour"),
+                &format!("Hex {part} color"),
                 rect(390.0, top, 82.0, 17.0),
             );
             field.setTag(row as isize);
@@ -374,8 +374,8 @@ impl Settings {
         let x = ((self.bounds().size.width - title.size().width) / 2.0).round();
         title.drawAtPoint(NSPoint::new(x, 8.0));
         text("Appearance", 13.0, ink(theme), 24.0, 60.0);
-        text("Accent colour", 13.0, ink(theme), 24.0, ROWS[0]);
-        text("Highlight colour", 13.0, ink(theme), 24.0, ROWS[1]);
+        text("Accent color", 13.0, ink(theme), 24.0, ROWS[0]);
+        text("Highlight color", 13.0, ink(theme), 24.0, ROWS[1]);
         for (row, top) in ROWS.into_iter().enumerate() {
             let editing = self
                 .ivars()
@@ -391,13 +391,7 @@ impl Settings {
             color(tint).set();
             NSRectFill(rect(392.0, top + 18.0, 76.0, height));
             if self.ivars().invalid.get() == Some(row) {
-                text(
-                    "Not a hex colour",
-                    11.0,
-                    secondary(theme),
-                    392.0,
-                    top + 21.0,
-                );
+                text("Not a hex color", 11.0, secondary(theme), 392.0, top + 21.0);
             }
         }
     }

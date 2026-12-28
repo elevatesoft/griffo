@@ -8,12 +8,12 @@ use objc2::{
     runtime::Sel, sel,
 };
 use objc2_app_kit::{
-    NSAttributedStringNSStringDrawing, NSBackgroundColorAttributeName, NSBezierPath, NSButton,
-    NSEvent, NSEventMask, NSEventType, NSFocusRingType, NSForegroundColorAttributeName,
-    NSGraphicsContext, NSLineCapStyle, NSTextField, NSTextView, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindingRule,
+    NSAccessibilityElement, NSAttributedStringNSStringDrawing, NSBackgroundColorAttributeName,
+    NSBezierPath, NSButton, NSEvent, NSEventMask, NSEventType, NSFocusRingType,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSLineCapStyle, NSTextField, NSTextView,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindingRule,
 };
-use objc2_foundation::{NSDictionary, NSObject, NSPoint, NSRect, NSString};
+use objc2_foundation::{NSDictionary, NSObject, NSPoint, NSRect, NSString, ns_string};
 
 use crate::{
     colors::{Rgb, ink},
@@ -408,6 +408,56 @@ impl Field {
             let colors =
                 NSDictionary::from_slices(&keys, &[&**back as &AnyObject, &**fore as &AnyObject]);
             unsafe { editor.setSelectedTextAttributes(&colors) };
+        }
+    }
+}
+
+pub(super) struct ItemState {
+    index: usize,
+    press: fn(usize),
+}
+
+define_class!(
+    #[unsafe(super(NSAccessibilityElement))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GriffoListItem"]
+    #[ivars = ItemState]
+    pub(super) struct Item;
+
+    impl Item {
+        #[unsafe(method(accessibilityPerformPress))]
+        fn press(&self) -> bool {
+            (self.ivars().press)(self.ivars().index);
+            true
+        }
+    }
+);
+
+impl Item {
+    pub fn new(
+        view: &NSView,
+        index: usize,
+        name: &str,
+        frame: NSRect,
+        current: bool,
+        press: fn(usize),
+    ) -> Retained<Self> {
+        let this = view
+            .mtm()
+            .alloc::<Self>()
+            .set_ivars(ItemState { index, press });
+        let frame = view.convertRect_toView(frame, None);
+        let frame = view
+            .window()
+            .map_or(frame, |window| window.convertRectToScreen(frame));
+        unsafe {
+            let item: Retained<Self> = objc2::msg_send![super(this), init];
+            let _: () = objc2::msg_send![&*item, setAccessibilityRole: ns_string!("AXButton")];
+            let _: () = objc2::msg_send![&*item, setAccessibilityParent: view];
+            let _: () = objc2::msg_send![&*item, setAccessibilityFrame: frame];
+            let _: () = objc2::msg_send![&*item, setAccessibilitySelected: current];
+            describe(&item, &NSString::from_str(name));
+            item
         }
     }
 }
