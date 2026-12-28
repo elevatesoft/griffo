@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod flow;
 mod pdf;
 
 pub(crate) use pdf::{FixedPdf, raster_bytes};
@@ -115,9 +117,9 @@ impl fmt::Display for OpenError {
         match self {
             Self::Password => f.write_str("This PDF requires a password."),
             Self::WrongPassword => f.write_str("That password didn’t unlock the PDF."),
-            Self::Unsupported => f.write_str("This file or PDF feature isn’t supported."),
-            Self::Damaged => f.write_str("This PDF is damaged or incomplete."),
-            Self::TooLarge => f.write_str("This PDF exceeds Griffo’s size limit."),
+            Self::Unsupported => f.write_str("This file or feature isn’t supported."),
+            Self::Damaged => f.write_str("This document is damaged or incomplete."),
+            Self::TooLarge => f.write_str("This document exceeds Griffo’s size limit."),
             Self::Io(error) => write!(f, "The file couldn’t be read: {error}"),
         }
     }
