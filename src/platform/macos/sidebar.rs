@@ -268,7 +268,7 @@ impl Pages {
             .iter()
             .map(|page| {
                 let height = (THUMB * page.height / page.width)
-                    .round()
+                    .floor()
                     .clamp(16.0, 304.0);
                 let slot = (y, height);
                 y += height + GAP;
@@ -525,6 +525,9 @@ impl Pages {
         color(paper(theme)).set();
         NSRectFill(dirty);
         let visible = self.visible(dirty);
+        let scale = self
+            .window()
+            .map_or(1.0, |window| window.backingScaleFactor());
         let s = self.ivars().borrow();
         for slot in visible {
             let page = s.pages[slot];
@@ -580,7 +583,7 @@ impl Pages {
             edge.setLineWidth(line);
             edge.stroke();
             let weight = s.number_weight(slot);
-            let tint = if weight == Weight::Semibold {
+            let tint = if current || s.selected.contains(&slot) {
                 ink(theme)
             } else {
                 secondary(theme)
@@ -602,7 +605,7 @@ impl Pages {
                 16.0,
             ));
             if shown > 0.0 {
-                s.draw_button(slot, theme, shown);
+                s.draw_button(slot, theme, shown, scale);
             }
         }
     }
@@ -649,7 +652,7 @@ impl PagesState {
     }
 
     fn number_weight(&self, slot: usize) -> Weight {
-        if slot == self.current || self.selected.contains(&slot) {
+        if slot == self.current {
             Weight::Semibold
         } else {
             Weight::Regular
@@ -684,7 +687,7 @@ impl PagesState {
         }
     }
 
-    fn draw_button(&self, slot: usize, theme: Theme, shown: f64) {
+    fn draw_button(&self, slot: usize, theme: Theme, shown: f64, scale: f64) {
         let selected = self.selected.contains(&slot);
         let hovered = self.hovered == Some(slot);
         let (circle, glyph) = if hovered && self.pressed == Some(true) {
@@ -705,27 +708,34 @@ impl PagesState {
         color(behind.mix(circle, shown)).set();
         NSBezierPath::bezierPathWithOvalInRect(button).fill();
         color(behind.mix(glyph, shown)).set();
-        trash(button.origin.x + 4.0, button.origin.y + 4.0).stroke();
+        trash(button.origin.x + 4.0, button.origin.y + 4.0, scale).stroke();
     }
 }
 
-fn trash(x: f64, y: f64) -> Retained<NSBezierPath> {
+fn trash(x: f64, y: f64, scale: f64) -> Retained<NSBezierPath> {
     let path = NSBezierPath::bezierPath();
-    for line in [
-        &[(1.6, 3.1), (10.4, 3.1)][..],
-        &[(4.5, 3.1), (4.5, 1.7), (7.5, 1.7), (7.5, 3.1)],
-        &[(2.6, 3.1), (3.1, 10.3), (8.9, 10.3), (9.4, 3.1)],
-        &[(4.9, 5.2), (4.9, 8.3)],
-        &[(7.1, 5.2), (7.1, 8.3)],
-    ] {
-        path.moveToPoint(NSPoint::new(x + line[0].0, y + line[0].1));
-        for (dx, dy) in &line[1..] {
+    let line = |points: &[(f64, f64)]| {
+        path.moveToPoint(NSPoint::new(x + points[0].0, y + points[0].1));
+        for (dx, dy) in &points[1..] {
             path.lineToPoint(NSPoint::new(x + dx, y + dy));
         }
+    };
+    if scale < 2.0 {
+        line(&[(1.0, 3.5), (11.0, 3.5)]);
+        line(&[(4.5, 3.0), (4.5, 1.5), (7.5, 1.5), (7.5, 3.0)]);
+        line(&[(2.5, 4.0), (2.5, 10.5), (9.5, 10.5), (9.5, 4.0)]);
+        line(&[(4.5, 5.0), (4.5, 9.0)]);
+        line(&[(7.5, 5.0), (7.5, 9.0)]);
+    } else {
+        line(&[(1.5, 3.0), (10.5, 3.0)]);
+        line(&[(4.5, 3.0), (4.5, 1.5), (7.5, 1.5), (7.5, 3.0)]);
+        line(&[(2.5, 3.0), (3.0, 10.5), (9.0, 10.5), (9.5, 3.0)]);
+        line(&[(5.0, 5.0), (5.0, 8.5)]);
+        line(&[(7.0, 5.0), (7.0, 8.5)]);
+        path.setLineCapStyle(NSLineCapStyle::Round);
+        path.setLineJoinStyle(NSLineJoinStyle::Round);
     }
-    path.setLineWidth(1.1);
-    path.setLineCapStyle(NSLineCapStyle::Round);
-    path.setLineJoinStyle(NSLineJoinStyle::Round);
+    path.setLineWidth(1.0);
     path
 }
 
