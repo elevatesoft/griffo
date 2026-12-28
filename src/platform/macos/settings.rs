@@ -400,6 +400,9 @@ impl Settings {
         }
         self.resize(OPEN);
         self.filter();
+        if let Some(fonts) = s.fonts.borrow().as_ref() {
+            fonts.scroll.flashScrollers();
+        }
     }
 
     fn close(&self) {

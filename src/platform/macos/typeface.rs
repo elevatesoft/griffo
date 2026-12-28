@@ -174,9 +174,10 @@ fn usable(family: &str) -> bool {
     if !needed().all(|letter| covered.longCharacterIsMember(letter as u32)) {
         return false;
     }
-    let middle = capital(&font) / 2.0;
-    let tall = ink("Ålgjpqy", &font);
-    tall.origin.y + tall.size.height - middle <= 9.0 && middle - tall.origin.y <= 12.0
+    let (capital, tall) = (ink("H", &font), ink("Ålgjpqy", &font));
+    let middle = capital.origin.y + capital.size.height / 2.0;
+    let above = tall.origin.y + tall.size.height - middle;
+    above.round() <= 9.0 && (middle - tall.origin.y).round() <= 12.0
 }
 
 pub(super) fn search(families: &[String], query: &str) -> Vec<Option<String>> {
