@@ -228,6 +228,7 @@ impl Control {
             "Switch to dark"
         };
         let name = NSString::from_str(name);
+        self.setTitle(&name);
         describe(self, &name);
         self.setToolTip(Some(&name));
         let before = self.ivars().dark.replace(Some(dark));
@@ -440,6 +441,7 @@ pub(super) struct Entry {
     pub name: String,
     pub frame: NSRect,
     pub current: bool,
+    pub enabled: bool,
 }
 
 pub(super) type Items = RefCell<Vec<Retained<Item>>>;
@@ -448,6 +450,7 @@ pub(super) struct ItemState {
     index: usize,
     name: String,
     frame: Cell<NSRect>,
+    enabled: Cell<bool>,
     view: Weak<NSView>,
     press: fn(usize),
 }
@@ -462,8 +465,16 @@ define_class!(
     impl Item {
         #[unsafe(method(accessibilityPerformPress))]
         fn press(&self) -> bool {
-            (self.ivars().press)(self.ivars().index);
-            true
+            let enabled = self.ivars().enabled.get();
+            if enabled {
+                (self.ivars().press)(self.ivars().index);
+            }
+            enabled
+        }
+
+        #[unsafe(method(isAccessibilityEnabled))]
+        fn is_enabled(&self) -> bool {
+            self.ivars().enabled.get()
         }
 
         #[unsafe(method(accessibilityFrame))]
@@ -485,6 +496,7 @@ impl Item {
             index,
             name: entry.name.clone(),
             frame: Cell::new(entry.frame),
+            enabled: Cell::new(entry.enabled),
             view: Weak::new(view),
             press,
         });
@@ -519,6 +531,7 @@ pub(super) fn list_items(
     }
     for (item, entry) in items.iter().zip(entries) {
         item.ivars().frame.set(entry.frame);
+        item.ivars().enabled.set(entry.enabled);
         let _: () = unsafe { objc2::msg_send![&**item, setAccessibilitySelected: entry.current] };
     }
     NSArray::from_retained_slice(&items)

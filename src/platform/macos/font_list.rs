@@ -60,6 +60,7 @@ define_class!(
                     name: family.clone().unwrap_or_else(|| "System font".into()),
                     frame: rect(144.0, row as f64 * ROW, 332.0, ROW),
                     current: s.active.get() == Some(base + row),
+                    enabled: true,
                 })
                 .collect::<Vec<_>>();
             let press = if base == 0 { settings::choose_first } else { settings::choose_later };

@@ -4,6 +4,7 @@ use std::{
     ops::Range,
     path::PathBuf,
     ptr,
+    sync::{Once, OnceLock},
 };
 
 use objc2::{
@@ -39,12 +40,15 @@ use super::{
 };
 
 const CACHE_BYTES: usize = 96 * 1024 * 1024;
+static CI_DRAW_MARKER: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+static CI_DRAW_REPORTED: Once = Once::new();
 
 struct Bitmap {
     key: RenderKey,
     rep: Retained<NSBitmapImageRep>,
     image: Retained<NSImage>,
     bytes: usize,
+    ci_fixture: bool,
 }
 
 struct Selection {
@@ -509,6 +513,15 @@ impl Canvas {
         if !wanted(key, &s.layout) {
             return true;
         }
+        let center = (raster.height / 2 * raster.width + raster.width / 2) * 4;
+        let ci_fixture = key.page == 0
+            && CI_DRAW_MARKER
+                .get_or_init(|| std::env::var_os("GRIFFO_CI_DRAW_MARKER"))
+                .is_some()
+            && matches!(
+                raster.rgba.get(center..center + 4),
+                Some([r, g, b, 255]) if *r >= 200 && *g <= 40 && *b >= 200
+            );
         let size = NSSize::new(raster.width as f64, raster.height as f64);
         let Some(rep) = bitmap_rep(raster) else {
             return false;
@@ -531,6 +544,7 @@ impl Canvas {
             rep,
             image,
             bytes,
+            ci_fixture,
         });
         drop(s);
         self.setNeedsDisplay(true);
@@ -619,6 +633,15 @@ impl Canvas {
                             marks.outline_current,
                         );
                     }
+                }
+                if bitmap.ci_fixture {
+                    CI_DRAW_REPORTED.call_once(|| {
+                        if let Some(path) = CI_DRAW_MARKER.get().and_then(Option::as_ref)
+                            && let Err(error) = std::fs::write(path, b"pdf-drawn\n")
+                        {
+                            eprintln!("Could not report the CI PDF draw: {error}");
+                        }
+                    });
                 }
                 s.cache.push_back(bitmap);
             } else if s.unreadable.contains(&page) {

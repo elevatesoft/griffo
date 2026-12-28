@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: griffo-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  policy:
+    name: Format and dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: bash scripts/ci.sh policy
+
+  checks:
+    name: macOS checks
+    needs: policy
+    runs-on: macos-26
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        with:
+          key: macos-26-${{ runner.arch }}-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'scripts/ci.sh', 'scripts/bundle-macos.sh') }}
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+      - name: Clippy and tests
+        run: bash scripts/ci.sh checks
+      - name: Release bundle and PDF smoke
+        run: bash scripts/ci.sh bundle
+
+  summary:
+    name: CI summary
+    if: ${{ always() }}
+    needs: [policy, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Require every job to pass
+        env:
+          POLICY: ${{ needs.policy.result }}
+          MACOS: ${{ needs.checks.result }}
+        run: |
+          printf 'Format and dependencies: %s\nmacOS checks: %s\n' "$POLICY" "$MACOS"
+          [[ "$POLICY" == success && "$MACOS" == success ]]
