@@ -1,15 +1,26 @@
 use std::fs;
+use std::{
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    process::Command,
+};
 
 use super::{FixedPdf, OpenError, OutlineEntry, SaveError, Theme};
 use hayro::hayro_syntax::object::{Name, Object};
 
 fn bookmarked_pdf() -> Vec<u8> {
-    bookmarked_pdf_with_section(b"/A << /S /GoTo /D [4 0 R /Fit] >>")
+    bookmarked_pdf_with_section(b"/A << /S /GoTo /D [4 0 R /Fit] >>", false)
 }
 
-fn bookmarked_pdf_with_section(section: &[u8]) -> Vec<u8> {
-    let stream = |word| {
-        let body = format!("BT /F1 24 Tf 50 55 Td ({word}) Tj ET\n");
+fn bookmarked_pdf_with_invisible_text() -> Vec<u8> {
+    bookmarked_pdf_with_section(b"/A << /S /GoTo /D [4 0 R /Fit] >>", true)
+}
+
+fn bookmarked_pdf_with_section(section: &[u8], invisible: bool) -> Vec<u8> {
+    let stream = |word, shade| {
+        let draw_mode = if invisible { "3 Tr " } else { "" };
+        let body = format!(
+            "{shade} g 30 150 45 55 re f\nBT /F1 24 Tf {draw_mode}50 55 Td ({word}) Tj ET\n"
+        );
         format!("<< /Length {} >>\nstream\n{body}endstream", body.len())
     };
     pdf(&[
@@ -17,8 +28,8 @@ fn bookmarked_pdf_with_section(section: &[u8]) -> Vec<u8> {
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".into(),
-        stream("First page, REMOVED-7D92A1"),
-        stream("Second page"),
+        stream("First page, REMOVED-7D92A1", 0.0),
+        stream("Second page", 0.5),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
         "<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 2 >>".into(),
         "<< /Title (Chapter) /Parent 8 0 R /First 10 0 R /Last 10 0 R /Count 1 /Dest [3 0 R /Fit] >>".into(),
@@ -28,7 +39,7 @@ fn bookmarked_pdf_with_section(section: &[u8]) -> Vec<u8> {
 
 #[test]
 fn outline_tolerates_a_bad_destination_and_next_cycle() {
-    let warning = bookmarked_pdf_with_section(b"/Dest [99 0 R /Fit] /Next 10 0 R");
+    let warning = bookmarked_pdf_with_section(b"/Dest [99 0 R /Fit] /Next 10 0 R", false);
     let doc = FixedPdf::from_bytes(warning, None).unwrap();
     let entries = doc.outline();
     assert!(
@@ -57,6 +68,33 @@ fn pdf(objects: &[String]) -> Vec<u8> {
         "xref\n0 {size}\n{xref}trailer\n<< /Root 1 0 R /Size {size} >>\nstartxref\n{start}\n%%EOF\n"
     );
     file.into_bytes()
+}
+
+fn incremental_fixture() -> Vec<u8> {
+    let mut bytes = bookmarked_pdf_with_invisible_text();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let prior = text
+        .rsplit_once("startxref\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    let prior: usize = prior.parse().unwrap();
+    let size: usize = text
+        .rsplit_once("/Size ")
+        .unwrap()
+        .1
+        .split_ascii_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let object_offset = bytes.len();
+    bytes.extend(format!("{size} 0 obj\n<< /Title (Updated PDF) >>\nendobj\n").bytes());
+    let xref = bytes.len();
+    bytes.extend(format!("xref\n{size} 1\n{object_offset:010} 00000 n \ntrailer\n<< /Size {} /Root 1 0 R /Info {size} 0 R /Prev {prior} >>\nstartxref\n{xref}\n%%EOF\n", size+1).bytes());
+    bytes
 }
 
 #[test]
@@ -92,7 +130,15 @@ fn saves_a_readable_copy_without_touching_an_existing_file() {
     let _cleanup = Cleanup(dir.clone());
     let input = dir.join("original.pdf");
     let output = dir.join("edited.pdf");
-    let source = bookmarked_pdf();
+    let verbatim = bookmarked_pdf();
+    fs::write(&input, &verbatim).unwrap();
+    let verbatim_doc = FixedPdf::open(&input, None).unwrap();
+    assert!(matches!(
+        verbatim_doc.save_in_place(&[1]),
+        Err(SaveError::Fidelity)
+    ));
+    assert_eq!(fs::read(&input).unwrap(), verbatim);
+    let source = incremental_fixture();
     fs::write(&input, &source).unwrap();
     let doc = FixedPdf::open(&input, None).unwrap();
     for invalid in [&[][..], &[1, 0], &[0, 0], &[2]] {
@@ -181,6 +227,24 @@ fn corrupt_page_content_does_not_prevent_rendering_other_pages() {
 }
 
 #[test]
+fn find_recognizes_a_tight_implicit_word_space() {
+    let content = "BT /F1 20 Tf 30 40 Td [(type) -190 (theory)] TJ ET\n";
+    let doc = FixedPdf::from_bytes(
+        pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        ]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(doc.search_page(0, "TYPE THEORY").len(), 1);
+    assert!(doc.search_page(0, "typetheory").is_empty());
+}
+
+#[test]
 fn refuses_signed_documents_before_rewriting() {
     let mut bytes = bookmarked_pdf();
     let at = bytes.windows(11).position(|w| w == b"/Type /Font").unwrap();
@@ -188,8 +252,77 @@ fn refuses_signed_documents_before_rewriting() {
     let doc = FixedPdf::from_bytes(bytes, None).unwrap();
     assert!(matches!(
         doc.save_copy(std::path::Path::new("unused.pdf"), &[1]),
-        Err(SaveError::Unsupported)
+        Err(SaveError::Signed)
     ));
+}
+
+#[test]
+fn in_place_save_preserves_mode_and_xattrs_and_refuses_external_edits() {
+    let dir = std::env::temp_dir().join(format!("griffo-in-place-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("original.pdf");
+    let moved = dir.join("other.pdf");
+    let bytes = bookmarked_pdf_with_invisible_text();
+    fs::write(&source, &bytes).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+    let attr = "com.apple.metadata:_kMDItemUserTags";
+    assert!(
+        Command::new("/usr/bin/xattr")
+            .args(["-w", attr, "(Blue)"])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let before = FixedPdf::open(&source, None).unwrap();
+    let inode = fs::metadata(&source).unwrap().ino();
+    assert!(matches!(
+        before.save_in_place(&[]),
+        Err(SaveError::InvalidPages)
+    ));
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+    before.save_in_place(&[1]).unwrap();
+    assert_eq!(before.pages().len(), 2);
+    let after = FixedPdf::open(&source, None).unwrap();
+    let meta = fs::metadata(&source).unwrap();
+    assert_ne!(meta.ino(), inode);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+    let xattr = Command::new("/usr/bin/xattr")
+        .args(["-p", attr])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(xattr.status.success());
+    assert_eq!(xattr.stdout, b"(Blue)\n");
+    assert_eq!(after.pages().len(), 1);
+    assert_eq!(after.search_page(0, "second page").len(), 1);
+    let saved = fs::read(&source).unwrap();
+    assert!(matches!(
+        before.save_in_place(&[0]),
+        Err(SaveError::SourceChanged)
+    ));
+    assert_eq!(fs::read(&source).unwrap(), saved);
+
+    fs::rename(&source, &moved).unwrap();
+    fs::write(&source, &saved).unwrap();
+    assert!(matches!(
+        after.save_in_place(&[0]),
+        Err(SaveError::SourceChanged)
+    ));
+    assert_eq!(fs::read(&source).unwrap(), saved);
+    assert_eq!(fs::read(&moved).unwrap(), saved);
+
+    let external = FixedPdf::open(&source, None).unwrap();
+    fs::write(&source, &bytes).unwrap();
+    assert!(matches!(
+        external.save_in_place(&[0]),
+        Err(SaveError::SourceChanged)
+    ));
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_file(source).unwrap();
+    fs::remove_file(moved).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
 
 #[test]

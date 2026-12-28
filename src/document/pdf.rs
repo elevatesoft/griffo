@@ -10,6 +10,8 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod apple;
+#[cfg(target_os = "macos")]
+mod file_save;
 mod search;
 
 use hayro::{
@@ -47,11 +49,21 @@ pub(crate) struct FixedPdf {
     failed_geometry: Vec<usize>,
     #[cfg(target_os = "macos")]
     outline: std::cell::OnceCell<Vec<OutlineEntry>>,
+    #[cfg(target_os = "macos")]
+    source: Option<file_save::Source>,
 }
 
 impl FixedPdf {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, OpenError> {
-        let file = File::open(path).map_err(OpenError::Io)?;
+        #[cfg(target_os = "macos")]
+        let (requested, resolved) = {
+            let requested = std::path::absolute(path).map_err(OpenError::Io)?;
+            let resolved = std::fs::canonicalize(&requested).map_err(OpenError::Io)?;
+            (requested, resolved)
+        };
+        #[cfg(target_os = "macos")]
+        let path = resolved.as_path();
+        let mut file = File::open(path).map_err(OpenError::Io)?;
         let meta = file.metadata().map_err(OpenError::Io)?;
         if !meta.is_file() {
             return Err(OpenError::Unsupported);
@@ -60,12 +72,22 @@ impl FixedPdf {
             return Err(OpenError::TooLarge);
         }
         let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(FILE_LIMIT + 1)
+        (&mut file)
+            .take(FILE_LIMIT + 1)
             .read_to_end(&mut bytes)
             .map_err(OpenError::Io)?;
         if bytes.len() as u64 > FILE_LIMIT {
             return Err(OpenError::TooLarge);
         }
+        #[cfg(target_os = "macos")]
+        {
+            let source = file_save::Source::for_open(requested, resolved, &meta);
+            source.check().map_err(|_| OpenError::Damaged)?;
+            let mut document = Self::from_bytes(bytes, password)?;
+            document.source = Some(source);
+            Ok(document)
+        }
+        #[cfg(not(target_os = "macos"))]
         Self::from_bytes(bytes, password)
     }
 
@@ -140,6 +162,8 @@ impl FixedPdf {
             failed_geometry,
             #[cfg(target_os = "macos")]
             outline,
+            #[cfg(target_os = "macos")]
+            source: None,
         })
     }
 
@@ -162,6 +186,22 @@ impl FixedPdf {
 
     #[cfg(target_os = "macos")]
     pub fn save_copy(&self, path: &Path, keep: &[usize]) -> Result<(), SaveError> {
+        self.check_save(keep)?;
+        file_save::check_destination(path)?;
+        apple::with_rewritten_pdf(self, keep, |bytes| file_save::publish_copy(path, bytes))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
+        let source = self.source.as_ref().ok_or(SaveError::Unsupported)?;
+        source.check()?;
+        self.check_save(keep)?;
+        let original = self.pdf.data().as_ref();
+        apple::with_rewritten_pdf(self, keep, |bytes| source.replace(original, bytes))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_save(&self, keep: &[usize]) -> Result<(), SaveError> {
         if keep.is_empty()
             || keep.last().is_some_and(|&page| page >= self.pages.len())
             || keep.windows(2).any(|pair| pair[0] >= pair[1])
@@ -175,13 +215,20 @@ impl FixedPdf {
                 _ => continue,
             };
             use hayro::hayro_syntax::object::Name;
-            if dict.get::<Name<'_>>(b"Type").is_some_and(|name| {
-                matches!(name.as_ref(), b"Sig" | b"DocTimeStamp" | b"EmbeddedFile")
-            }) || dict
-                .get::<Name<'_>>(b"FT")
-                .is_some_and(|name| name.as_ref() == b"Sig")
+            if dict
+                .get::<Name<'_>>(b"Type")
+                .is_some_and(|name| matches!(name.as_ref(), b"Sig" | b"DocTimeStamp"))
+                || dict
+                    .get::<Name<'_>>(b"FT")
+                    .is_some_and(|name| name.as_ref() == b"Sig")
                 || dict.contains_key(b"ByteRange")
                 || dict.contains_key(b"Perms")
+            {
+                return Err(SaveError::Signed);
+            }
+            if dict
+                .get::<Name<'_>>(b"Type")
+                .is_some_and(|name| name.as_ref() == b"EmbeddedFile")
                 || dict.contains_key(b"XFA")
                 || dict.contains_key(b"Collection")
                 || dict.contains_key(b"EmbeddedFiles")
@@ -194,7 +241,7 @@ impl FixedPdf {
         {
             return Err(SaveError::Damaged);
         }
-        apple::save_copy(self.pdf.data().as_ref(), &self.pages, path, keep)
+        Ok(())
     }
 
     pub fn render(
@@ -399,7 +446,7 @@ impl Device<'_> for PageText {
                     let delta = start - prev_end;
                     if delta.cross(along).abs() > em * 0.62 {
                         "\n"
-                    } else if !spaced && !prev_space && delta.dot(along) > em * 0.20 {
+                    } else if !spaced && !prev_space && delta.dot(along) > em * 0.18 {
                         " "
                     } else {
                         ""
