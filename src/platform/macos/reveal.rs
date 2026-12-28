@@ -46,6 +46,11 @@ impl Outgoing {
         let bounds = root.bounds();
         let picture: Retained<NSBitmapImageRep> =
             root.bitmapImageRepForCachingDisplayInRect(bounds)?;
+        let picture = root
+            .window()
+            .and_then(|window| window.colorSpace())
+            .and_then(|space| picture.bitmapImageRepByRetaggingWithColorSpace(&space))
+            .unwrap_or(picture);
         root.cacheDisplayInRect_toBitmapImageRep(bounds, &picture);
         let view: Retained<Self> =
             unsafe { msg_send![super(mtm.alloc::<Self>().set_ivars(())), initWithFrame: bounds] };
@@ -98,6 +103,10 @@ impl Outgoing {
             let end: *mut CGPath = msg_send![&*end, CGPath];
             let mask: Retained<AnyObject> = msg_send![class!(CAShapeLayer), layer];
             let _: () = msg_send![&*mask, setFrame: self.bounds()];
+            let scale = self
+                .window()
+                .map_or(1.0, |window| window.backingScaleFactor());
+            let _: () = msg_send![&*mask, setContentsScale: scale];
             let _: () = msg_send![&*mask, setFillRule: ns_string!("even-odd")];
             let _: () = msg_send![&*mask, setPath: end];
             let _: () = msg_send![&*layer, setMask: &*mask];
