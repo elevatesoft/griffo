@@ -50,6 +50,13 @@ pub(crate) struct PageRect {
     pub height: f64,
 }
 
+#[allow(dead_code, reason = "the screen-only trim interface lands separately")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageContentBounds {
+    pub top_bottom: PageRect,
+    pub all_sides: PageRect,
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct SearchHit {
     pub rects: Vec<PageRect>,

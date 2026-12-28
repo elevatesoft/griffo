@@ -1,5 +1,5 @@
 use super::{FixedPdf, Theme, readable_contents};
-use crate::document::{PageRect, Raster};
+use crate::document::{PageContentBounds, PageRect, Raster};
 use hayro::{
     hayro_interpret::{
         BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
@@ -22,15 +22,23 @@ use std::{
     },
 };
 
+const EDGE_ARTWORK_INSET: f64 = 4.0;
+
 impl FixedPdf {
-    pub fn content_bounds(&self, index: usize) -> Option<PageRect> {
+    pub fn content_bounds(&self, index: usize) -> Option<PageContentBounds> {
         let page = self.pages.get(index)?;
         let full = Rect::new(0.0, 0.0, page.width, page.height);
         let source = &self.pdf.pages()[index];
-        if self.failed_geometry.binary_search(&index).is_ok() || !readable_contents(source) {
-            return Some(page_rect(full));
-        }
-        Some(page_rect(measure(source, full)))
+        let all_sides =
+            if self.failed_geometry.binary_search(&index).is_ok() || !readable_contents(source) {
+                full
+            } else {
+                measure(source, full)
+            };
+        Some(PageContentBounds {
+            top_bottom: page_rect(Rect::new(full.x0, all_sides.y0, full.x1, all_sides.y1)),
+            all_sides: page_rect(all_sides),
+        })
     }
 
     pub fn checked_content_bounds(
@@ -202,15 +210,16 @@ impl Bounds {
         }
         let clip = self.clips.last().map_or(self.page, |clip| clip.bounds);
         let visible = extent.intersect(clip);
-        if edge_artwork
-            && visible.area() > 0.0
-            && (visible.x0 <= self.page.x0
-                || visible.y0 <= self.page.y0
-                || visible.x1 >= self.page.x1
-                || visible.y1 >= self.page.y1)
-        {
-            self.painted = Some(self.page);
-            return;
+        if edge_artwork && visible.area() > 0.0 {
+            let inset = self.page.inset(-EDGE_ARTWORK_INSET);
+            if visible.x0 <= inset.x0
+                || visible.y0 <= inset.y0
+                || visible.x1 >= inset.x1
+                || visible.y1 >= inset.y1
+            {
+                self.painted = Some(self.page);
+                return;
+            }
         }
         let pad = self.padding;
         let padded = extent

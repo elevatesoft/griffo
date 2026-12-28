@@ -38,13 +38,19 @@ indistinguishable from a scan to this heuristic.
 
 ## Screen-only blank margins
 
-`FixedPdf::content_bounds(index) -> Option<PageRect>` estimates the visible
-content envelope in the same top-left, cropped, rotated page points as
-search results. It includes paint geometry even when ink is faint or glyph
-text is unavailable, along with annotation and widget rectangles. It
-ignores a plain opaque full-page white fill. Edge-reaching artwork, blank
-pages, and uncertain geometry keep the entire page. An invalid index
-returns `None`.
+`FixedPdf::content_bounds(index) -> Option<PageContentBounds>` estimates the
+visible content envelope in the same top-left, cropped, rotated page points
+as search results. `top_bottom` and `all_sides` are `PageRect`s from the same
+pass. `top_bottom` keeps `x = 0` and the original page width. Use
+`all_sides` for sampling left and right margins separately on original odd
+and even pages; it does not average away the binding inset. Original is
+the default and never calls this method.
+
+The pass includes paint geometry even when ink is faint or glyph text is
+unavailable, along with annotation and widget rectangles. It ignores a
+plain opaque full-page white fill. Artwork within four PDF points of an
+edge, blank pages, and uncertain geometry keep the entire page. An invalid
+index returns `None`.
 
 Before displaying a crop, call
 `FixedPdf::checked_content_bounds(index, proposed, &raster, theme)` with

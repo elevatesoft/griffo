@@ -176,17 +176,28 @@ fn content_bounds_keep_faint_marks_footer_and_widget_on_white_paper() {
             "<< /Type /Annot /Subtype /Widget /FT /Tx /Rect [145 129 180 154] /V (Note) >>",
         ],
     );
-    let bounds = doc.content_bounds(0).unwrap();
+    let measured = doc.content_bounds(0).unwrap();
+    let bounds = measured.all_sides;
     assert!(bounds.x > 0.0 && bounds.x <= 27.0);
     assert!(bounds.y > 0.0 && bounds.y <= 48.0);
     assert!(bounds.x + bounds.width >= 180.0 && bounds.x + bounds.width < 200.0);
     assert!(bounds.y + bounds.height >= 277.0 && bounds.y + bounds.height < 300.0);
+    assert_eq!(
+        measured.top_bottom,
+        PageRect {
+            x: 0.0,
+            width: 200.0,
+            ..bounds
+        }
+    );
     for theme in [Theme::Light, Theme::Dark] {
         let raster = doc.render(0, 400, theme).unwrap();
-        assert_eq!(
-            doc.checked_content_bounds(0, bounds, &raster, theme),
-            Some(bounds)
-        );
+        for proposed in [bounds, measured.top_bottom] {
+            assert_eq!(
+                doc.checked_content_bounds(0, proposed, &raster, theme),
+                Some(proposed)
+            );
+        }
     }
     assert_eq!(doc.content_bounds(1), None);
 }
@@ -202,6 +213,7 @@ fn content_bounds_leave_edge_images_and_nonpaper_fills_whole() {
     for content in [
         "0.995 g 0 0 200 300 re f",
         "q 160 0 0 200 0 40 cm /Picture Do Q",
+        "q 160 0 0 200 3 40 cm /Picture Do Q",
         "q 200 0 0 300 0 0 cm /Picture Do Q",
         "0 g 30 140 20 10 re f\nq 0 0 200 300 re 20 20 160 260 re W* n 1 g 0 0 200 300 re f Q",
     ] {
@@ -212,8 +224,37 @@ fn content_bounds_leave_edge_images_and_nonpaper_fills_whole() {
                 "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 4 >>\nstream\n80>\nendstream",
             ],
         );
-        assert_eq!(doc.content_bounds(0), Some(full), "{content}");
+        let measured = doc.content_bounds(0).unwrap();
+        assert_eq!(measured.all_sides, full, "{content}");
+        assert_eq!(measured.top_bottom, full, "{content}");
     }
+}
+
+#[test]
+fn content_bounds_include_a_visible_annotation_appearance() {
+    let ink = "0 g 0 0 12 12 re f";
+    let appearance = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 12 12] /Resources <<>> /Length {} >>\nstream\n{ink}\nendstream",
+        ink.len()
+    );
+    let doc = margin_pdf(
+        "1 g 0 0 200 300 re f\n0 g 100 140 4 4 re f",
+        "/Annots [5 0 R]",
+        &[
+            "<< /Type /Annot /Subtype /Square /Rect [23 260 35 272] /AP << /N 6 0 R >> >>",
+            &appearance,
+        ],
+    );
+    let bounds = doc.content_bounds(0).unwrap().all_sides;
+    assert!(bounds.x > 0.0 && bounds.x <= 23.0);
+    assert!(bounds.y > 0.0 && bounds.y <= 28.0);
+    let raster = doc.render(0, 200, Theme::Light).unwrap();
+    let offset = (31 * raster.width + 26) * 4;
+    assert_eq!(raster.rgba[offset..offset + 4], [0, 0, 0, 255]);
+    assert_eq!(
+        doc.checked_content_bounds(0, bounds, &raster, Theme::Light),
+        Some(bounds)
+    );
 }
 
 #[test]
@@ -223,7 +264,7 @@ fn content_bounds_use_rotated_crop_coordinates_and_include_strokes() {
         "/CropBox [20 40 180 260] /Rotate 90",
         &[],
     );
-    let bounds = doc.content_bounds(0).unwrap();
+    let bounds = doc.content_bounds(0).unwrap().all_sides;
     assert!(bounds.x > 0.0 && bounds.x < 30.0);
     assert!(bounds.y > 0.0 && bounds.y < 20.0);
     assert!(bounds.x + bounds.width > 160.0 && bounds.x + bounds.width < 220.0);
@@ -257,6 +298,6 @@ fn pdf_bounds_can_run_on_an_independent_worker() {
         let result = scope.spawn(|| doc.content_bounds(0));
         let raster = doc.render(0, 200, Theme::Light).unwrap();
         assert_eq!(raster.width, 200);
-        assert!(result.join().unwrap().unwrap().width < 200.0);
+        assert!(result.join().unwrap().unwrap().all_sides.width < 200.0);
     });
 }
