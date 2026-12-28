@@ -10,3 +10,9 @@ open -a "$PWD/target/bundle/Griffo.app" /path/to/document.pdf
 ```
 
 Griffo reads PDFs without modifying them. Open a PDF with Command–O, through Finder, or by dropping it on the window. Use Command–Plus, Command–Minus, and Command–0 to zoom, and Command–C to copy selected text. Scanned pages without a text layer render normally but have no selectable text. PDF colors are preserved in both system appearances.
+
+## Continuous integration
+
+Run `bash scripts/ci.sh` on an Apple silicon Mac in a logged-in desktop session with Xcode Command Line Tools, Python 3, and Rust (the version in [`rust-toolchain.toml`](rust-toolchain.toml)). The optional `policy`, `checks`, and `bundle` arguments reproduce individual CI jobs.
+
+GitHub Actions runs formatting, lockfile and dependency policy on Linux and runs Clippy (`-D warnings`), all Cargo tests, and a packaged release smoke test on Apple silicon. The smoke test requires AppKit to draw the fixture and the process to remain alive; it reports draw time without enforcing a launch-speed target. [`ci/budgets.env`](ci/budgets.env) caps the stripped arm64 executable and the unique external crates in the macOS normal/build graph. **CI summary** passes only if every job succeeds.
