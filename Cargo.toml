@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+ci-probe-dep = { path = "ci/probe-dep" }
 hayro = "=0.10.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
