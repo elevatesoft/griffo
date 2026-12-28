@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 hayro = "=0.10.0"
+quick-xml = { version = "=0.41.0", default-features = false }
+zip = { version = "=7.3.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
@@ -15,9 +17,12 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard",
     "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScrollView", "NSScroller",
     "NSSecureTextField", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation",
+    "NSFontManager", "NSLayoutManager", "NSParagraphStyle", "NSText", "NSTextAttachment",
+    "NSTextAttachmentCell", "NSTextContainer", "NSTextStorage", "NSTextTable", "NSTextView",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "NSArray", "NSAttributedString", "NSGeometry", "NSNotification", "NSRange", "NSString", "NSURL", "NSValue",
+    "NSData", "NSDictionary",
 ] }
 
 [profile.release]

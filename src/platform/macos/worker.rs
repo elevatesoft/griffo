@@ -5,6 +5,7 @@ use std::{
     thread,
 };
 
+use crate::document::flow::{FlowDoc, Format};
 use crate::document::{FixedPdf, Glyph, OpenError, Page, Raster, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,26 +22,37 @@ pub(super) enum Request {
 }
 
 pub(super) enum Response {
-    Opened(PathBuf, Result<Vec<Page>, OpenError>),
+    Opened(PathBuf, Result<Opened, OpenError>),
     Rendered(RenderKey, Result<Raster, OpenError>),
     Text(usize, Vec<Glyph>),
+}
+
+pub(super) enum Opened {
+    Pdf(Vec<Page>),
+    Flow(FlowDoc),
 }
 
 pub(super) fn start() -> Sender<Request> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
-        .name("griffo-pdf".into())
+        .name("griffo-reader".into())
         .spawn(move || {
             let mut document = None::<FixedPdf>;
             while let Ok(request) = rx.recv() {
                 let response = match request {
                     Request::Open(path, password) => {
-                        let opened =
+                        let opened = if let Some(format) = Format::for_path(&path) {
+                            guarded(|| FlowDoc::open(&path, format)).map(|flow| {
+                                document = None;
+                                Opened::Flow(flow)
+                            })
+                        } else {
                             guarded(|| FixedPdf::open(&path, password.as_deref())).map(|pdf| {
                                 let pages = pdf.pages().to_vec();
                                 document = Some(pdf);
-                                pages
-                            });
+                                Opened::Pdf(pages)
+                            })
+                        };
                         Response::Opened(path, opened)
                     }
                     Request::Render(key) => Response::Rendered(
@@ -61,7 +73,7 @@ pub(super) fn start() -> Sender<Request> {
                 dispatch2::DispatchQueue::main().exec_async(move || super::receive(response));
             }
         })
-        .expect("could not start PDF worker");
+        .expect("could not start reader worker");
     tx
 }
 
