@@ -5,6 +5,7 @@ use std::{
     thread,
 };
 
+use crate::document::flow::{FlowDoc, Format};
 use crate::document::{
     FixedPdf, Glyph, OpenError, OutlineEntry, Page, Raster, SaveError, SearchHit, Theme,
 };
@@ -33,7 +34,8 @@ pub(super) enum Request {
 }
 
 pub(super) enum Response {
-    Opened(PathBuf, Result<Vec<Page>, OpenError>),
+    FlowPreview(PathBuf, FlowDoc),
+    Opened(PathBuf, Result<Opened, OpenError>),
     Rendered(RenderKey, Result<Raster, OpenError>),
     Text(usize, Vec<Glyph>),
     #[allow(dead_code)]
@@ -48,10 +50,15 @@ pub(super) enum Response {
     SavedInPlace(u64, Result<(), SaveError>),
 }
 
+pub(super) enum Opened {
+    Pdf(Vec<Page>),
+    Flow(FlowDoc),
+}
+
 pub(super) fn start() -> Sender<Request> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
-        .name("griffo-pdf".into())
+        .name("griffo-reader".into())
         .spawn(move || {
             let mut document = None::<FixedPdf>;
             let mut damaged = false;
@@ -60,12 +67,19 @@ pub(super) fn start() -> Sender<Request> {
                     Request::Open(path, password) => {
                         document = None;
                         damaged = false;
-                        let opened =
+                        let opened = if let Some(format) = Format::for_path(&path) {
+                            let mut preview = |flow| {
+                                send(Response::FlowPreview(path.clone(), flow));
+                            };
+                            guarded(|| FlowDoc::open(&path, format, Some(&mut preview)))
+                                .map(Opened::Flow)
+                        } else {
                             guarded(|| FixedPdf::open(&path, password.as_deref())).map(|pdf| {
                                 let pages = pdf.pages().to_vec();
                                 document = Some(pdf);
-                                pages
-                            });
+                                Opened::Pdf(pages)
+                            })
+                        };
                         Response::Opened(path, opened)
                     }
                     Request::Render(key) => {
@@ -119,11 +133,15 @@ pub(super) fn start() -> Sender<Request> {
                         save(document.as_ref(), damaged, |pdf| pdf.save_in_place(&keep)),
                     ),
                 };
-                dispatch2::DispatchQueue::main().exec_async(move || super::receive(response));
+                send(response);
             }
         })
-        .expect("could not start PDF worker");
+        .expect("could not start reader worker");
     tx
+}
+
+fn send(response: Response) {
+    dispatch2::DispatchQueue::main().exec_async(move || super::receive(response));
 }
 
 fn guarded<T>(work: impl FnOnce() -> Result<T, OpenError>) -> Result<T, OpenError> {
