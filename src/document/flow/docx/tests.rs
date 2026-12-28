@@ -27,7 +27,7 @@ fn resolves_cascade_numbering_and_accepted_text() {
       <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="minorHAnsi"/><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>
       <w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:spacing w:after="160"/></w:pPr><w:rPr><w:i/></w:rPr></w:style>
       <w:style w:type="paragraph" w:styleId="Title"><w:basedOn w:val="Base"/><w:pPr><w:outlineLvl w:val="0"/><w:numPr><w:numId w:val="4"/></w:numPr></w:pPr><w:rPr><w:b/></w:rPr></w:style>
-      <w:style w:type="character" w:styleId="Em"><w:rPr><w:i/><w:b/><w:color w:val="112233"/></w:rPr></w:style>
+      <w:style w:type="character" w:styleId="Em"><w:rPr><w:i/><w:b/><w:color w:val="112233"/><w:rFonts w:cs="Not the Latin font"/></w:rPr></w:style>
     </w:styles>"#;
     let theme = br#"<a:theme xmlns:a="theme"><a:themeElements><a:fontScheme><a:minorFont><a:latin typeface="Arial"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
     let numbering = br#"<w:numbering xmlns:w="word">

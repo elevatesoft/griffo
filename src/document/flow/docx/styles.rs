@@ -219,9 +219,8 @@ impl<'a> Styles<'a> {
                     }
                 }
                 "rFonts" => {
-                    let font = ["asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"]
-                        .into_iter()
-                        .find_map(|k| {
+                    let themed = |keys: &[&str]| {
+                        keys.iter().find_map(|k| {
                             n.attr(k)
                                 .and_then(|v| {
                                     self.theme.get(match v {
@@ -232,16 +231,19 @@ impl<'a> Styles<'a> {
                                 })
                                 .cloned()
                         })
-                        .or_else(|| {
-                            ["ascii", "hAnsi", "eastAsia", "cs"]
-                                .into_iter()
-                                .find_map(|k| n.attr(k))
-                                .filter(|s| !s.is_empty() && s.len() <= 128)
-                                .map(Arc::from)
-                        });
-                    if font.is_some() {
-                        r.font = font;
-                    }
+                    };
+                    let named = |keys: &[&str]| {
+                        keys.iter()
+                            .find_map(|k| n.attr(k))
+                            .filter(|s| !s.is_empty() && s.len() <= 128)
+                            .map(Arc::from)
+                    };
+                    let font = themed(&["asciiTheme", "hAnsiTheme"])
+                        .or_else(|| named(&["ascii", "hAnsi"]))
+                        .or_else(|| r.font.clone())
+                        .or_else(|| themed(&["eastAsiaTheme", "cstheme"]))
+                        .or_else(|| named(&["eastAsia", "cs"]));
+                    r.font = font;
                 }
                 "vertAlign" => {
                     r.script = match n.value() {
