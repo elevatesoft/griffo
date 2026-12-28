@@ -42,7 +42,7 @@ audit() (
 policy() {
     cargo fmt --all -- --check
     local count
-    count="$(cargo tree --locked --target aarch64-apple-darwin -e normal,build \
+    count="$(cargo tree --color never --locked --all-features --target aarch64-apple-darwin -e normal,build \
         --prefix none --format '{p}' | tail -n +2 | sed 's/ (\*)$//' | sort -u | wc -l | tr -d ' ')"
     printf 'External macOS crates: %s / %s\n' "$count" "$MAX_EXTERNAL_CRATES"
     (( count <= MAX_EXTERNAL_CRATES )) || fail "External crate budget exceeded."
