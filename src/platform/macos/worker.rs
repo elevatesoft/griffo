@@ -92,21 +92,15 @@ pub(super) fn start() -> Sender<Request> {
                         })
                         .unwrap_or_default(),
                     ),
-                    Request::SaveInPlace(token, _) => {
-                        Response::SavedInPlace(token, Err(SaveError::Unsupported))
-                    }
                     Request::SaveCopy(token, path, keep) => Response::SavedCopy(
                         token,
-                        catch_unwind(AssertUnwindSafe(|| {
-                            if damaged {
-                                return Err(SaveError::Damaged);
-                            }
-                            document
-                                .as_ref()
-                                .ok_or(SaveError::Damaged)?
-                                .save_copy(&path, &keep)
-                        }))
-                        .unwrap_or(Err(SaveError::Damaged)),
+                        save(document.as_ref(), damaged, |pdf| {
+                            pdf.save_copy(&path, &keep)
+                        }),
+                    ),
+                    Request::SaveInPlace(token, keep) => Response::SavedInPlace(
+                        token,
+                        save(document.as_ref(), damaged, |pdf| pdf.save_in_place(&keep)),
                     ),
                 };
                 dispatch2::DispatchQueue::main().exec_async(move || super::receive(response));
@@ -118,4 +112,16 @@ pub(super) fn start() -> Sender<Request> {
 
 fn guarded<T>(work: impl FnOnce() -> Result<T, OpenError>) -> Result<T, OpenError> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(OpenError::Damaged))
+}
+
+fn save(
+    pdf: Option<&FixedPdf>,
+    damaged: bool,
+    write: impl FnOnce(&FixedPdf) -> Result<(), SaveError>,
+) -> Result<(), SaveError> {
+    if damaged {
+        return Err(SaveError::Damaged);
+    }
+    let pdf = pdf.ok_or(SaveError::Damaged)?;
+    catch_unwind(AssertUnwindSafe(|| write(pdf))).unwrap_or(Err(SaveError::Damaged))
 }

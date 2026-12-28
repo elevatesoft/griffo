@@ -41,9 +41,12 @@ operation does not change the open engine document. `SaveError` implements
 It rejects a changed source with `SaveError::SourceChanged`. On failure the
 worker continues using the open document; keep the pending edits and undo
 history. After success reopen the path to pick up the new source indices.
-Encrypted PDFs, signatures, embedded files, XFA, incremental revisions, truncated files, and
-documents with a known render failure cannot be saved this way. This is page
-deletion, not secure redaction of content also found on retained pages.
+Encrypted PDFs, signatures, embedded files, XFA, truncated files, and
+documents with a known render failure cannot be saved this way. Linearized
+and incrementally updated sources are eligible. Both save commands refuse a
+rewrite if retained pages, bookmarks, links, or form values change during
+readback. This is page deletion, not secure redaction of content also found
+on retained pages.
 
 For PDF page appearance, call the existing `Render` with `Theme::Dark` or
 `Theme::Light`. No search, selection or page geometry changes with theme.
