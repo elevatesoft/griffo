@@ -33,6 +33,47 @@ pub(crate) struct Glyph {
     pub separator: &'static str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutlineEntry {
+    pub title: String,
+    pub page: Option<usize>,
+    pub depth: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct SearchHit {
+    pub rects: Vec<PageRect>,
+}
+
+#[derive(Debug)]
+pub(crate) enum SaveError {
+    InvalidPages,
+    Unsupported,
+    Damaged,
+    Exists,
+    Io(io::Error),
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPages => f.write_str("A PDF copy must keep at least one page, in order."),
+            Self::Unsupported => f.write_str("This PDF can’t be edited safely."),
+            Self::Damaged => f.write_str("A readable PDF copy couldn’t be created."),
+            Self::Exists => f.write_str("A file already exists at that location."),
+            Self::Io(error) => write!(f, "The PDF copy couldn’t be written: {error}"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum OpenError {
     Password,

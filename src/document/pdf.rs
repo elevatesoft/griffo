@@ -1,5 +1,9 @@
 use std::{fs::File, io::Read, path::Path};
 
+#[cfg(target_os = "macos")]
+mod apple;
+mod search;
+
 use hayro::{
     PixmapSettings, RenderCache, RenderSettings,
     hayro_interpret::{
@@ -12,10 +16,12 @@ use hayro::{
     },
     hayro_syntax::{DecryptionError, LoadPdfError, Pdf},
     kurbo::{BezPath, Point, Rect, Shape},
-    vello_cpu::color::{AlphaColor, Srgb, palette::css::WHITE},
+    vello_cpu::color::palette::css::WHITE,
 };
 
-use super::{Glyph, OpenError, Page, Raster, Theme};
+use super::{Glyph, OpenError, Page, Raster, SearchHit, Theme};
+#[cfg(target_os = "macos")]
+use super::{OutlineEntry, SaveError};
 
 const FILE_LIMIT: u64 = 256 * 1024 * 1024;
 const PAGE_LIMIT: usize = 20_000;
@@ -26,6 +32,8 @@ const GLYPH_LIMIT: usize = 40_000;
 pub(crate) struct FixedPdf {
     pdf: Pdf,
     pages: Vec<Page>,
+    #[cfg(target_os = "macos")]
+    outline: std::cell::OnceCell<Vec<OutlineEntry>>,
 }
 
 impl FixedPdf {
@@ -77,7 +85,7 @@ impl FixedPdf {
         if pdf.pages().len() > PAGE_LIMIT {
             return Err(OpenError::TooLarge);
         }
-        let pages = pdf
+        let pages: Vec<Page> = pdf
             .pages()
             .iter()
             .enumerate()
@@ -97,11 +105,47 @@ impl FixedPdf {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { pdf, pages })
+        #[cfg(target_os = "macos")]
+        let outline = match password {
+            Some(password) => {
+                apple::outline(pdf.data().as_ref(), pages.len(), Some(password)).into()
+            }
+            None => Default::default(),
+        };
+        Ok(Self {
+            pdf,
+            pages,
+            #[cfg(target_os = "macos")]
+            outline,
+        })
     }
 
     pub fn pages(&self) -> &[Page] {
         &self.pages
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn outline(&self) -> &[OutlineEntry] {
+        self.outline
+            .get_or_init(|| apple::outline(self.pdf.data().as_ref(), self.pages.len(), None))
+    }
+
+    pub fn search_page(&self, index: usize, query: &str) -> Vec<SearchHit> {
+        if query.trim().is_empty() {
+            return Vec::new();
+        }
+        search::find(&self.glyphs(index), query)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn save_copy(&self, path: &Path, keep: &[usize]) -> Result<(), SaveError> {
+        if keep.is_empty()
+            || keep.last().is_some_and(|&page| page >= self.pages.len())
+            || keep.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(SaveError::InvalidPages);
+        }
+        apple::save_copy(self.pdf.data().as_ref(), self.pages.len(), path, keep)
     }
 
     pub fn render(
@@ -120,17 +164,21 @@ impl FixedPdf {
             &PixmapSettings {
                 x_scale,
                 y_scale,
-                bg_color: paper(theme),
+                bg_color: WHITE,
             },
         );
         let (width, height) = (usize::from(pixmap.width()), usize::from(pixmap.height()));
         if width == 0 || height == 0 {
             return Err(OpenError::Damaged);
         }
+        let mut rgba = pixmap.data_as_u8_slice().to_vec();
+        if theme == Theme::Dark {
+            darken(&mut rgba);
+        }
         Ok(Raster {
             width,
             height,
-            rgba: pixmap.data_as_u8_slice().to_vec(),
+            rgba,
         })
     }
 
@@ -178,9 +226,18 @@ pub(crate) fn raster_bytes(page: Page, width: u32) -> usize {
     (page.width as f32 * x) as usize * (page.height as f32 * y) as usize * 4
 }
 
-fn paper(theme: Theme) -> AlphaColor<Srgb> {
-    match theme {
-        Theme::Light | Theme::Dark => WHITE,
+fn darken(rgba: &mut [u8]) {
+    for [r, g, b, _] in rgba.as_chunks_mut::<4>().0 {
+        let low = u32::from((*r).min(*g).min(*b));
+        let high = u32::from((*r).max(*g).max(*b));
+        let mid_twice = 460 - ((low + high) * 204 + 127) / 255;
+        let span = high - low;
+        let new_span = span.min(mid_twice).min(510 - mid_twice);
+        let new_low = (mid_twice - new_span).div_ceil(2);
+        for component in [r, g, b] {
+            let offset = (u32::from(*component) - low) * new_span + span / 2;
+            *component = (new_low + offset.checked_div(span).unwrap_or(0)) as u8;
+        }
     }
 }
 
@@ -368,4 +425,37 @@ mod tests {
         };
         assert!(raster_scale(square, u32::MAX).powi(2) * 80. * 80. <= MAX_PIXELS);
     }
+
+    #[test]
+    fn dark_paper_keeps_dimensions_and_contrasts_with_ink() {
+        let doc = FixedPdf::from_bytes(sample(90), None).unwrap();
+        let light = doc.render(0, 300, Theme::Light).unwrap();
+        let dark = doc.render(0, 300, Theme::Dark).unwrap();
+        assert_eq!((light.width, light.height), (dark.width, dark.height));
+        assert_eq!(&light.rgba[..4], &[255; 4]);
+        assert_eq!(&dark.rgba[..4], &[26, 26, 26, 255]);
+        assert!(dark.rgba.as_chunks::<4>().0.contains(&[230, 230, 230, 255]));
+
+        let mut color = [180, 120, 60, 255];
+        darken(&mut color);
+        assert_eq!(color, [194, 134, 74, 255]);
+    }
+
+    #[test]
+    fn search_uses_the_same_rotated_coordinates_as_selection() {
+        let doc = FixedPdf::from_bytes(sample(270), None).unwrap();
+        let hits = doc.search_page(0, "  hELLO\t\n   GriFFo ");
+        assert_eq!(hits.len(), 1);
+        let glyphs = doc.glyphs(0);
+        let rects = &hits[0].rects;
+        assert_eq!(rects.len(), "HelloGriffo".len());
+        assert_eq!((rects[0].x, rects[0].y), (glyphs[0].x, glyphs[0].y));
+        for query in ["", " \n", "hello mystery"] {
+            assert!(doc.search_page(0, query).is_empty());
+        }
+        assert!(doc.search_page(1, "hello").is_empty());
+    }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod engine_tests;

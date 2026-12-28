@@ -19,6 +19,7 @@ when the document or find query changes. Request search one page at a time to
 leave room in the queue for renders. No matches (including a blank query or a
 page without a text layer) returns an empty vector. Search is case-insensitive
 and treats runs of whitespace as a single space.
+This uses the PDF’s text layer, not OCR.
 
 `OutlineEntry` contains `title: String`, `page: Option<usize>`, and
 `depth: usize` (zero at the root). Entries are in reading order. An entry can
@@ -34,6 +35,10 @@ order. The list must be nonempty, strictly increasing and in range. The
 destination must not exist; this includes the original document. The save
 operation does not change the open engine document. `SaveError` implements
 `Display`; present it without discarding the pending edits on failure.
+Encrypted PDFs, truncated files, and documents with a known render failure
+cannot be saved this way.
 
 For PDF page appearance, call the existing `Render` with `Theme::Dark` or
 `Theme::Light`. No search, selection or page geometry changes with theme.
+Dark mode remaps the flattened raster, so embedded photographs are not
+excluded from its lightness transform.

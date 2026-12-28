@@ -17,7 +17,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSSecureTextField", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSAttributedString", "NSGeometry", "NSNotification", "NSRange", "NSString", "NSURL", "NSValue",
+    "std", "NSArray", "NSAttributedString", "NSData", "NSGeometry", "NSNotification", "NSRange", "NSString", "NSURL", "NSValue",
 ] }
 
 [profile.release]

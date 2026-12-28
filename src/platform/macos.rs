@@ -264,6 +264,7 @@ impl App {
                     canvas.text(page, glyphs);
                 }
             }
+            Response::Outline(..) | Response::SearchPage(..) | Response::SavedCopy(..) => {}
         }
         self.ivars().reader.borrow_mut().working = false;
         self.pump();
