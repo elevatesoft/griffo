@@ -79,6 +79,8 @@ struct Reader {
     restore: Option<Restore>,
 }
 
+const PAGE_DELETION: bool = false;
+
 struct Save {
     path: PathBuf,
     copy: bool,
@@ -538,6 +540,9 @@ impl App {
     }
 
     fn delete_selected(&self) {
+        if !PAGE_DELETION {
+            return;
+        }
         let parts = self.parts();
         let (Some(canvas), Some(sidebar)) = (parts.canvas, parts.sidebar) else {
             return;
@@ -1371,11 +1376,15 @@ fn menus(app: &NSApplication, delegate: &App) {
     let file = add_menu("File");
     add(&file, "Open…", sel!(openDocument:), "o", true);
     add(&file, "Close", sel!(performClose:), "w", false);
-    add(&file, "Save", sel!(saveDocument:), "s", true);
-    add(&file, "Save As…", sel!(saveDocumentAs:), "S", true);
+    if PAGE_DELETION {
+        add(&file, "Save", sel!(saveDocument:), "s", true);
+        add(&file, "Save As…", sel!(saveDocumentAs:), "S", true);
+    }
     let edit = add_menu("Edit");
-    add(&edit, "Undo Delete Pages", sel!(undoDeletion:), "z", true);
-    separator(&edit);
+    if PAGE_DELETION {
+        add(&edit, "Undo Delete Pages", sel!(undoDeletion:), "z", true);
+        separator(&edit);
+    }
     add(&edit, "Cut", sel!(cut:), "x", false);
     add(&edit, "Copy", sel!(copy:), "c", false);
     add(&edit, "Paste", sel!(paste:), "v", false);

@@ -9,6 +9,6 @@ sh scripts/bundle-macos.sh
 open -a "$PWD/target/bundle/Griffo.app" /path/to/document.pdf
 ```
 
-Griffo changes a PDF only when you save it. Open a PDF with Command–O, through Finder, or by dropping it on the window. Use Command–Plus, Command–Minus, and Command–0 to zoom, and Command–C to copy selected text. Scanned pages without a text layer render normally but have no selectable text. Dark appearance adapts PDF paper and ink while preserving ordinary embedded photographs.
+Griffo never changes the PDFs it opens. Open a PDF with Command–O, through Finder, or by dropping it on the window. Use Command–Plus, Command–Minus, and Command–0 to zoom, and Command–C to copy selected text. Scanned pages without a text layer render normally but have no selectable text. Dark appearance adapts PDF paper and ink while preserving ordinary embedded photographs.
 
-The sidebar button (Option–Command–S) shows page thumbnails and the PDF's contents. Select pages and press Delete to remove them, then Command–S to save the open file or Shift–Command–S to save a new one. Command–F finds text, the moon or sun switches between light and dark, and Command–comma opens settings for appearance, accent and select colors.
+The sidebar button (Option–Command–S) shows page thumbnails and the PDF's contents. Command–F finds text, the moon or sun switches between light and dark, and Command–comma opens settings for appearance, accent and select colors.
