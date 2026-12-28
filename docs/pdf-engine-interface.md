@@ -13,6 +13,7 @@ The worker adds these request/response pairs:
 | `Outline(u64)` | `Outline(u64, Vec<OutlineEntry>)` |
 | `SearchPage(u64, usize, String)` | `SearchPage(u64, usize, Vec<SearchHit>)` |
 | `SaveCopy(u64, PathBuf, Vec<usize>)` | `SavedCopy(u64, Result<(), SaveError>)` |
+| `SaveInPlace(u64, Vec<usize>)` | `SavedInPlace(u64, Result<(), SaveError>)` |
 
 The worker echoes the request token (`u64`). Invalidate outstanding tokens
 when the document or find query changes. Request search one page at a time to
@@ -36,6 +37,10 @@ order. The list must be nonempty, strictly increasing and in range. The
 destination must not exist; this includes the original document. The save
 operation does not change the open engine document. `SaveError` implements
 `Display`; present it without discarding the pending edits on failure.
+`SaveInPlace` takes the same kept indices and replaces only the opened file.
+It rejects a changed source with `SaveError::SourceChanged`. On failure the
+worker continues using the open document; keep the pending edits and undo
+history. After success reopen the path to pick up the new source indices.
 Encrypted PDFs, signatures, embedded files, XFA, incremental revisions, truncated files, and
 documents with a known render failure cannot be saved this way. This is page
 deletion, not secure redaction of content also found on retained pages.
