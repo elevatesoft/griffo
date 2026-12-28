@@ -15,6 +15,8 @@ Griffo never changes the PDFs it opens. Open a PDF with Command–O, through Fin
 
 The sidebar button (Option–Command–S) shows page thumbnails and the PDF's contents. Command–F finds text, the moon or sun switches between light and dark, and Command–comma opens settings for appearance, accent and select colors.
 
+DOCX, RTF, Markdown, and plain text open read-only in a continuous column. Documents with headings show a Contents sidebar instead of page thumbnails; the sidebar stays out of the way when there are no headings. Find, appearance, and select color work in all four formats.
+
 ## Continuous integration
 
 Run `bash scripts/ci.sh` on an Apple silicon Mac in a logged-in desktop session with Xcode Command Line Tools, Python 3, and Rust (the version in [`rust-toolchain.toml`](rust-toolchain.toml)). The optional `policy`, `checks`, and `bundle` arguments reproduce individual CI steps.

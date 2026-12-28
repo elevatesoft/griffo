@@ -39,7 +39,7 @@ use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL,
 
 use crate::{
     colors::Appearance,
-    document::flow::{Block, FlowDoc},
+    document::flow::{Block, FlowDoc, Format},
     document::{OpenError, Page, Theme},
     edits::Edits,
     view::flow::FlowView,
@@ -73,6 +73,7 @@ struct Reader {
     flow: Option<FlowView>,
     flow_tail: Option<std::vec::IntoIter<Block>>,
     flow_tail_scheduled: bool,
+    headings_shown: usize,
     pending: Option<(PathBuf, Option<String>)>,
     opening: Option<PathBuf>,
     flow_preview: bool,
@@ -121,6 +122,7 @@ struct Problem {
 
 struct Parts {
     canvas: Option<Retained<Canvas>>,
+    flow: Option<FlowView>,
     strip: Option<Retained<TitleStrip>>,
     sidebar: Option<Retained<Sidebar>>,
 }
@@ -201,11 +203,16 @@ define_class!(
                 let title = if s.opened.is_some() { "Hide Sidebar" } else { "Show Sidebar" };
                 item.setTitle(&NSString::from_str(title));
                 s.sidebar.is_some()
-            } else if [sel!(saveDocumentAs:), sel!(beginFind:), sel!(findNext:), sel!(findPrevious:), sel!(zoomIn:), sel!(zoomOut:), sel!(resetZoom:)]
+            } else if [sel!(beginFind:), sel!(findNext:), sel!(findPrevious:)]
+                .into_iter()
+                .any(|find| action == Some(find))
+            {
+                s.sidebar.is_some() || s.flow.is_some()
+            } else if [sel!(saveDocumentAs:), sel!(zoomIn:), sel!(zoomOut:), sel!(resetZoom:)]
                 .into_iter()
                 .any(|reading| action == Some(reading))
             {
-                s.sidebar.is_some()
+                s.flow.is_none() && s.sidebar.is_some()
             } else {
                 true
             }
@@ -415,7 +422,10 @@ fn choose_content(row: usize) {
 }
 fn go_to(slot: usize) {
     with_app(|app| {
-        if let Some(canvas) = app.parts().canvas {
+        let parts = app.parts();
+        if let Some(flow) = parts.flow {
+            flow.reveal(slot);
+        } else if let Some(canvas) = parts.canvas {
             canvas.go_to(slot, 0.0);
         }
     });
@@ -429,6 +439,9 @@ fn set_appearance(appearance: Appearance) {
 }
 fn prefs_changed() {
     with_app(|app| {
+        if let Some(flow) = app.parts().flow {
+            flow.set_prefs(prefs::get());
+        }
         let root = app.ivars().reader.borrow().root.clone();
         if let Some(root) = root {
             redraw(&root);
@@ -496,6 +509,7 @@ impl App {
         let s = self.ivars().reader.borrow();
         Parts {
             canvas: s.canvas.clone(),
+            flow: s.flow.clone(),
             strip: s.strip.clone(),
             sidebar: s.sidebar.clone(),
         }
@@ -532,8 +546,7 @@ impl App {
         if let Some(canvas) = parts.canvas {
             canvas.resize(scroll.bounds().size);
         }
-        let flow = self.ivars().reader.borrow().flow.clone();
-        if let Some(flow) = flow {
+        if let Some(flow) = parts.flow {
             flow.resize(scroll.contentSize());
         }
         self.follow();
@@ -584,6 +597,36 @@ impl App {
 
     fn follow(&self) {
         let parts = self.parts();
+        if let Some(flow) = parts.flow {
+            if let Some(strip) = parts.strip {
+                strip.set_status(flow.find_status());
+            }
+            let count = flow.heading_count();
+            if let Some(sidebar) = parts.sidebar {
+                let changed = {
+                    let mut s = self.ivars().reader.borrow_mut();
+                    if s.opened.is_none() {
+                        return;
+                    }
+                    std::mem::replace(&mut s.headings_shown, count) != count
+                };
+                let current = flow.current_heading();
+                if changed {
+                    let docx = self
+                        .ivars()
+                        .reader
+                        .borrow()
+                        .path
+                        .as_deref()
+                        .and_then(Format::for_path)
+                        .is_some_and(|format| matches!(format, Format::Docx));
+                    sidebar.set_headings(flow.outline(), current, docx);
+                } else {
+                    sidebar.set_heading(current);
+                }
+            }
+            return;
+        }
         let (Some(canvas), Some(strip), Some(sidebar)) = (parts.canvas, parts.strip, parts.sidebar)
         else {
             return;
@@ -594,6 +637,22 @@ impl App {
             .unwrap_or_else(|| format!("{} of {}", current + 1, canvas.page_indices().len()));
         strip.set_status(status);
         sidebar.set_current(current);
+    }
+
+    fn enable_flow_sidebar(&self, flow: &FlowView) {
+        let parts = self.parts();
+        if parts.sidebar.is_some() || flow.heading_count() == 0 {
+            return;
+        }
+        let (root, strip) = (self.ivars().reader.borrow().root.clone(), parts.strip);
+        if let (Some(root), Some(strip)) = (root, strip) {
+            let height = (root.bounds().size.height - STRIP).max(0.0);
+            let sidebar = Sidebar::new(self.mtm(), self, Vec::new(), height, true);
+            sidebar.setHidden(true);
+            root.addSubview(&sidebar);
+            self.ivars().reader.borrow_mut().sidebar = Some(sidebar);
+            strip.enable_sidebar(self);
+        }
     }
 
     fn delete_selected(&self) {
@@ -803,7 +862,10 @@ impl App {
 
     fn show_find(&self) {
         let parts = self.parts();
-        let (Some(strip), Some(_)) = (parts.strip, parts.sidebar) else {
+        let Some(strip) = parts
+            .strip
+            .filter(|_| parts.sidebar.is_some() || parts.flow.is_some())
+        else {
             return;
         };
         let existing = strip.ivars().field.borrow().clone();
@@ -822,12 +884,18 @@ impl App {
     }
 
     fn find(&self, query: String) {
+        let parts = self.parts();
+        if let Some(flow) = parts.flow {
+            flow.start_find(Some(&query));
+            self.follow();
+            return;
+        }
         let token = {
             let mut s = self.ivars().reader.borrow_mut();
             s.token += 1;
             s.token
         };
-        if let Some(canvas) = self.parts().canvas {
+        if let Some(canvas) = parts.canvas {
             canvas.start_find(token, Some(query));
         }
         self.follow();
@@ -835,7 +903,18 @@ impl App {
     }
 
     fn step_find(&self, forward: bool) {
-        if let Some(canvas) = self.parts().canvas {
+        let parts = self.parts();
+        if let Some(flow) = parts.flow {
+            if parts
+                .strip
+                .is_some_and(|strip| strip.ivars().field.borrow().is_some())
+            {
+                flow.step_find(forward);
+                self.follow();
+            } else {
+                self.show_find();
+            }
+        } else if let Some(canvas) = parts.canvas {
             if canvas.query().is_none() {
                 self.show_find();
             } else {
@@ -847,11 +926,18 @@ impl App {
 
     fn end_find(&self) {
         let parts = self.parts();
-        if let (Some(canvas), Some(strip)) = (parts.canvas, parts.strip) {
+        if let Some(strip) = parts.strip {
             strip.set_field(None);
-            canvas.start_find(0, None);
-            if let Some(window) = canvas.window() {
-                window.makeFirstResponder(Some(&canvas));
+            if let Some(flow) = parts.flow {
+                flow.start_find(None);
+                if let Some(window) = flow.text().window() {
+                    window.makeFirstResponder(Some(flow.text()));
+                }
+            } else if let Some(canvas) = parts.canvas {
+                canvas.start_find(0, None);
+                if let Some(window) = canvas.window() {
+                    window.makeFirstResponder(Some(&canvas));
+                }
             }
             self.follow();
         }
@@ -1122,6 +1208,8 @@ impl App {
                 blocks,
                 width: None,
             });
+            self.enable_flow_sidebar(&flow);
+            self.follow();
         }
         if more {
             schedule_flow_tail();
@@ -1238,12 +1326,12 @@ impl App {
         scroll.setAllowsMagnification(fixed);
         scroll.setMinMagnification(0.5);
         scroll.setMaxMagnification(4.0);
-        let sidebar = fixed.then(|| Sidebar::new(mtm, self, pages.clone(), body.height));
+        let sidebar = fixed.then(|| Sidebar::new(mtm, self, pages.clone(), body.height, false));
         if let Some(sidebar) = &sidebar {
             sidebar.setHidden(true);
             root.addSubview(sidebar);
         }
-        let flow = flow.map(|doc| FlowView::new(mtm, &scroll, doc, open));
+        let flow = flow.map(|doc| FlowView::new(mtm, &scroll, doc, open, prefs::get()));
         let canvas = flow.is_none().then(|| {
             let canvas = Canvas::new(mtm, body, pages);
             scroll.setDocumentView(Some(&canvas));
@@ -1285,6 +1373,7 @@ impl App {
             s.scroll = Some(scroll.clone());
             s.canvas = canvas.clone();
             s.flow = flow.clone();
+            s.headings_shown = 0;
             s.strip = Some(strip);
             s.sidebar = sidebar;
             s.opened = None;
@@ -1320,6 +1409,8 @@ impl App {
         }
         if let Some(flow) = &flow {
             flow.resize(scroll.contentSize());
+            self.enable_flow_sidebar(flow);
+            flow.watch_scroll(scrolled);
         }
         if let Some(first) = &first_page
             && let Ok(response) = first.try_recv()

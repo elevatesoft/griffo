@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, Ref, RefCell},
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::PathBuf,
 };
@@ -8,12 +8,13 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
     rc::{Retained, autoreleasepool},
     runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
+    sel,
 };
 use objc2_app_kit::{
     NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSAttachmentAttributeName, NSAutoresizingMaskOptions, NSBackgroundColorAttributeName,
-    NSBaselineOffsetAttributeName, NSColor, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
-    NSFont, NSFontAttributeName, NSFontFeatureSelectorIdentifierKey,
+    NSBaselineOffsetAttributeName, NSBezierPath, NSColor, NSDragOperation, NSDraggingDestination,
+    NSDraggingInfo, NSFont, NSFontAttributeName, NSFontFeatureSelectorIdentifierKey,
     NSFontFeatureSettingsAttribute, NSFontFeatureTypeIdentifierKey, NSFontManager, NSFontTraitMask,
     NSForegroundColorAttributeName, NSImage, NSKernAttributeName, NSLayoutManager,
     NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSPasteboard,
@@ -21,15 +22,19 @@ use objc2_app_kit::{
     NSTextAttachment, NSTextAttachmentCell, NSTextBlock, NSTextBlockDimension, NSTextBlockLayer,
     NSTextBlockValueType, NSTextContainer, NSTextStorage, NSTextTab, NSTextTable, NSTextTableBlock,
     NSTextTableLayoutAlgorithm, NSTextView, NSToolTipAttributeName, NSUnderlineStyleAttributeName,
+    NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSArray, NSData, NSDictionary, NSMutableAttributedString, NSNumber, NSPoint, NSRange, NSRect,
-    NSSize, NSString, NSURL, ns_string,
+    NSArray, NSData, NSDictionary, NSIntersectsRect, NSMutableAttributedString, NSNotification,
+    NSNotificationCenter, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSStringCompareOptions, NSURL, ns_string,
 };
 
+use crate::colors::{Prefs, Rgb, ink as paper_ink, paper};
 use crate::document::flow::{
     Alignment, Block, FlowDoc, Image, Inline, Link, Paragraph, RunStyle, Table, TableWidth,
 };
+use crate::document::{OutlineEntry, Theme};
 
 const SCALE: f64 = 4.0 / 3.0;
 const MAX_HEIGHT: f64 = 100_000_000.0;
@@ -42,17 +47,28 @@ pub(crate) struct FlowView {
     width: f64,
 }
 
-#[allow(dead_code)]
-pub(crate) struct Heading {
-    pub title: String,
-    pub level: u8,
-    pub offset: usize,
+struct Heading {
+    title: String,
+    level: u8,
+    offset: usize,
+}
+
+struct Find {
+    query: Retained<NSString>,
+    hits: Vec<NSRange>,
+    current: usize,
 }
 
 struct TextState {
     storage: Retained<NSTextStorage>,
+    manager: Retained<NSLayoutManager>,
     content: RefCell<TextContent>,
     dark: Cell<Option<bool>>,
+    prefs: Cell<Prefs>,
+    find: RefCell<Option<Find>>,
+    pinned: Cell<Option<(usize, f64)>>,
+    revealing: Cell<bool>,
+    scrolled: Cell<Option<fn()>>,
     open: fn(PathBuf),
 }
 
@@ -130,6 +146,20 @@ define_class!(
         fn appearance_changed(&self) {
             unsafe { let _: () = objc2::msg_send![super(self), viewDidChangeEffectiveAppearance]; }
             self.refresh_colors();
+        }
+
+        #[unsafe(method(clipDidScroll:))]
+        fn clip_changed(&self, _: &NSNotification) {
+            if !self.ivars().revealing.get()
+                && let Some(scrolled) = self.ivars().scrolled.get() {
+                scrolled();
+            }
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            unsafe { let _: () = objc2::msg_send![super(self), drawRect: dirty]; }
+            self.outline_match(dirty);
         }
     }
 );
@@ -212,7 +242,115 @@ impl ReaderText {
         }
         let state = self.ivars();
         state.content.borrow().paint.apply(&state.storage, dark);
+        self.refresh_marks();
     }
+
+    fn theme(&self) -> Theme {
+        if self.ivars().dark.get() == Some(true) {
+            Theme::Dark
+        } else {
+            Theme::Light
+        }
+    }
+
+    fn refresh_marks(&self) {
+        let state = self.ivars();
+        let marks = state.prefs.get().marks(self.theme());
+        let selection = mark_attributes(marks.select, marks.select_ink);
+        unsafe { self.setSelectedTextAttributes(&selection) };
+        if let Some(find) = state.find.borrow().as_ref() {
+            self.mark_matches(find, 0);
+        }
+    }
+
+    fn mark_matches(&self, find: &Find, from: usize) {
+        let state = self.ivars();
+        let theme = self.theme();
+        let marks = state.prefs.get().marks(theme);
+        let inactive = mark_attributes(marks.select, marks.select_ink);
+        let active = mark_attributes(marks.accent, paper(theme));
+        for (i, &range) in find.hits.iter().enumerate().skip(from) {
+            let attrs = if i == find.current {
+                &active
+            } else {
+                &inactive
+            };
+            unsafe {
+                state
+                    .manager
+                    .addTemporaryAttributes_forCharacterRange(attrs, range)
+            };
+        }
+        self.setNeedsDisplayInRect(self.visibleRect());
+    }
+
+    fn outline_match(&self, dirty: NSRect) {
+        let state = self.ivars();
+        let theme = self.theme();
+        if !state.prefs.get().marks(theme).outline_current {
+            return;
+        }
+        let Some(range) = state
+            .find
+            .borrow()
+            .as_ref()
+            .and_then(|find| find.hits.get(find.current).copied())
+        else {
+            return;
+        };
+        let Some(container) = (unsafe { self.textContainer() }) else {
+            return;
+        };
+        let manager = &state.manager;
+        let glyphs = unsafe {
+            manager.glyphRangeForCharacterRange_actualCharacterRange(range, std::ptr::null_mut())
+        };
+        let origin = self.textContainerOrigin();
+        let mut at = glyphs.location;
+        color(paper_ink(theme)).setStroke();
+        while at < end(glyphs) {
+            let mut line = NSRange::new(0, 0);
+            unsafe { manager.lineFragmentRectForGlyphAtIndex_effectiveRange(at, &mut line) };
+            let stop = end(line).min(end(glyphs));
+            if stop <= at {
+                break;
+            }
+            let mut rect = manager
+                .boundingRectForGlyphRange_inTextContainer(NSRange::new(at, stop - at), &container);
+            rect.origin.x += origin.x;
+            rect.origin.y += origin.y;
+            if NSIntersectsRect(rect, dirty) {
+                let path = NSBezierPath::bezierPathWithRect(rect);
+                path.setLineWidth(2.0);
+                path.stroke();
+            }
+            at = stop;
+        }
+    }
+}
+
+fn color(Rgb(r, g, b): Rgb) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        f64::from(r) / 255.0,
+        f64::from(g) / 255.0,
+        f64::from(b) / 255.0,
+        1.0,
+    )
+}
+
+fn mark_attributes(
+    background: Rgb,
+    foreground: Rgb,
+) -> Retained<NSDictionary<NSString, AnyObject>> {
+    NSDictionary::from_slices(
+        &unsafe {
+            [
+                NSBackgroundColorAttributeName,
+                NSForegroundColorAttributeName,
+            ]
+        },
+        &[&*color(background), &*color(foreground)],
+    )
 }
 
 fn end(range: NSRange) -> usize {
@@ -247,6 +385,43 @@ impl Paint {
     }
 }
 
+impl Find {
+    fn extend(&mut self, text: &NSString) {
+        let mut offset = self.hits.last().copied().map_or(0, end);
+        let length = text.length();
+        while offset < length {
+            let hit = text.rangeOfString_options_range(
+                &self.query,
+                NSStringCompareOptions::CaseInsensitiveSearch,
+                NSRange::new(offset, length - offset),
+            );
+            if hit.location >= length || hit.length == 0 {
+                break;
+            }
+            self.hits.push(hit);
+            offset = end(hit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_keeps_utf16_ranges_and_extends_across_an_append() {
+        let mut find = Find {
+            query: NSString::from_str("café"),
+            hits: Vec::new(),
+            current: 0,
+        };
+        find.extend(&NSString::from_str("📄 CAFÉ caf"));
+        assert_eq!(find.hits, vec![NSRange::new(3, 4)]);
+        find.extend(&NSString::from_str("📄 CAFÉ cafe\u{301}"));
+        assert_eq!(find.hits, vec![NSRange::new(3, 4), NSRange::new(8, 5)]);
+    }
+}
+
 impl FlowView {
     pub(crate) fn preferred_width(doc: &FlowDoc) -> f64 {
         column_width(doc) + 184.0
@@ -257,6 +432,7 @@ impl FlowView {
         scroll: &NSScrollView,
         doc: FlowDoc,
         open: fn(PathBuf),
+        prefs: Prefs,
     ) -> Self {
         let size = scroll.contentSize();
         let width = column_width(&doc);
@@ -276,8 +452,14 @@ impl FlowView {
             objc2::msg_send![
                 super(mtm.alloc::<ReaderText>().set_ivars(TextState {
                     storage,
+                    manager,
                     content: RefCell::new(content),
                     dark: Cell::new(None),
+                    prefs: Cell::new(prefs),
+                    find: RefCell::new(None),
+                    pinned: Cell::new(None),
+                    revealing: Cell::new(false),
+                    scrolled: Cell::new(None),
                     open,
                 })),
                 initWithFrame: NSRect::new(NSPoint::ZERO, size),
@@ -358,6 +540,11 @@ impl FlowView {
             clip.scrollToPoint(origin);
             scroll.reflectScrolledClipView(&clip);
         }
+        if let Some(find) = state.find.borrow_mut().as_mut() {
+            let count = find.hits.len();
+            find.extend(&state.storage.string());
+            self.text.mark_matches(find, count);
+        }
     }
 
     pub(crate) fn resize(&self, viewport: NSSize) {
@@ -372,17 +559,204 @@ impl FlowView {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn headings(&self) -> Ref<'_, [Heading]> {
-        Ref::map(self.text.ivars().content.borrow(), |content| {
-            content.headings.as_slice()
-        })
+    pub(crate) fn heading_count(&self) -> usize {
+        self.text.ivars().content.borrow().headings.len()
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn outline(&self) -> Vec<OutlineEntry> {
+        let mut levels = Vec::new();
+        self.text
+            .ivars()
+            .content
+            .borrow()
+            .headings
+            .iter()
+            .enumerate()
+            .map(|(index, heading)| {
+                while levels.last().is_some_and(|&level| level >= heading.level) {
+                    levels.pop();
+                }
+                let depth = levels.len();
+                levels.push(heading.level);
+                OutlineEntry {
+                    title: heading.title.clone(),
+                    depth,
+                    page: Some(index),
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn watch_scroll(&self, scrolled: fn()) {
+        self.text.ivars().scrolled.set(Some(scrolled));
+        if let Some(scroll) = self.text.enclosingScrollView() {
+            let clip = scroll.contentView();
+            unsafe {
+                NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                    &self.text,
+                    sel!(clipDidScroll:),
+                    Some(NSViewBoundsDidChangeNotification),
+                    Some(&clip),
+                );
+            }
+            clip.setPostsBoundsChangedNotifications(true);
+        }
+    }
+
+    fn visible_offset(&self) -> usize {
+        let origin = self.text.textContainerOrigin();
+        let y = self.text.visibleRect().origin.y - origin.y + 24.0;
+        if y <= 0.0 {
+            return 0;
+        }
+        unsafe {
+            self.text
+                .ivars()
+                .manager
+                .characterIndexForPoint_inTextContainer_fractionOfDistanceBetweenInsertionPoints(
+                    NSPoint::new(0.0, y),
+                    &self.container,
+                    std::ptr::null_mut(),
+                )
+        }
+    }
+
+    pub(crate) fn current_heading(&self) -> Option<usize> {
+        let state = self.text.ivars();
+        if let Some((index, y)) = state.pinned.get() {
+            if self
+                .text
+                .enclosingScrollView()
+                .is_some_and(|scroll| (scroll.contentView().bounds().origin.y - y).abs() < 1.0)
+            {
+                return Some(index);
+            }
+            state.pinned.set(None);
+        }
+        let offset = self.visible_offset();
+        state
+            .content
+            .borrow()
+            .headings
+            .partition_point(|heading| heading.offset <= offset)
+            .checked_sub(1)
+    }
+
     pub(crate) fn reveal(&self, heading: usize) {
-        if let Some(h) = self.headings().get(heading) {
-            self.text.scrollRangeToVisible(NSRange::new(h.offset, 0));
+        let state = self.text.ivars();
+        let offset = state
+            .content
+            .borrow()
+            .headings
+            .get(heading)
+            .map(|h| h.offset);
+        let (Some(offset), Some(scroll)) = (offset, self.text.enclosingScrollView()) else {
+            return;
+        };
+        let glyphs = unsafe {
+            state
+                .manager
+                .glyphRangeForCharacterRange_actualCharacterRange(
+                    NSRange::new(offset, 1),
+                    std::ptr::null_mut(),
+                )
+        };
+        let line = state
+            .manager
+            .boundingRectForGlyphRange_inTextContainer(glyphs, &self.container);
+        let clip = scroll.contentView();
+        let mut bounds = clip.bounds();
+        bounds.origin.y = self.text.textContainerOrigin().y + line.origin.y - 20.0;
+        let target = clip.constrainBoundsRect(bounds).origin;
+        state.revealing.set(true);
+        clip.scrollToPoint(target);
+        scroll.reflectScrolledClipView(&clip);
+        state.pinned.set(Some((heading, clip.bounds().origin.y)));
+        state.revealing.set(false);
+    }
+
+    pub(crate) fn start_find(&self, query: Option<&str>) {
+        let state = self.text.ivars();
+        if let Some(old) = state.find.borrow_mut().take() {
+            let keys = unsafe {
+                [
+                    NSBackgroundColorAttributeName,
+                    NSForegroundColorAttributeName,
+                ]
+            };
+            for range in old.hits {
+                for key in keys {
+                    state
+                        .manager
+                        .removeTemporaryAttribute_forCharacterRange(key, range);
+                }
+            }
+        }
+        if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
+            let mut find = Find {
+                query: NSString::from_str(query),
+                hits: Vec::new(),
+                current: 0,
+            };
+            find.extend(&state.storage.string());
+            if !find.hits.is_empty() {
+                let offset = self.visible_offset();
+                find.current =
+                    find.hits.partition_point(|hit| end(*hit) <= offset) % find.hits.len();
+            }
+            let active = find.hits.get(find.current).copied();
+            self.text.mark_matches(&find, 0);
+            *state.find.borrow_mut() = Some(find);
+            if let Some(range) = active {
+                self.text.scrollRangeToVisible(range);
+            }
+        }
+        self.text.setNeedsDisplayInRect(self.text.visibleRect());
+    }
+
+    pub(crate) fn step_find(&self, forward: bool) {
+        let state = self.text.ivars();
+        let range = {
+            let mut active = state.find.borrow_mut();
+            let Some(find) = active.as_mut().filter(|find| !find.hits.is_empty()) else {
+                return;
+            };
+            let old = find.current;
+            let n = find.hits.len();
+            find.current = if forward {
+                (old + 1) % n
+            } else {
+                (old + n - 1) % n
+            };
+            let theme = self.text.theme();
+            let marks = state.prefs.get().marks(theme);
+            unsafe {
+                state.manager.addTemporaryAttributes_forCharacterRange(
+                    &mark_attributes(marks.select, marks.select_ink),
+                    find.hits[old],
+                );
+                state.manager.addTemporaryAttributes_forCharacterRange(
+                    &mark_attributes(marks.accent, paper(theme)),
+                    find.hits[find.current],
+                );
+            }
+            find.hits[find.current]
+        };
+        self.text.setNeedsDisplayInRect(self.text.visibleRect());
+        self.text.scrollRangeToVisible(range);
+    }
+
+    pub(crate) fn find_status(&self) -> String {
+        match self.text.ivars().find.borrow().as_ref() {
+            None => String::new(),
+            Some(find) if find.hits.is_empty() => "Not found".into(),
+            Some(find) => format!("{} of {}", find.current + 1, find.hits.len()),
+        }
+    }
+
+    pub(crate) fn set_prefs(&self, prefs: Prefs) {
+        if self.text.ivars().prefs.replace(prefs) != prefs {
+            self.text.refresh_marks();
         }
     }
 
