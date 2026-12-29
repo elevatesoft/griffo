@@ -136,6 +136,10 @@ cargo run -- /path/to/document.pdf
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers the checks to run before a pull request, including the caps on app size and dependencies that keep Griffo small.
 
+## License
+
+Griffo is licensed under the [MIT License](LICENSE). The libraries it uses keep their own licenses.
+
 ---
 
 <p align="center"><sub>Pictured: <a href="https://homotopytypetheory.org/book/">Homotopy Type Theory</a>, <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>, and NIST Special Publication 800-53A.</sub></p>

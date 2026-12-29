@@ -2,6 +2,8 @@
 
 Report problems in [Issues](https://github.com/elevatesoft/griffo/issues). Include your macOS version, the Griffo version, what you did and what happened. Issues are public, so don't attach private documents.
 
+Contributions are licensed under the same [MIT License](LICENSE) as Griffo.
+
 ## Checks
 
 Run the checks before you open a pull request:
