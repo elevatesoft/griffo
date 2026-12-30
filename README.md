@@ -15,7 +15,6 @@
 <p align="center">
   <a href="#get-griffo"><img src="https://img.shields.io/badge/macOS-14%2B-1f242e?logo=apple&amp;logoColor=white" alt="macOS 14 or later"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Felevatesoft%2Fgriffo%2Fmain%2Frust-toolchain.toml&amp;query=%24.toolchain.channel&amp;label=Rust&amp;logo=rust&amp;logoColor=white&amp;color=d25d47" alt="Rust version"></a>
-  <a href="https://github.com/elevatesoft/griffo/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/elevatesoft/griffo/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
 </p>
 
 <p align="center">
@@ -74,7 +73,7 @@ Griffo has no analytics and no update checks, and it contains no code for sendin
 
 Griffo requires a Mac with Apple silicon and macOS 14 Sonoma or later.
 
-Download `Griffo-1.0.0-macos-arm64.zip` from [GitHub Releases](https://github.com/elevatesoft/griffo/releases). Unzip it and move `Griffo.app` to Applications.
+Download [`Griffo-1.0.0-macos-arm64.zip`](https://github.com/elevatesoft/griffo/releases/download/v1.0.0/Griffo-1.0.0-macos-arm64.zip). Unzip it and move `Griffo.app` to Applications.
 
 ### First open
 
