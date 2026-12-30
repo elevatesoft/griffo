@@ -1,0 +1,61 @@
+.griffo .scene {
+    color: #000;
+    background: #fff;
+    font-size: 14px;
+    line-height: 20px;
+}
+
+.griffo .scene.dark {
+    color: #e6e6e6;
+    background: #1a1a1a;
+}
+
+.griffo .strip menubutton > button,
+.griffo .strip .theme,
+.griffo .strip .caption,
+.griffo .open {
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    box-shadow: none;
+    background: transparent;
+    color: inherit;
+}
+
+.griffo:not(.plasma) .strip menubutton { font-weight: bold; }
+.griffo .strip menubutton > button { min-height: 28px; }
+.griffo .strip .theme { min-width: 24px; min-height: 24px; }
+.griffo .strip .caption { min-width: 24px; min-height: 24px; border-radius: 50%; }
+.griffo.plasma .strip .caption { min-width: 18px; min-height: 18px; }
+.griffo.plasma .strip .caption image { -gtk-icon-size: 12px; }
+.griffo.gnome .strip .caption { background: #ebebeb; }
+.griffo.gnome .dark .strip .caption { background: #333; }
+.griffo.gnome .strip .caption:hover { background: #d4d4d4; }
+.griffo.gnome .dark .strip .caption:hover { background: #4f4f4f; }
+.griffo.plasma .strip .caption.close:hover { background: #da4453; color: #fff; }
+.griffo .open { font-weight: 600; }
+
+.griffo .scene button:focus-visible,
+.griffo .scene checkbutton:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: -2px;
+    border-radius: 6px;
+}
+
+.griffo.plasma .scene button:focus-visible { border-radius: 4px; }
+.griffo .scene popover > contents { background: #fff; color: #000; border-radius: 15px; }
+.griffo .scene.dark popover > contents { background: #1a1a1a; color: #e6e6e6; }
+.griffo.plasma .scene popover > contents { border-radius: 5px; }
+.griffo .scene popover modelbutton { min-width: 262px; min-height: 32px; padding: 0; }
+.griffo.plasma .scene popover modelbutton { min-height: 28px; }
+.griffo .scene popover modelbutton:hover { background: #ebebeb; }
+.griffo .scene.dark popover modelbutton:hover { background: #333; }
+
+.griffo .preferences { padding: 16px 24px; }
+.griffo .preferences checkbutton { color: #6b6b6b; }
+.griffo .preferences.dark checkbutton { color: #9a9a9a; }
+.griffo .preferences checkbutton:checked { color: #000; font-weight: 600; }
+.griffo .preferences.dark checkbutton:checked { color: #e6e6e6; }
+.griffo .preferences checkbutton radio { min-width: 0; min-height: 0; opacity: 0; }
