@@ -4,7 +4,7 @@ mod edits;
 mod find;
 mod fonts;
 mod outline;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod platform;
 #[cfg(target_os = "macos")]
 mod view;
@@ -14,7 +14,12 @@ fn main() {
     platform::macos::run();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    platform::linux::run()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() {
     eprintln!("Griffo requires macOS.");
 }

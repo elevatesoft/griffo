@@ -31,6 +31,16 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSGeometry", "NSNotification", "NSObjCRuntime", "NSRange", "NSRunLoop", "NSString", "NSURL", "NSUserDefaults", "NSValue",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+cairo-sys-rs = "=0.21.5"
+gdk4-sys = { version = "=0.10.3", features = ["v4_14"] }
+gio-sys = "=0.21.5"
+glib-sys = "=0.21.5"
+gobject-sys = "=0.21.5"
+gsk4-sys = "=0.10.3"
+gtk4-sys = { version = "=0.10.3", features = ["v4_14"] }
+pango-sys = "=0.21.5"
+
 [patch.crates-io]
 hayro-syntax = { path = "vendor/hayro-syntax" }
 

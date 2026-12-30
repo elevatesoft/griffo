@@ -1,0 +1,857 @@
+mod chrome;
+mod dialogs;
+mod portal;
+mod prefs;
+mod reveal;
+
+use std::{
+    cell::{Cell, RefCell},
+    ffi::{CStr, c_ulong, c_void},
+    process::ExitCode,
+    ptr,
+};
+
+use gdk4_sys as gdk;
+use gio_sys as gio;
+use gtk4_sys as gtk;
+
+use chrome::{Button, Desktop};
+use prefs::{Appearance, Prefs};
+
+macro_rules! connect {
+    ($object:expr, $signal:expr, $callback:path, $data:expr) => {{
+        gobject_sys::g_signal_connect_data(
+            $object.cast(),
+            $signal.as_ptr(),
+            Some(std::mem::transmute::<*const (), unsafe extern "C" fn()>(
+                $callback as *const (),
+            )),
+            $data.cast(),
+            None,
+            0,
+        )
+    }};
+}
+use connect;
+
+struct Frame {
+    node: *mut gsk4_sys::GskRenderNode,
+    width: i32,
+    height: i32,
+    scale: f64,
+    center: (f64, f64),
+    paper: f64,
+    start: i64,
+    radius: f64,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        unsafe { gsk4_sys::gsk_render_node_unref(self.node) }
+    }
+}
+
+struct Shell {
+    window: *mut gtk::GtkWindow,
+    scene: *mut gtk::GtkWidget,
+    cover: *mut gtk::GtkWidget,
+    snapshot: *mut gdk::GdkPaintable,
+    desktop: Desktop,
+    settings: *mut gtk::GtkSettings,
+    settings_signals: Cell<[c_ulong; 3]>,
+    portal: Cell<*mut gio::GDBusProxy>,
+    portal_signal: Cell<c_ulong>,
+    portal_scheme_seen: Cell<bool>,
+    system_dark: Cell<Option<bool>>,
+    start: *mut gtk::GtkWidget,
+    end: *mut gtk::GtkWidget,
+    theme: *mut gtk::GtkWidget,
+    menu: *mut gtk::GtkWidget,
+    title: *mut gtk::GtkLabel,
+    message: *mut gtk::GtkLabel,
+    picked: Cell<*mut gio::GFile>,
+    preferences: Cell<*mut gtk::GtkWindow>,
+    opening: Cell<bool>,
+    prefs: Cell<Prefs>,
+    dark: Cell<bool>,
+    reveal: RefCell<Option<Frame>>,
+    tick: Cell<u32>,
+    hide_title: Cell<u32>,
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        unsafe {
+            for signal in self.settings_signals.get() {
+                if signal != 0 {
+                    gobject_sys::g_signal_handler_disconnect(self.settings.cast(), signal);
+                }
+            }
+            if self.hide_title.get() != 0 {
+                glib_sys::g_source_remove(self.hide_title.get());
+            }
+            gobject_sys::g_object_unref(self.snapshot.cast());
+            gobject_sys::g_clear_object(self.picked.as_ptr().cast());
+            portal::disconnect(self);
+        }
+    }
+}
+
+pub(crate) fn run() -> ExitCode {
+    unsafe {
+        let app = gtk::gtk_application_new(
+            c"com.elevatesoft.Griffo".as_ptr(),
+            gio::G_APPLICATION_FLAGS_NONE,
+        );
+        connect!(app, c"activate", activate, ptr::null_mut::<c_void>());
+        let status = gio::g_application_run(app.cast(), 0, ptr::null_mut());
+        gobject_sys::g_object_unref(app.cast());
+        if status == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
+    }
+}
+
+unsafe extern "C" fn drop_shell(data: *mut c_void) {
+    unsafe { drop(Box::from_raw(data.cast::<Shell>())) }
+}
+
+unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
+    unsafe {
+        let active = gtk::gtk_application_get_active_window(app);
+        if !active.is_null() {
+            gtk::gtk_window_present(active);
+            return;
+        }
+
+        let desktop = Desktop::detect();
+        let window = gtk::gtk_application_window_new(app);
+        let settings = gtk::gtk_widget_get_settings(window);
+        gtk::gtk_window_set_title(window.cast(), c"Griffo".as_ptr());
+        gtk::gtk_window_set_default_size(window.cast(), 480, 621 + desktop.strip());
+        css(window, c"griffo");
+        css(
+            window,
+            match desktop {
+                Desktop::Gnome => c"gnome",
+                Desktop::Plasma => c"plasma",
+                Desktop::Server => c"server",
+            },
+        );
+        let provider = gtk::gtk_css_provider_new();
+        gtk::gtk_css_provider_load_from_data(
+            provider,
+            include_str!("shell.css").as_ptr().cast(),
+            include_str!("shell.css").len() as isize,
+        );
+        gtk::gtk_style_context_add_provider_for_display(
+            gtk::gtk_widget_get_display(window),
+            provider.cast(),
+            gtk::GTK_STYLE_PROVIDER_PRIORITY_APPLICATION as u32,
+        );
+        gobject_sys::g_object_unref(provider.cast());
+        if desktop != Desktop::Server {
+            let titlebar = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
+            gtk::gtk_widget_set_visible(titlebar, 0);
+            gtk::gtk_window_set_titlebar(window.cast(), titlebar);
+        }
+
+        let overlay = gtk::gtk_overlay_new();
+        let scene = gtk::gtk_box_new(gtk::GTK_ORIENTATION_VERTICAL, 0);
+        css(scene, c"scene");
+        gtk::gtk_overlay_set_child(overlay.cast(), scene);
+        gtk::gtk_window_set_child(window.cast(), overlay);
+        let cover = gtk::gtk_drawing_area_new();
+        gtk::gtk_widget_set_can_target(cover, 0);
+        gtk::gtk_widget_set_focusable(cover, 0);
+        gtk::gtk_accessible_update_state(
+            cover.cast(),
+            gtk::GTK_ACCESSIBLE_STATE_HIDDEN,
+            1_i32,
+            -1_i32,
+        );
+        gtk::gtk_widget_set_visible(cover, 0);
+        gtk::gtk_overlay_add_overlay(overlay.cast(), cover);
+        gtk::gtk_overlay_set_clip_overlay(overlay.cast(), cover, 0);
+
+        let strip = gtk::gtk_center_box_new();
+        css(strip, c"strip");
+        gtk::gtk_widget_set_size_request(strip, -1, desktop.strip());
+        if desktop == Desktop::Server {
+            gtk::gtk_box_append(scene.cast(), strip);
+        } else {
+            let handle = gtk::gtk_window_handle_new();
+            gtk::gtk_window_handle_set_child(handle.cast(), strip);
+            gtk::gtk_box_append(scene.cast(), handle);
+        }
+        let start = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
+        let end = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk::gtk_widget_set_halign(end, gtk::GTK_ALIGN_END);
+        gtk::gtk_center_box_set_start_widget(strip.cast(), start);
+        gtk::gtk_center_box_set_end_widget(strip.cast(), end);
+        let theme = gtk::gtk_button_new();
+        css(theme, c"theme");
+        gtk::gtk_actionable_set_action_name(theme.cast(), c"win.theme".as_ptr());
+
+        let menu = gtk::gtk_menu_button_new();
+        let title_box = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 4);
+        let title = gtk::gtk_label_new(c"Griffo".as_ptr());
+        gtk::gtk_label_set_ellipsize(title.cast(), pango_sys::PANGO_ELLIPSIZE_MIDDLE);
+        gtk::gtk_label_set_max_width_chars(title.cast(), 44);
+        gtk::gtk_box_append(title_box.cast(), title);
+        gtk::gtk_box_append(
+            title_box.cast(),
+            gtk::gtk_image_new_from_icon_name(c"pan-down-symbolic".as_ptr()),
+        );
+        gtk::gtk_menu_button_set_child(menu.cast(), title_box);
+        gtk::gtk_menu_button_set_has_frame(menu.cast(), 0);
+        gtk::gtk_center_box_set_center_widget(strip.cast(), menu);
+        gtk::gtk_widget_set_opacity(menu, 0.0);
+        gtk::gtk_widget_set_can_target(menu, 0);
+
+        let body = gtk::gtk_box_new(gtk::GTK_ORIENTATION_VERTICAL, 4);
+        gtk::gtk_widget_set_vexpand(body, 1);
+        gtk::gtk_widget_set_margin_start(body, 56);
+        gtk::gtk_widget_set_margin_end(body, 56);
+        gtk::gtk_widget_set_margin_top(body, 56);
+        gtk::gtk_box_append(scene.cast(), body);
+        let open = gtk::gtk_button_new_with_label(c"Open a document".as_ptr());
+        css(open, c"open");
+        gtk::gtk_widget_set_halign(open, gtk::GTK_ALIGN_START);
+        gtk::gtk_actionable_set_action_name(open.cast(), c"win.open".as_ptr());
+        gtk::gtk_box_append(body.cast(), open);
+        let message = gtk::gtk_label_new(ptr::null());
+        gtk::gtk_label_set_xalign(message.cast(), 0.0);
+        gtk::gtk_label_set_wrap(message.cast(), 1);
+        gtk::gtk_box_append(body.cast(), message);
+        let snapshot = gtk::gtk_widget_paintable_new(scene);
+
+        let shell = Box::into_raw(Box::new(Shell {
+            window: window.cast(),
+            scene,
+            cover,
+            snapshot: snapshot.cast(),
+            desktop,
+            settings,
+            settings_signals: Cell::default(),
+            portal: Cell::new(ptr::null_mut()),
+            portal_signal: Cell::new(0),
+            portal_scheme_seen: Cell::new(false),
+            system_dark: Cell::new(None),
+            start,
+            end,
+            theme,
+            menu,
+            title: title.cast(),
+            message: message.cast(),
+            picked: Cell::new(ptr::null_mut()),
+            preferences: Cell::new(ptr::null_mut()),
+            opening: Cell::new(false),
+            prefs: Cell::new(Prefs::load()),
+            dark: Cell::new(false),
+            reveal: RefCell::new(None),
+            tick: Cell::new(0),
+            hide_title: Cell::new(0),
+        }));
+        gobject_sys::g_object_set_data_full(
+            window.cast(),
+            c"griffo-shell".as_ptr(),
+            shell.cast(),
+            Some(drop_shell),
+        );
+
+        let actions = [
+            (c"open", Some(c"<Control>o")),
+            (c"show-folder", None),
+            (c"commands", Some(c"F10")),
+            (c"preferences", Some(c"<Control>comma")),
+            (c"close", Some(c"<Control>w")),
+            (c"minimize", None),
+            (c"maximize", None),
+            (c"theme", None),
+            (c"save", None),
+            (c"save-as", None),
+            (c"print", None),
+            (c"find", None),
+            (c"zoom", None),
+        ];
+        for (name, accelerator) in actions {
+            let action = gio::g_simple_action_new(name.as_ptr(), ptr::null());
+            gio::g_simple_action_set_enabled(
+                action,
+                i32::from(!matches!(
+                    name.to_bytes(),
+                    b"show-folder" | b"save" | b"save-as" | b"print" | b"find" | b"zoom"
+                )),
+            );
+            connect!(action, c"activate", action_activated, shell);
+            gio::g_action_map_add_action(window.cast(), action.cast());
+            gobject_sys::g_object_unref(action.cast());
+            if let Some(key) = accelerator {
+                let name =
+                    std::ffi::CString::new(format!("win.{}", name.to_string_lossy())).unwrap();
+                gtk::gtk_application_set_accels_for_action(
+                    app,
+                    name.as_ptr(),
+                    [key.as_ptr(), ptr::null()].as_ptr(),
+                );
+            }
+        }
+        let commands = gio::g_menu_new();
+        for items in [
+            &[
+                (c"Open…", c"win.open"),
+                (c"Save", c"win.save"),
+                (c"Save As…", c"win.save-as"),
+                (c"Print…", c"win.print"),
+                (c"Show in Folder", c"win.show-folder"),
+            ][..],
+            &[(c"Find…", c"win.find"), (c"Zoom", c"win.zoom")][..],
+            &[(c"Preferences", c"win.preferences")][..],
+        ] {
+            let section = gio::g_menu_new();
+            for (label, action) in items {
+                gio::g_menu_append(section, label.as_ptr(), action.as_ptr());
+            }
+            gio::g_menu_append_section(commands, ptr::null(), section.cast());
+            gobject_sys::g_object_unref(section.cast());
+        }
+        let popup = gtk::gtk_popover_menu_new_from_model(commands.cast());
+        gtk::gtk_popover_set_has_arrow(popup.cast(), 0);
+        gtk::gtk_menu_button_set_popover(menu.cast(), popup.cast());
+        connect!(popup, c"closed", popup_closed, shell);
+        connect!(overlay, c"get-child-position", cover_position, shell);
+        connect!(window, c"notify::focus-widget", focus_changed, shell);
+        connect!(window, c"unrealize", unrealized, shell);
+        gobject_sys::g_object_unref(commands.cast());
+        let motion = gtk::gtk_event_controller_motion_new();
+        gtk::gtk_event_controller_set_propagation_phase(motion, gtk::GTK_PHASE_CAPTURE);
+        connect!(motion, c"motion", moved, shell);
+        gtk::gtk_widget_add_controller(scene, motion);
+        let right_click = gtk::gtk_gesture_click_new();
+        gtk::gtk_gesture_single_set_button(right_click.cast(), 3);
+        connect!(right_click, c"released", context_menu, shell);
+        gtk::gtk_widget_add_controller(body, right_click.cast());
+        gtk::gtk_drawing_area_set_draw_func(cover.cast(), Some(draw_cover), shell.cast(), None);
+
+        (*shell).settings_signals.set([
+            connect!(
+                settings,
+                c"notify::gtk-decoration-layout",
+                decoration_changed,
+                shell
+            ),
+            connect!(settings, c"notify::gtk-theme-name", system_changed, shell),
+            connect!(
+                settings,
+                c"notify::gtk-enable-animations",
+                system_changed,
+                shell
+            ),
+        ]);
+        (*shell).rebuild_buttons();
+        (*shell).apply_theme((*shell).want_dark(), false);
+        gtk::gtk_window_present(window.cast());
+        portal::watch(&*shell);
+    }
+}
+
+unsafe fn css(widget: *mut gtk::GtkWidget, class: &CStr) {
+    unsafe { gtk::gtk_widget_add_css_class(widget, class.as_ptr()) }
+}
+
+unsafe fn label(widget: *mut gtk::GtkWidget, name: &CStr) {
+    unsafe {
+        gtk::gtk_accessible_update_property(
+            widget.cast(),
+            gtk::GTK_ACCESSIBLE_PROPERTY_LABEL,
+            name.as_ptr(),
+            -1_i32,
+        )
+    }
+}
+
+unsafe fn string_property(object: *mut gobject_sys::GObject, name: &CStr) -> Option<String> {
+    unsafe {
+        let mut raw: *mut std::ffi::c_char = ptr::null_mut();
+        gobject_sys::g_object_get(
+            object,
+            name.as_ptr(),
+            &mut raw,
+            ptr::null::<std::ffi::c_char>(),
+        );
+        let value = (!raw.is_null()).then(|| CStr::from_ptr(raw).to_string_lossy().into_owned());
+        glib_sys::g_free(raw.cast());
+        value
+    }
+}
+
+impl Shell {
+    unsafe fn rebuild_buttons(&self) {
+        unsafe {
+            gobject_sys::g_object_ref(self.theme.cast());
+            for group in [self.start, self.end] {
+                loop {
+                    let child = gtk::gtk_widget_get_first_child(group);
+                    if child.is_null() {
+                        break;
+                    }
+                    gtk::gtk_box_remove(group.cast(), child);
+                }
+            }
+            let (left, right) = if self.desktop == Desktop::Server {
+                (vec![], vec![])
+            } else {
+                let fallback = if self.desktop == Desktop::Gnome {
+                    ":close"
+                } else {
+                    ":minimize,maximize,close"
+                };
+                let layout = string_property(self.settings.cast(), c"gtk-decoration-layout");
+                chrome::button_order(layout.as_deref().unwrap_or(fallback))
+            };
+            let has_left = !left.is_empty();
+            let space = if self.desktop == Desktop::Gnome {
+                37
+            } else {
+                24
+            };
+            let left_width = 44 + left.len() as i32 * space;
+            let right_width = 12 + right.len() as i32 * space;
+            for (group, buttons) in [(self.start, left), (self.end, right)] {
+                gtk::gtk_box_set_spacing(
+                    group.cast(),
+                    if self.desktop == Desktop::Gnome {
+                        13
+                    } else {
+                        6
+                    },
+                );
+                for button in buttons {
+                    let (icon, action, title) = match button {
+                        Button::Close => (c"window-close-symbolic", c"win.close", c"Close"),
+                        Button::Minimize => {
+                            (c"window-minimize-symbolic", c"win.minimize", c"Minimize")
+                        }
+                        Button::Maximize => (
+                            c"window-maximize-symbolic",
+                            c"win.maximize",
+                            c"Maximize or restore",
+                        ),
+                    };
+                    let widget = gtk::gtk_button_new_from_icon_name(icon.as_ptr());
+                    gtk::gtk_actionable_set_action_name(widget.cast(), action.as_ptr());
+                    css(widget, c"caption");
+                    if button == Button::Close {
+                        css(widget, c"close");
+                    }
+                    label(widget, title);
+                    gtk::gtk_widget_set_valign(widget, gtk::GTK_ALIGN_CENTER);
+                    gtk::gtk_box_append(group.cast(), widget);
+                }
+            }
+            let start_margin = if has_left { 12 } else { 16 };
+            let end_margin = if self.desktop == Desktop::Gnome {
+                12
+            } else {
+                5
+            };
+            gtk::gtk_widget_set_margin_start(self.start, start_margin);
+            gtk::gtk_widget_set_margin_end(self.end, end_margin);
+            gtk::gtk_widget_set_halign(self.start, gtk::GTK_ALIGN_START);
+            gtk::gtk_widget_set_margin_start(self.theme, if has_left { 11 } else { 0 });
+            gtk::gtk_widget_set_valign(self.theme, gtk::GTK_ALIGN_CENTER);
+            gtk::gtk_box_append(self.start.cast(), self.theme);
+            gobject_sys::g_object_unref(self.theme.cast());
+            let flank = left_width.max(right_width);
+            gtk::gtk_widget_set_size_request(self.start, flank - start_margin, -1);
+            gtk::gtk_widget_set_size_request(self.end, flank - end_margin, -1);
+        }
+    }
+
+    unsafe fn want_dark(&self) -> bool {
+        match self.prefs.get().appearance {
+            Appearance::Light => false,
+            Appearance::Dark => true,
+            Appearance::System => unsafe {
+                self.system_dark.get().unwrap_or_else(|| {
+                    string_property(self.settings.cast(), c"gtk-theme-name")
+                        .is_some_and(|name| name.to_ascii_lowercase().contains("dark"))
+                })
+            },
+        }
+    }
+
+    unsafe fn reduced(&self) -> bool {
+        let mut enabled = 1_i32;
+        unsafe {
+            gobject_sys::g_object_get(
+                self.settings.cast(),
+                c"gtk-enable-animations".as_ptr(),
+                &mut enabled,
+                ptr::null::<std::ffi::c_char>(),
+            );
+        }
+        self.prefs.get().reduce_motion || enabled == 0
+    }
+
+    unsafe fn set_prefs(&self, value: Prefs, animate: bool) {
+        self.prefs.set(value);
+        if let Err(error) = value.save() {
+            eprintln!("Griffo could not save Preferences: {error}");
+        }
+        unsafe {
+            self.apply_theme(self.want_dark(), animate);
+            dialogs::sync_preferences(self);
+        }
+    }
+
+    unsafe fn apply_theme(&self, dark: bool, animate: bool) {
+        unsafe {
+            if self.reduced() {
+                self.finish_reveal();
+            }
+            let changed = self.dark.replace(dark) != dark;
+            if changed {
+                let interrupted = self.reveal.borrow().is_some();
+                self.finish_reveal();
+                if animate && !interrupted && !self.reduced() {
+                    self.begin_reveal(!dark);
+                }
+            }
+            gtk::gtk_widget_set_css_classes(
+                self.scene,
+                [
+                    c"scene".as_ptr(),
+                    if dark { c"dark" } else { c"light" }.as_ptr(),
+                    ptr::null(),
+                ]
+                .as_ptr()
+                .cast_mut(),
+            );
+            let (icon, name) = if dark {
+                (c"weather-clear-symbolic", c"Switch to light")
+            } else {
+                (c"weather-clear-night-symbolic", c"Switch to dark")
+            };
+            gtk::gtk_button_set_icon_name(self.theme.cast(), icon.as_ptr());
+            label(self.theme, name);
+        }
+    }
+
+    unsafe fn scale(&self) -> f64 {
+        unsafe {
+            let surface = gtk::gtk_native_get_surface(self.window.cast());
+            if surface.is_null() {
+                1.0
+            } else {
+                gdk::gdk_surface_get_scale(surface)
+            }
+        }
+    }
+
+    unsafe fn begin_reveal(&self, old_dark: bool) {
+        unsafe {
+            let width = gtk::gtk_widget_get_width(self.scene);
+            let height = gtk::gtk_widget_get_height(self.scene);
+            let clock = gtk::gtk_widget_get_frame_clock(self.scene);
+            if width <= 0 || height <= 0 || clock.is_null() {
+                return;
+            }
+            let snapshot = gtk::gtk_snapshot_new();
+            gdk::gdk_paintable_snapshot(
+                self.snapshot,
+                snapshot.cast(),
+                width.into(),
+                height.into(),
+            );
+            let node = gtk::gtk_snapshot_free_to_node(snapshot);
+            if node.is_null() {
+                return;
+            }
+            let (mut x, mut y) = (0.0, 0.0);
+            if gtk::gtk_widget_translate_coordinates(
+                self.theme,
+                self.scene,
+                f64::from(gtk::gtk_widget_get_width(self.theme)) / 2.0,
+                f64::from(gtk::gtk_widget_get_height(self.theme)) / 2.0,
+                &mut x,
+                &mut y,
+            ) == 0
+            {
+                gsk4_sys::gsk_render_node_unref(node);
+                return;
+            }
+            self.reveal.replace(Some(Frame {
+                node,
+                width,
+                height,
+                scale: self.scale(),
+                center: (x, y),
+                paper: if old_dark { 26.0 / 255.0 } else { 1.0 },
+                start: gdk::gdk_frame_clock_get_frame_time(clock),
+                radius: 0.0,
+            }));
+            gtk::gtk_widget_set_visible(self.cover, 1);
+            self.tick.set(gtk::gtk_widget_add_tick_callback(
+                self.scene,
+                Some(tick),
+                std::ptr::from_ref(self).cast_mut().cast(),
+                None,
+            ));
+        }
+    }
+
+    unsafe fn finish_reveal(&self) {
+        unsafe {
+            if self.tick.get() != 0 {
+                gtk::gtk_widget_remove_tick_callback(self.scene, self.tick.replace(0));
+            }
+            if self.reveal.replace(None).is_some() {
+                gtk::gtk_widget_set_visible(self.cover, 0);
+            }
+        }
+    }
+
+    unsafe fn show_title(&self) {
+        unsafe {
+            gtk::gtk_widget_set_opacity(self.menu, 1.0);
+            gtk::gtk_widget_set_can_target(self.menu, 1);
+            if self.hide_title.get() != 0 {
+                glib_sys::g_source_remove(self.hide_title.replace(0));
+            }
+            self.hide_title.set(glib_sys::g_timeout_add(
+                1500,
+                Some(hide_title),
+                std::ptr::from_ref(self).cast_mut().cast(),
+            ));
+        }
+    }
+}
+
+unsafe extern "C" fn decoration_changed(
+    _: *mut gtk::GtkSettings,
+    _: *mut gobject_sys::GParamSpec,
+    data: *mut c_void,
+) {
+    unsafe { (&*data.cast::<Shell>()).rebuild_buttons() }
+}
+
+unsafe extern "C" fn system_changed(
+    _: *mut gtk::GtkSettings,
+    _: *mut gobject_sys::GParamSpec,
+    data: *mut c_void,
+) {
+    let shell = unsafe { &*data.cast::<Shell>() };
+    unsafe {
+        shell.apply_theme(shell.want_dark(), false);
+        dialogs::sync_preferences(shell);
+    }
+}
+
+unsafe extern "C" fn unrealized(_: *mut gtk::GtkWidget, data: *mut c_void) {
+    let shell = unsafe { &*data.cast::<Shell>() };
+    unsafe {
+        shell.finish_reveal();
+        if shell.hide_title.get() != 0 {
+            glib_sys::g_source_remove(shell.hide_title.replace(0));
+        }
+        for signal in shell.settings_signals.replace([0; 3]) {
+            if signal != 0 {
+                gobject_sys::g_signal_handler_disconnect(shell.settings.cast(), signal);
+            }
+        }
+        portal::disconnect(shell);
+    }
+}
+
+unsafe extern "C" fn action_activated(
+    action: *mut gio::GSimpleAction,
+    _: *mut glib_sys::GVariant,
+    data: *mut c_void,
+) {
+    let shell = unsafe { &*data.cast::<Shell>() };
+    unsafe {
+        match CStr::from_ptr(gio::g_action_get_name(action.cast())).to_bytes() {
+            b"open" => dialogs::open(shell),
+            b"show-folder" => dialogs::show_folder(shell),
+            b"preferences" => dialogs::preferences(shell),
+            b"commands" => {
+                shell.show_title();
+                gtk::gtk_menu_button_popup(shell.menu.cast());
+            }
+            b"close" => gtk::gtk_window_close(shell.window),
+            b"minimize" => gtk::gtk_window_minimize(shell.window),
+            b"maximize" => {
+                if gtk::gtk_window_is_maximized(shell.window) != 0 {
+                    gtk::gtk_window_unmaximize(shell.window);
+                } else {
+                    gtk::gtk_window_maximize(shell.window);
+                }
+            }
+            b"theme" => shell.set_prefs(
+                Prefs {
+                    appearance: if shell.dark.get() {
+                        Appearance::Light
+                    } else {
+                        Appearance::Dark
+                    },
+                    ..shell.prefs.get()
+                },
+                true,
+            ),
+            _ => {}
+        }
+    }
+}
+
+unsafe extern "C" fn tick(
+    _: *mut gtk::GtkWidget,
+    clock: *mut gdk::GdkFrameClock,
+    data: *mut c_void,
+) -> i32 {
+    let shell = unsafe { &*data.cast::<Shell>() };
+    unsafe {
+        let mut reveal = shell.reveal.borrow_mut();
+        let Some(frame) = reveal.as_mut() else {
+            shell.tick.set(0);
+            return 0;
+        };
+        let elapsed =
+            (gdk::gdk_frame_clock_get_frame_time(clock) - frame.start) as f64 / 1_000_000.0;
+        if elapsed >= reveal::DURATION
+            || frame.width != gtk::gtk_widget_get_width(shell.scene)
+            || frame.height != gtk::gtk_widget_get_height(shell.scene)
+            || frame.scale != shell.scale()
+            || shell.reduced()
+        {
+            reveal.take();
+            shell.tick.set(0);
+            gtk::gtk_widget_set_visible(shell.cover, 0);
+            return 0;
+        }
+        frame.radius = reveal::progress(elapsed)
+            * reveal::radius(frame.width, frame.height, frame.center.0, frame.center.1);
+        gtk::gtk_widget_queue_draw(shell.cover);
+        1
+    }
+}
+
+unsafe extern "C" fn draw_cover(
+    _: *mut gtk::GtkDrawingArea,
+    cr: *mut cairo_sys::cairo_t,
+    width: i32,
+    height: i32,
+    data: *mut c_void,
+) {
+    let shell = unsafe { &*data.cast::<Shell>() };
+    let reveal = shell.reveal.borrow();
+    if let Some(frame) = reveal.as_ref() {
+        let pad = reveal::OVERDRAW;
+        let (width, height) = (width - 2 * pad, height - 2 * pad);
+        let radius = if width == frame.width
+            && height == frame.height
+            && unsafe { shell.scale() } == frame.scale
+        {
+            frame.radius
+        } else {
+            0.0
+        };
+        unsafe {
+            cairo_sys::cairo_save(cr);
+            cairo_sys::cairo_translate(cr, f64::from(pad), f64::from(pad));
+            reveal::cover(
+                cr,
+                width,
+                height,
+                (frame.center.0, frame.center.1, radius),
+                frame.paper,
+                || gsk4_sys::gsk_render_node_draw(frame.node, cr),
+            );
+            cairo_sys::cairo_restore(cr);
+        }
+    }
+}
+
+unsafe extern "C" fn cover_position(
+    overlay: *mut gtk::GtkOverlay,
+    widget: *mut gtk::GtkWidget,
+    allocation: *mut gtk::GtkAllocation,
+    data: *mut c_void,
+) -> i32 {
+    unsafe {
+        if widget != (*data.cast::<Shell>()).cover {
+            return 0;
+        }
+        let pad = reveal::OVERDRAW;
+        *allocation = gtk::GtkAllocation {
+            x: -pad,
+            y: -pad,
+            width: gtk::gtk_widget_get_width(overlay.cast()) + 2 * pad,
+            height: gtk::gtk_widget_get_height(overlay.cast()) + 2 * pad,
+        };
+        1
+    }
+}
+
+unsafe extern "C" fn moved(
+    _: *mut gtk::GtkEventControllerMotion,
+    _: f64,
+    _: f64,
+    data: *mut c_void,
+) {
+    unsafe { (&*data.cast::<Shell>()).show_title() }
+}
+
+unsafe extern "C" fn context_menu(
+    _: *mut gtk::GtkGestureClick,
+    _: i32,
+    _: f64,
+    _: f64,
+    data: *mut c_void,
+) {
+    let shell = unsafe { &*data.cast::<Shell>() };
+    unsafe {
+        shell.show_title();
+        gtk::gtk_menu_button_popup(shell.menu.cast());
+    }
+}
+
+unsafe extern "C" fn popup_closed(_: *mut gtk::GtkPopover, data: *mut c_void) {
+    unsafe { (&*data.cast::<Shell>()).show_title() }
+}
+
+unsafe extern "C" fn focus_changed(
+    _: *mut gtk::GtkWindow,
+    _: *mut gobject_sys::GParamSpec,
+    data: *mut c_void,
+) {
+    let shell = unsafe { &*data.cast::<Shell>() };
+    unsafe {
+        let focus = gtk::gtk_window_get_focus(shell.window);
+        if !focus.is_null()
+            && (focus == shell.menu || gtk::gtk_widget_is_ancestor(focus, shell.menu) != 0)
+        {
+            shell.show_title();
+        }
+    }
+}
+
+unsafe extern "C" fn hide_title(data: *mut c_void) -> i32 {
+    let shell = unsafe { &*data.cast::<Shell>() };
+    shell.hide_title.set(0);
+    unsafe {
+        let popup = gtk::gtk_menu_button_get_popover(shell.menu.cast());
+        let focus = gtk::gtk_window_get_focus(shell.window);
+        if gtk::gtk_widget_get_visible(popup.cast()) == 0
+            && (focus.is_null()
+                || (focus != shell.menu && gtk::gtk_widget_is_ancestor(focus, shell.menu) == 0))
+        {
+            gtk::gtk_widget_set_can_target(shell.menu, 0);
+            gtk::gtk_widget_set_opacity(shell.menu, 0.0);
+        }
+    }
+    0
+}
