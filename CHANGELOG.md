@@ -1,0 +1,28 @@
+# Changelog
+
+Changes in each public release of Griffo.
+
+## [1.0.0] - 2026-12-30
+
+The first release, for Macs with Apple silicon and macOS 14 or later.
+
+### Read
+- PDF, Word (`.docx`), RTF, Markdown and plain text files open in the same window.
+- The sun and moon switch turns the page itself dark, not only the window.
+- Page margins can trim the empty space around a PDF's text without changing the file.
+
+### Find your place
+- The sidebar shows PDF pages as thumbnails, or the document's headings.
+- Find marks matches as you type and counts them.
+- Selected text can be copied into other apps.
+
+### Delete PDF pages
+- Pages can be deleted from the sidebar, with Undo until you save.
+- Save writes to the same file, and Save As keeps the original when you choose a different file.
+- Signed, password-protected and some interactive PDFs are left unchanged.
+
+### Settings
+- Appearance, Reduce motion, Page margins, accent and selection colors, and the interface font.
+- About shows the version and the licenses of the libraries Griffo uses.
+
+[1.0.0]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.0
