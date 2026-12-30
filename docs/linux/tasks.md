@@ -1,6 +1,8 @@
 # Linux implementation sequence
 
-Use an x86_64 Ubuntu 24.04 Codex Cloud environment, select branch `griffo/linux`, and set Custom Setup to `bash scripts/setup-linux-codex.sh`. Setup needs network for Ubuntu, pinned Rust and the locked registry graph. Agent steps are offline. If an environment cache predates a changed lockfile, re-run that setup as the maintenance script or reset the cache. Setup/agent must use the same persists-across-phases home and Cargo cache. Do not use `cargo update`, optional network fetches or new crates in the offline phase. If a dependency genuinely changes, update the lock in an authorized network-enabled setup and re-prove the offline checks. No Linux desktop or Capy/Paper access is needed for the steps below.
+Use an x86_64 Ubuntu 24.04 Codex Cloud environment; select branch `griffo/linux-handoff` **once the shared reader is included**, and set Custom Setup to `bash docs/linux/setup-codex.sh`. Setup needs network for Ubuntu, pinned Rust and the locked registry graph. Agent steps are offline. If an environment cache predates a changed lockfile, re-run that setup as the maintenance script or reset the cache. Setup and agent phases must share the same persistent home and Cargo cache. Do not use `cargo update`, optional network fetches or new crates in the offline phase. If a dependency genuinely changes, update the lock in an authorized network-enabled setup and re-prove the offline checks. No Linux desktop or external design tool access is needed for the steps below.
+
+The app-only branch is `griffo/linux`. The handoff branch contains the same shell plus development references; **never merge it into `griffo/linux` or `main`**. Keep deliverable source changes separate from handoff-only files and test captures.
 
 ## 1. Establish the baseline
 
@@ -14,11 +16,11 @@ cargo check --locked --target "$target"
 cargo test --locked --target "$target"
 ```
 
-Keep the pin in `rust-toolchain.toml`. Use `route.md` and count the actual locked graph. The starter is a native window, not the reader. Record any baseline warnings separately from warnings in new code. The repository's `scripts/ci.sh` contains Mac-only app checks and is not the Linux test runner.
+Keep the pin in `rust-toolchain.toml`. Use `route.md` and count the actual locked graph. The starting shell has a native window, menu, Open and Show in Folder, basic appearance and motion settings, GTK label shaping, and a theme reveal. A file selection does not render a document until the reader is wired. Save, edit and print/find/zoom actions are not implemented in this shell. It was cross-type-checked on macOS without GTK library probing; native linking, Linux unit test execution, desktop behavior and visual fidelity are not yet verified. Record baseline shared-module warnings separately from warnings in new code. The repository's `scripts/ci.sh` contains Mac-only app checks and is not the Linux test runner.
 
 ## 2. Native shell, input and headless smoke
 
-Build the GTK title strip, document canvas, keyboard focus/shortcuts, close, drag/resize and headless smoke. Use desktop button settings, correct default desktop flavor and server-decoration fallback; expose UI controls as actual accessible widgets/actions. Build with:
+Verify the GTK shell and finish the document canvas and final title-strip states as the reader comes online. Check desktop button order, keyboard focus/shortcuts, native close/drag/resize and server-decoration negotiation (`GTK_CSD=0` explicitly uses the no-buttons layout). Expose UI controls as actual accessible widgets/actions. Build with:
 
 ```bash
 cargo build --locked --target "$target"
@@ -72,7 +74,7 @@ Use `architecture.md`. Enable common flow parsing through the agreed extraction,
 
 ## 4. Theme containment and pixel checks
 
-Write the compositor regression before enabling the animation. In a render-only mode, feed opaque contrasting old/new fills into the **same composition path used for the window**. For each of 1, 1.25 and 2 device scales, include GNOME/KDE heights and odd widths and heights (e.g. 681 × 927, 921 × 927). Sample progress at start, several fractions, just before first edge/corner crossings and before completion. Check every perimeter device pixel whose whole pixel square is outside the reached radius: it must match the old frame exactly. Permit antialiasing only in the circle boundary band; verify the inside reaches the new palette too. Exercise sidebar open/closed, both theme directions, resize or output-scale changes, rapid reversal, reduced motion, and the full-width divider. This is a pixel regression, not just a test of radius math.
+Run the existing Cairo regression with `cargo test --locked --target "$target" platform::linux::reveal` before changing the animation. Then exercise the GTK compositor as well: feed opaque contrasting old/new fills into the **same composition path used for the window**. For each of 1, 1.25 and 2 device scales, include GNOME/KDE heights and odd widths and heights (e.g. 681 × 927, 921 × 927). Sample progress at start, several fractions, just before first edge/corner crossings and before completion. Check every perimeter device pixel whose whole pixel square is outside the reached radius: it must match the old frame exactly. Permit antialiasing only in the circle boundary band; verify the inside reaches the new palette too. Exercise sidebar open/closed, both theme directions, resize or output-scale changes, rapid reversal, reduced motion, and the full-width divider. This is a pixel regression, not just a test of radius math.
 
 For the intermediate frames run `python3 scripts/check-linux-reveal.py old.png new.png frame.png CX CY RADIUS` with center and radius in **physical** pixels, recorded from that frame. It checks whole pixels on both sides of the boundary, including the perimeter, and rejects a vacuous fixture. Hash or compare complete images separately at the settled endpoints and under Reduce Motion.
 

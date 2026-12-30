@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 target=x86_64-unknown-linux-gnu
 rust=1.100.0
 
@@ -11,6 +11,10 @@ if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
 fi
 if ! grep -Fxq 'channel = "'"$rust"'"' rust-toolchain.toml; then
     echo "Update this setup to match the repository's Rust pin." >&2
+    exit 1
+fi
+if ! grep -Fxq 'name = "gtk4-sys"' Cargo.lock; then
+    echo "Use the Linux handoff checkout that contains the GTK shell." >&2
     exit 1
 fi
 

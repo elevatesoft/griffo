@@ -2,7 +2,7 @@
 
 One executable, with `src/platform/linux/` target-gated like the existing macOS shell. Keep GTK, GDK, Pango, dialogs, native worker wakeups, filesystem metadata and desktop preferences in the shell. The shared reader passes plain Rust values; no platform trait or portable widget framework.
 
-The shared seams described here are the integration target. A checkout that predates the reader extraction can build and test the native shell independently. Do not fork the Mac implementation or create stand-in modules with the same names. When the extraction is in the working base, use actual signatures from it rather than assuming the paths below are a public API.
+The shared seams described here are the integration target. The shell can build and be tested independently; do not start a Codex reader integration task until the shared reader is included. Do not fork the Mac implementation or create stand-in modules with the same names. Use the actual signatures in the working base rather than assuming the paths below are a public API.
 
 | Area | Shared reader | Linux shell |
 |---|---|---|
@@ -18,6 +18,6 @@ The reader's worker order is open, save, required margin measurements, selection
 
 ## PDF safety gates
 
-- Keep PDFKit on Mac. On Linux use the existing Hayro syntax/XRef for outline traversal, guarded for cycles/depth/budget and bounded resolution of local destinations and name trees. The worker returns `Vec<OutlineEntry>` in original page IDs. Malformed documents must still open where possible; unsupported or unresolved destinations are non-navigable.
-- Keep deletion/save disabled until both a **separate** verifier for the rewritten bytes and an atomic native publication path are implemented and tested. Verify a freshly reopened candidate (parse, exact page counts/dimensions, retained raster, remapped bookmarks, annotations/links, labels). Do not use the writer's own traversal as the proof. Unknown or uncheckable cases refuse, not allow. Preserve source identity, permissions/metadata, and atomic publication; a bare `fs::rename` fallback is not sufficient. Failed saves retain edits and cannot continue a deferred close/reopen. Edits never remove the last page, and keep lists contain ordered original IDs.
+- Keep PDFKit on Mac. The shared port outline reader owns the Hayro syntax/XRef traversal, guarded for cycles/depth/budget and bounded resolution of local destinations and name trees. The worker returns `Vec<OutlineEntry>` in original page IDs. Malformed documents must still open where possible; unsupported or unresolved destinations are non-navigable.
+- Keep deletion/save disabled until both the separate **shared** verifier for rewritten bytes and the Linux native publication path are implemented and tested. The shared verifier reopens the candidate (parse, exact page counts/dimensions, retained raster, remapped bookmarks, annotations/links, labels). Do not use the writer's own traversal as the proof. Unknown or uncheckable cases refuse, not allow. Linux owns publication of approved bytes: preserve source identity, permissions/metadata, and atomic publication; a bare `fs::rename` fallback is not sufficient. Failed saves retain edits and cannot continue a deferred close/reopen. Edits never remove the last page, and keep lists contain ordered original IDs.
 - Do not change the Mac save contracts, preferences, text matching, motion or appearance for Linux.
