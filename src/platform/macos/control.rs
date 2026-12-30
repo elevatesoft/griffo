@@ -8,7 +8,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibilityCustomAction, NSAccessibilityElement, NSBackgroundColorAttributeName,
-    NSBezierPath, NSButton, NSEvent, NSEventMask, NSEventType, NSFocusRingType,
+    NSBezierPath, NSButton, NSCursor, NSEvent, NSEventMask, NSEventType, NSFocusRingType,
     NSForegroundColorAttributeName, NSGraphicsContext, NSLineCapStyle, NSTextField, NSTextView,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindingRule,
 };
@@ -36,6 +36,7 @@ pub(super) enum Kind {
     Switch,
     Word(String),
     Link(String),
+    Address(String),
     Dot,
 }
 
@@ -71,6 +72,13 @@ define_class!(
         fn update_tracking(&self) {
             unsafe { objc2::msg_send![super(self), updateTrackingAreas] }
             track(self, &self.ivars().tracking, NSTrackingAreaOptions::MouseEnteredAndExited);
+        }
+
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor(&self) {
+            if matches!(self.ivars().kind, Kind::Address(_)) {
+                self.addCursorRect_cursor(self.bounds(), &NSCursor::pointingHandCursor());
+            }
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -166,6 +174,17 @@ impl Control {
         )
     }
 
+    pub fn corner(
+        mtm: MainThreadMarker,
+        text: &str,
+        target: Option<&AnyObject>,
+        action: Sel,
+    ) -> Retained<Self> {
+        let word = Self::word(mtm, text, 0.0, 8.0, target, action);
+        word.sendActionOn(NSEventMask::LeftMouseUp);
+        word
+    }
+
     pub fn link(
         mtm: MainThreadMarker,
         text: &str,
@@ -185,10 +204,29 @@ impl Control {
         )
     }
 
+    pub fn address(
+        mtm: MainThreadMarker,
+        text: &str,
+        x: f64,
+        y: f64,
+        target: Option<&AnyObject>,
+        action: Sel,
+    ) -> Retained<Self> {
+        let width = text_width(text, 13.0, Weight::Regular).ceil();
+        Self::new(
+            mtm,
+            Kind::Address(text.into()),
+            text,
+            rect(x - 8.0, y - 6.0, width + 16.0, 28.0),
+            target,
+            action,
+        )
+    }
+
     pub fn refit(&self) {
         let (text, weight) = match &self.ivars().kind {
             Kind::Word(text) => (text, Weight::Medium),
-            Kind::Link(text) => (text, Weight::Regular),
+            Kind::Link(text) | Kind::Address(text) => (text, Weight::Regular),
             _ => return,
         };
         let width = text_width(text, 13.0, weight).ceil() + 16.0;
@@ -292,7 +330,7 @@ impl Control {
                 label(text, 13.0, weight, tint).draw(8.0, 6.0);
                 rect(3.0, 3.0, bounds.size.width - 6.0, 22.0)
             }
-            Kind::Link(text) => {
+            Kind::Link(text) | Kind::Address(text) => {
                 let tint = if self.isHighlighted() {
                     secondary(theme)
                 } else {
@@ -300,7 +338,12 @@ impl Control {
                 };
                 label(text, 13.0, Weight::Regular, tint).draw(8.0, 6.0);
                 color(tint).set();
-                objc2_app_kit::NSRectFill(rect(8.0, 21.0, bounds.size.width - 16.0, 1.0));
+                let (top, thick) = match s.kind {
+                    Kind::Address(_) if s.hovered.get() && !self.isHighlighted() => (22.0, 2.0),
+                    Kind::Address(_) => (22.0, 1.0),
+                    _ => (21.0, 1.0),
+                };
+                objc2_app_kit::NSRectFill(rect(8.0, top, bounds.size.width - 16.0, thick));
                 rect(3.0, 3.0, bounds.size.width - 6.0, 22.0)
             }
             Kind::Dot => {

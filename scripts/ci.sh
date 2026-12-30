@@ -110,7 +110,7 @@ entries = plistlib.loads((license_dir / "Index.plist").read_bytes())
 by_name = {entry["Name"]: entry for entry in entries}
 if not entries or entries[0]["Name"] != "Griffo" or entries[0]["Version"] != package["version"]:
     sys.exit("Griffo's notice does not match Cargo.toml")
-for name in ("Adobe Character Maps", "Foxit Fonts", "Rust standard library", "yoke"):
+for name in ("Adobe character maps", "Foxit fonts", "Rust standard library", "yoke"):
     if name not in by_name:
         sys.exit(f"Missing notice: {name}")
 for entry in entries:

@@ -19,7 +19,7 @@ flate2 = "=1.2.0"
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "NSAccessibilityConstants", "NSAccessibilityCustomAction", "NSAccessibilityElement", "NSAlert", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSBitmapImageRep", "NSButton",
-    "NSCell", "NSClipView", "NSColor", "NSColorPanel", "NSColorSpace", "NSControl", "NSDragging", "NSEvent", "NSFont", "NSFontDescriptor", "NSFontManager", "NSGraphics", "NSGraphicsContext",
+    "NSCell", "NSClipView", "NSColor", "NSColorPanel", "NSColorSpace", "NSControl", "NSCursor", "NSDragging", "NSEvent", "NSFont", "NSFontDescriptor", "NSFontManager", "NSGraphics", "NSGraphicsContext",
     "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPasteboard",
     "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScrollView", "NSScroller",
     "NSSecureTextField", "NSStringDrawing", "NSText", "NSTextAttachment", "NSTextAttachmentCell",
