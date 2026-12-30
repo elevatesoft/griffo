@@ -647,7 +647,8 @@ impl App {
                 .round()
                 .max(window.contentMinSize().width)
                 .min(visible.size.width);
-            let x = (frame.origin.x + (frame.size.width - width) / 2.0).clamp(
+            let shift = ((frame.size.width - width) / 2.0).trunc();
+            let x = (frame.origin.x + shift).clamp(
                 visible.origin.x,
                 visible.origin.x + visible.size.width - width,
             );

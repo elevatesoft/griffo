@@ -14,7 +14,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSMutableAttributedString, NSNotification, NSNotificationCenter, NSPoint, NSRange, NSRect,
-    NSString, ns_string,
+    NSSize, NSString, ns_string,
 };
 
 use crate::colors::{ACCENTS, Appearance, Choice, Pick, Prefs, Rgb, SELECTS, by_theme, ink, paper};
@@ -25,7 +25,7 @@ use super::{
     layout::rect,
     margins::Mode,
     motion::{self, Spring},
-    paper::{Weight, color, hairline, label, secondary, theme},
+    paper::{Weight, color, hairline, label, secondary, text_width, theme},
     prefs, typeface,
 };
 
@@ -577,14 +577,6 @@ impl Settings {
                 usize::from(prefs.reduce_motion),
                 MOTION,
             ),
-            (
-                &self.ivars().margin_words,
-                MARGIN_CHOICES
-                    .iter()
-                    .position(|&(_, mode)| mode == margins)
-                    .unwrap_or_default(),
-                MARGINS,
-            ),
         ] {
             let mut x = 144.0;
             for (index, word) in words.borrow().iter().enumerate() {
@@ -592,6 +584,26 @@ impl Settings {
                 word.setFrameOrigin(NSPoint::new(x, top - 6.0));
                 x += word.frame().size.width + 4.0;
             }
+        }
+        let mut x = 144.0;
+        for (word, (name, mode)) in self
+            .ivars()
+            .margin_words
+            .borrow()
+            .iter()
+            .zip(MARGIN_CHOICES)
+        {
+            let current = mode == margins;
+            let weight = if current {
+                Weight::Medium
+            } else {
+                Weight::Regular
+            };
+            let width = text_width(name, 13.0, weight);
+            word.set_current(current);
+            word.setFrameOrigin(NSPoint::new(x, MARGINS - 6.0));
+            word.setFrameSize(NSSize::new(width.ceil() + 16.0, 28.0));
+            x += width + 20.0;
         }
         self.name_font();
         for (index, row) in self.ivars().rows.borrow().iter().enumerate() {
