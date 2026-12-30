@@ -50,16 +50,18 @@ includes the hand-drawn small sizes. The Icon Composer master is
 `macos/Griffo.icon`.
 
 ```sh
-sh scripts/release-macos.sh --dry-run  # Assemble and check; stop before signing
-sh scripts/release-macos.sh --adhoc    # Local ad-hoc ZIP; not for distribution
+sh scripts/release-macos.sh --adhoc
 ```
 
-The script prints the result path under `target/dist`. For a public build use a
-ZIP: Griffo is a single app and doesn't need a disk image, installer or extra
-drag window. Apple notarizes the submission ZIP; the script staples the ticket
-to the `.app` and makes a fresh ZIP of that stapled app.
+Ad-hoc signing is the default and is used for the public download. It needs
+no Apple account, signing certificate or notarization credentials. The script
+prints the SHA-256 checksum and the path to `Griffo-<version>-macos-arm64.zip`
+under `target/dist`. The filename uses the display version with spaces replaced
+by hyphens, for example `Griffo-1.0.0-beta-1-macos-arm64.zip`.
 
-### Set up public signing
+Use `--dry-run` to assemble and check the app without signing or creating a ZIP.
+
+### Optional Developer ID signing and notarization
 
 1. On the signing Mac, the Apple Developer team’s Account Holder creates a
    [Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)
@@ -86,5 +88,6 @@ to the `.app` and makes a fresh ZIP of that stapled app.
    sh scripts/release-macos.sh --release
    ```
 
-`--release` submits to Apple but doesn't publish anything. No certificate
+`--release` submits a ZIP to Apple for notarization, staples the ticket to the
+app, and creates a fresh ZIP. It doesn't publish anything. No certificate
 private key or notary credential belongs in this repo.

@@ -6,10 +6,10 @@ fail() {
     exit 1
 }
 
-mode="${1:---release}"
+mode="${1:---adhoc}"
 case "$mode" in
-    --release|--adhoc|--dry-run) [ "$#" -le 1 ] || fail "Specify only one mode." ;;
-    *) fail "Usage: sh scripts/release-macos.sh [--release|--adhoc|--dry-run]" ;;
+    --adhoc|--release|--dry-run) [ "$#" -le 1 ] || fail "Specify only one mode." ;;
+    *) fail "Usage: sh scripts/release-macos.sh [--adhoc|--release|--dry-run] (default: --adhoc)" ;;
 esac
 
 [ "$(uname -sm)" = 'Darwin arm64' ] || fail "An Apple silicon Mac is required."
@@ -64,13 +64,11 @@ if [ "$mode" = --dry-run ]; then
     exit 0
 fi
 
-stem="Griffo-$(printf '%s' "$version" | tr ' ' '-')-build-$build-macos-arm64"
+archive="$out/Griffo-$(printf '%s' "$version" | tr ' ' '-')-macos-arm64.zip"
 if [ "$mode" = --adhoc ]; then
     codesign --force --options runtime --timestamp=none --sign - "$app"
-    archive="$out/$stem-adhoc.zip"
 else
     codesign --force --options runtime --timestamp --sign "$identity" "$app"
-    archive="$out/$stem.zip"
 fi
 codesign --verify --strict --deep "$app"
 
@@ -97,5 +95,6 @@ if [ "$mode" = --release ]; then
 fi
 
 ditto -c -k --keepParent "$app" "$archive"
+shasum -a 256 "$archive" >&2
 keep=yes
 printf '%s\n' "$archive"
