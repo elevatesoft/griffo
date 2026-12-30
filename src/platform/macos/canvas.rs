@@ -14,12 +14,13 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSBezierPath, NSBitmapImageRep, NSClipView, NSCompositingOperation, NSDeviceRGBColorSpace,
-    NSDownArrowFunctionKey, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
-    NSEndFunctionKey, NSEvent, NSEventModifierFlags, NSHomeFunctionKey, NSImage, NSImageCacheMode,
-    NSLeftArrowFunctionKey, NSMenuItem, NSMenuItemValidation, NSPageDownFunctionKey,
-    NSPageUpFunctionKey, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill,
-    NSRightArrowFunctionKey, NSUpArrowFunctionKey, NSView, NSViewBoundsDidChangeNotification,
+    NSBezierPath, NSBitmapImageRep, NSClipView, NSColorSpace, NSCompositingOperation,
+    NSDeviceRGBColorSpace, NSDownArrowFunctionKey, NSDragOperation, NSDraggingDestination,
+    NSDraggingInfo, NSEndFunctionKey, NSEvent, NSEventModifierFlags, NSHomeFunctionKey, NSImage,
+    NSImageCacheMode, NSLeftArrowFunctionKey, NSMenuItem, NSMenuItemValidation,
+    NSPageDownFunctionKey, NSPageUpFunctionKey, NSPasteboard, NSPasteboardTypeFileURL,
+    NSPasteboardTypeString, NSRectFill, NSRightArrowFunctionKey, NSUpArrowFunctionKey, NSView,
+    NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize, NSString,
@@ -869,7 +870,7 @@ fn bitmap_rep(raster: Raster) -> Option<Retained<NSBitmapImageRep>> {
         return None;
     }
     unsafe { ptr::copy_nonoverlapping(raster.rgba.as_ptr(), dst, raster.rgba.len()) }
-    Some(bitmap)
+    bitmap.bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace())
 }
 
 fn rep_image(rep: &NSBitmapImageRep, size: NSSize) -> Retained<NSImage> {

@@ -227,6 +227,7 @@ pub(crate) struct Prefs {
     pub appearance: Appearance,
     pub accent: Pick,
     pub select: Pick,
+    pub reduce_motion: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,9 +269,9 @@ mod tests {
             custom: Some(hex(value)),
         };
         Prefs {
-            appearance: Appearance::System,
             accent: pick(accent),
             select: pick(select),
+            ..Prefs::default()
         }
     }
 

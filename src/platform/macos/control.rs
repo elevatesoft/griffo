@@ -1,7 +1,4 @@
-use std::{
-    cell::{Cell, RefCell},
-    time::Instant,
-};
+use std::cell::{Cell, RefCell};
 
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
@@ -26,11 +23,12 @@ use crate::{
 
 use super::{
     layout::rect,
+    motion,
     paper::{Weight, color, icon, label, secondary, text_width, theme},
     prefs, typeface,
 };
 
-pub(super) const FRAME: f64 = 1.0 / 60.0;
+pub(super) const FADE: f64 = 0.1;
 const MORPH: f64 = 0.28;
 
 pub(super) enum Kind {
@@ -47,9 +45,8 @@ pub(super) struct ControlState {
     fill: Cell<Option<Rgb>>,
     hovered: Cell<bool>,
     hover: Cell<f64>,
-    ticking: Cell<bool>,
     dark: Cell<Option<bool>>,
-    morphing: Cell<Option<Instant>>,
+    morphing: Cell<Option<f64>>,
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
 }
 
@@ -107,8 +104,8 @@ define_class!(
             unsafe { objc2::msg_send![super(self), resignFirstResponder] }
         }
 
-        #[unsafe(method(tick:))]
-        fn tick(&self, _: Option<&AnyObject>) { self.advance(); }
+        #[unsafe(method(advanceMotion:))]
+        fn advance_motion(&self, seconds: f64) -> bool { self.advance(seconds) }
     }
 );
 
@@ -128,7 +125,6 @@ impl Control {
             fill: Cell::new(None),
             hovered: Cell::new(false),
             hover: Cell::new(0.0),
-            ticking: Cell::new(false),
             dark: Cell::new(None),
             morphing: Cell::new(None),
             tracking: RefCell::default(),
@@ -223,16 +219,14 @@ impl Control {
 
     fn set_hovered(&self, hovered: bool) {
         self.ivars().hovered.set(hovered);
-        if prefs::reduce_motion() {
-            self.ivars().hover.set(f64::from(u8::from(hovered)));
-            self.redraw();
-        } else {
-            self.start_ticking();
-        }
+        motion::start(self);
     }
 
     fn follow_theme(&self) {
-        let dark = theme(self) == Theme::Dark;
+        self.turn(theme(self) == Theme::Dark);
+    }
+
+    pub fn turn(&self, dark: bool) {
         let name = if dark {
             "Switch to light"
         } else {
@@ -243,35 +237,22 @@ impl Control {
         describe(self, &name);
         self.setToolTip(Some(&name));
         let before = self.ivars().dark.replace(Some(dark));
-        if before.is_some_and(|before| before != dark) && !prefs::reduce_motion() {
-            self.ivars().morphing.set(Some(Instant::now()));
-            self.start_ticking();
+        if before.is_some_and(|before| before != dark) {
+            let done = self.ivars().morphing.get().map_or(1.0, |t| ease(t / MORPH));
+            self.ivars().morphing.set(Some(MORPH * (1.0 - done.cbrt())));
+            motion::start(self);
         }
     }
 
-    fn start_ticking(&self) {
-        if !self.ivars().ticking.replace(true) {
-            later(self, sel!(tick:), FRAME);
-        }
-    }
-
-    fn advance(&self) {
+    fn advance(&self, seconds: f64) -> bool {
         let s = self.ivars();
         let goal = f64::from(u8::from(s.hovered.get()));
-        let step = FRAME / 0.1;
-        let hover = s.hover.get();
-        s.hover.set(hover + (goal - hover).clamp(-step, step));
-        if s.morphing
-            .get()
-            .is_some_and(|start| start.elapsed().as_secs_f64() > MORPH)
-        {
-            s.morphing.set(None);
-        }
+        s.hover
+            .set(motion::toward(s.hover.get(), goal, seconds / FADE));
+        let morphing = s.morphing.get().map(|t| t + seconds);
+        s.morphing.set(morphing.filter(|&t| t < MORPH));
         self.redraw();
-        s.ticking.set(false);
-        if s.hover.get() != goal || s.morphing.get().is_some() {
-            self.start_ticking();
-        }
+        s.hover.get() != goal || s.morphing.get().is_some()
     }
 
     fn paint(&self) {
@@ -292,9 +273,14 @@ impl Control {
                 rect(0.0, 0.0, bounds.size.width, bounds.size.height)
             }
             Kind::Switch => {
-                let elapsed = s.morphing.get().map(|start| start.elapsed().as_secs_f64());
-                let dark = theme == Theme::Dark;
-                paint_switch(middle, tint(icon(theme)), dark, elapsed, self.fine());
+                let dark = s.dark.get().unwrap_or(theme == Theme::Dark);
+                paint_switch(
+                    middle,
+                    tint(icon(theme)),
+                    dark,
+                    s.morphing.get(),
+                    self.fine(),
+                );
                 rect(0.0, 0.0, bounds.size.width, bounds.size.height)
             }
             Kind::Word(text) => {
@@ -664,8 +650,11 @@ fn paint_sidebar(middle: NSPoint, tint: Rgb, fine: bool) {
     NSGraphicsContext::restoreGraphicsState_class();
 }
 
+fn ease(t: f64) -> f64 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
 fn paint_switch(middle: NSPoint, tint: Rgb, dark: bool, elapsed: Option<f64>, fine: bool) {
-    let ease = |t: f64| 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
     let toward = |progress: f64| if dark { progress } else { 1.0 - progress };
     let sun = toward(elapsed.map_or(1.0, |t| ease(t / MORPH)));
     let rays = toward(elapsed.map_or(1.0, |t| ease((t - if dark { 0.08 } else { 0.0 }) / 0.2)));

@@ -79,6 +79,7 @@ You need:
 - A Mac with Apple silicon and macOS 14 Sonoma or later
 - Apple's command line tools, which `xcode-select --install` adds
 - Rust, from [rustup.rs](https://rustup.rs)
+- Python 3, to assemble the app and its license notices
 
 Then paste this into Terminal:
 
