@@ -575,7 +575,9 @@ impl Pages {
             edge.setLineWidth(line);
             edge.stroke();
             let weight = s.number_weight(slot);
-            let tint = if current || s.selected.contains(&slot) {
+            let tint = if current {
+                marks.accent
+            } else if s.selected.contains(&slot) {
                 ink(theme)
             } else {
                 secondary(theme)
@@ -737,6 +739,7 @@ struct Placed {
     height: f64,
     number_x: f64,
     title_x: f64,
+    right: f64,
     truncated: bool,
 }
 
@@ -969,6 +972,7 @@ impl Contents {
                 };
                 let text = title(&row.title, Weight::Semibold, Theme::Light);
                 let height = text.height(220.0 - title_x).max(17.0);
+                let right = title_x + text.width().ceil().min(220.0 - title_x);
                 let truncated = s.limit_title && height > 34.0;
                 let height = if truncated { 34.0 } else { height };
                 let top = y;
@@ -979,6 +983,7 @@ impl Contents {
                     height,
                     number_x,
                     title_x,
+                    right,
                     truncated,
                 }
             })
@@ -1115,11 +1120,11 @@ impl Contents {
                 )
             };
             if let Some(number) = &placed.row.number {
-                line(number).draw(placed.number_x, placed.top);
+                line(number).draw(placed.number_x, placed.top - 1.0);
             }
             let frame = rect(
                 placed.title_x,
-                placed.top,
+                placed.top - 1.0,
                 220.0 - placed.title_x,
                 placed.height,
             );
@@ -1134,7 +1139,7 @@ impl Contents {
                     rect(
                         placed.number_x - 5.0,
                         placed.top - 3.0,
-                        230.0 - placed.number_x,
+                        placed.right - placed.number_x + 10.0,
                         placed.height + 6.0,
                     ),
                     theme,

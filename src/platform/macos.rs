@@ -1629,7 +1629,7 @@ impl App {
                         page,
                         NSSize::new(
                             available.size.width * 0.94,
-                            (available.size.height * 0.94 - STRIP).min(880.0),
+                            880.0_f64.min(available.size.height * 0.94 - STRIP),
                         ),
                     )
                 },

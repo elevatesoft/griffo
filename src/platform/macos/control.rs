@@ -207,6 +207,11 @@ impl Control {
         self.redraw();
     }
 
+    fn fine(&self) -> bool {
+        self.window()
+            .is_some_and(|window| window.backingScaleFactor() > 1.0)
+    }
+
     fn redraw(&self) {
         let view: &NSView = self;
         view.setNeedsDisplay(true);
@@ -264,12 +269,18 @@ impl Control {
         };
         let focus = match &s.kind {
             Kind::Sidebar => {
-                paint_sidebar(middle, tint(icon(theme)));
+                paint_sidebar(middle, tint(icon(theme)), self.fine());
                 rect(0.0, 0.0, bounds.size.width, bounds.size.height)
             }
             Kind::Switch => {
                 let dark = s.dark.get().unwrap_or(theme == Theme::Dark);
-                paint_switch(middle, tint(icon(theme)), dark, s.morphing.get());
+                paint_switch(
+                    middle,
+                    tint(icon(theme)),
+                    dark,
+                    s.morphing.get(),
+                    self.fine(),
+                );
                 rect(0.0, 0.0, bounds.size.width, bounds.size.height)
             }
             Kind::Word(text) => {
@@ -618,64 +629,126 @@ pub(super) fn track(
     *slot.borrow_mut() = Some(area);
 }
 
-fn paint_sidebar(middle: NSPoint, tint: Rgb) {
+fn paint_sidebar(middle: NSPoint, tint: Rgb, fine: bool) {
+    let (line, panel) = if fine { (1.4, 6.4) } else { (1.0, 6.0) };
     color(tint).set();
     let outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-        rect(middle.x - 6.3, middle.y - 5.3, 12.6, 10.6),
-        2.4,
-        2.4,
+        rect(
+            middle.x - 7.0 + line / 2.0,
+            middle.y - 6.0 + line / 2.0,
+            14.0 - line,
+            12.0 - line,
+        ),
+        3.3 - line / 2.0,
+        3.3 - line / 2.0,
     );
-    outline.setLineWidth(1.4);
+    outline.setLineWidth(line);
     outline.stroke();
-    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-        rect(middle.x - 4.6, middle.y - 3.6, 3.8, 7.2),
-        0.8,
-        0.8,
-    )
-    .fill();
+    NSGraphicsContext::saveGraphicsState_class();
+    NSBezierPath::bezierPathWithRect(rect(middle.x - 8.0, middle.y - 8.0, panel, 16.0)).addClip();
+    outline.fill();
+    NSGraphicsContext::restoreGraphicsState_class();
 }
 
 fn ease(t: f64) -> f64 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
-fn paint_switch(middle: NSPoint, tint: Rgb, dark: bool, elapsed: Option<f64>) {
+fn paint_switch(middle: NSPoint, tint: Rgb, dark: bool, elapsed: Option<f64>, fine: bool) {
     let toward = |progress: f64| if dark { progress } else { 1.0 - progress };
     let sun = toward(elapsed.map_or(1.0, |t| ease(t / MORPH)));
     let rays = toward(elapsed.map_or(1.0, |t| ease((t - if dark { 0.08 } else { 0.0 }) / 0.2)));
     let circle =
         |x: f64, y: f64, radius: f64| rect(x - radius, y - radius, radius * 2.0, radius * 2.0);
+    let (moon, disc, bite) = if fine {
+        (6.2, 3.844, 3.8)
+    } else {
+        (6.0, 4.0, 4.0)
+    };
     NSGraphicsContext::saveGraphicsState_class();
     let clip = NSBezierPath::bezierPathWithRect(circle(middle.x, middle.y, 30.0));
     clip.appendBezierPathWithOvalInRect(circle(
         middle.x + 4.0 + 9.0 * sun,
-        middle.y - 3.8 - 9.0 * sun,
+        middle.y - bite - 9.0 * sun,
         5.0,
     ));
     clip.setWindingRule(NSWindingRule::EvenOdd);
     clip.addClip();
     color(tint).set();
-    NSBezierPath::bezierPathWithOvalInRect(circle(middle.x, middle.y, 6.2 * (1.0 - 0.38 * sun)))
+    NSBezierPath::bezierPathWithOvalInRect(circle(middle.x, middle.y, moon + (disc - moon) * sun))
         .fill();
     NSGraphicsContext::restoreGraphicsState_class();
     if rays > 0.0 {
         color(tint).colorWithAlphaComponent(rays).set();
-        let path = NSBezierPath::bezierPath();
-        path.setLineWidth(1.4);
-        path.setLineCapStyle(NSLineCapStyle::Round);
-        for (x0, y0, x1, y1) in [
-            (8.0, 0.6, 8.0, 2.2),
-            (8.0, 13.8, 8.0, 15.4),
-            (0.6, 8.0, 2.2, 8.0),
-            (13.8, 8.0, 15.4, 8.0),
+        let (line, near, far, cap) = if fine {
+            (1.4, 0.6, 2.2, NSLineCapStyle::Round)
+        } else {
+            (2.0, 0.0, 3.0, NSLineCapStyle::Butt)
+        };
+        let straight = [
+            (8.0, near, 8.0, far),
+            (8.0, 16.0 - far, 8.0, 16.0 - near),
+            (near, 8.0, far, 8.0),
+            (16.0 - far, 8.0, 16.0 - near, 8.0),
+        ];
+        let slanted = [
             (2.8, 2.8, 3.9, 3.9),
             (12.1, 12.1, 13.2, 13.2),
             (2.8, 13.2, 3.9, 12.1),
             (12.1, 3.9, 13.2, 2.8),
-        ] {
-            path.moveToPoint(NSPoint::new(middle.x - 8.0 + x0, middle.y - 8.0 + y0));
-            path.lineToPoint(NSPoint::new(middle.x - 8.0 + x1, middle.y - 8.0 + y1));
+        ];
+        for (rays, line, cap) in [(straight, line, cap), (slanted, 1.4, NSLineCapStyle::Round)] {
+            let path = NSBezierPath::bezierPath();
+            path.setLineWidth(line);
+            path.setLineCapStyle(cap);
+            for (x0, y0, x1, y1) in rays {
+                path.moveToPoint(NSPoint::new(middle.x - 8.0 + x0, middle.y - 8.0 + y0));
+                path.lineToPoint(NSPoint::new(middle.x - 8.0 + x1, middle.y - 8.0 + y1));
+            }
+            path.stroke();
         }
-        path.stroke();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace};
+
+    fn alpha(scale: isize, paint: impl Fn(NSPoint)) -> impl Fn(isize, isize) -> u8 {
+        let side = 24 * scale;
+        let rep = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                objc2::AnyThread::alloc(), std::ptr::null_mut(), side, side, 8, 4, true, false,
+                NSDeviceRGBColorSpace, side * 4, 32,
+            )
+        }
+        .unwrap();
+        rep.setSize(NSSize::new(24.0, 24.0));
+        let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep).unwrap();
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&context));
+        paint(NSPoint::new(12.0, 12.0));
+        context.flushGraphics();
+        NSGraphicsContext::restoreGraphicsState_class();
+        move |x, y| unsafe { *rep.bitmapData().offset((y * side + x) * 4 + 3) }
+    }
+
+    #[test]
+    fn icons_land_on_whole_pixels_at_1x() {
+        let tint = Rgb(0, 0, 0);
+        let sidebar = alpha(1, |middle| paint_sidebar(middle, tint, false));
+        let row: Vec<_> = (4..20).map(|x| sidebar(x, 12)).collect();
+        assert_eq!(
+            row,
+            [0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0]
+        );
+        assert_eq!(
+            [5, 6, 7, 17, 18].map(|y| sidebar(14, y)),
+            [0, 255, 0, 255, 0]
+        );
+        let sun = alpha(1, |middle| paint_switch(middle, tint, true, None, false));
+        assert_eq!([10, 11, 12, 13].map(|x| sun(x, 5)), [0, 255, 255, 0]);
+        assert_eq!([3, 4, 6, 7].map(|x| sun(x, 12)), [0, 255, 255, 0]);
     }
 }
