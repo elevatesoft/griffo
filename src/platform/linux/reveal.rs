@@ -1,14 +1,10 @@
 use cairo_sys as cairo;
 use std::f64::consts::TAU;
 
+use super::client::ClientArea;
+
 pub(super) const DURATION: f64 = 0.6;
 pub(super) const OVERDRAW: i32 = 2;
-
-pub(super) fn radius(width: i32, height: i32, x: f64, y: f64) -> f64 {
-    x.max(f64::from(width) - x)
-        .hypot(y.max(f64::from(height) - y))
-        + 2.0
-}
 
 pub(super) fn progress(elapsed: f64) -> f64 {
     let t = (elapsed / DURATION).clamp(0.0, 1.0);
@@ -29,8 +25,7 @@ pub(super) fn progress(elapsed: f64) -> f64 {
 
 pub(super) unsafe fn cover(
     cr: *mut cairo::cairo_t,
-    width: i32,
-    height: i32,
+    area: ClientArea,
     circle: (f64, f64, f64),
     old_paper: f64,
     draw_old_scene: impl FnOnce(),
@@ -39,13 +34,8 @@ pub(super) unsafe fn cover(
         cairo::cairo_save(cr);
         cairo::cairo_new_path(cr);
         let pad = f64::from(OVERDRAW);
-        cairo::cairo_rectangle(
-            cr,
-            -pad,
-            -pad,
-            f64::from(width) + pad * 2.0,
-            f64::from(height) + pad * 2.0,
-        );
+        let (width, height) = area.outer();
+        cairo::cairo_rectangle(cr, -pad, -pad, width + pad, height + pad);
         if circle.2 > 0.0 {
             cairo::cairo_new_sub_path(cr);
             cairo::cairo_arc(cr, circle.0, circle.1, circle.2, 0.0, TAU);
@@ -67,8 +57,8 @@ mod tests {
     fn does_not_reveal_outside_the_circle_at_any_backing_scale() {
         let (width, height, cx, cy, r) = (681, 927, 28.0, 23.0, 205.0);
         for scale in [1.0_f64, 1.25, 2.0] {
-            let w = (f64::from(width) * scale).ceil() as i32;
-            let h = (f64::from(height) * scale).ceil() as i32;
+            let area = ClientArea::new(width, height, scale).unwrap();
+            let (w, h) = (area.pixel_width, area.pixel_height);
             for (old, new) in [(0.0, 1.0), (1.0, 0.0)] {
                 unsafe {
                     let surface = cairo::cairo_image_surface_create(cairo::FORMAT_RGB24, w, h);
@@ -76,7 +66,7 @@ mod tests {
                     cairo::cairo_set_source_rgb(cr, new, new, new);
                     cairo::cairo_paint(cr);
                     cairo::cairo_scale(cr, scale, scale);
-                    cover(cr, width, height, (cx, cy, r), old, || {});
+                    cover(cr, area, (cx, cy, r), old, || {});
                     cairo::cairo_destroy(cr);
                     cairo::cairo_surface_flush(surface);
                     let stride = cairo::cairo_image_surface_get_stride(surface) as usize;

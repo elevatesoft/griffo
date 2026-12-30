@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Griffo
+Exec=griffo
+Icon=com.elevatesoft.Griffo
+Terminal=false
+Categories=Office;Viewer;

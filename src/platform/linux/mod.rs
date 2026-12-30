@@ -1,8 +1,10 @@
 mod chrome;
+mod client;
 mod dialogs;
 mod portal;
 mod prefs;
 mod reveal;
+mod settings;
 
 use std::{
     cell::{Cell, RefCell},
@@ -16,7 +18,10 @@ use gio_sys as gio;
 use gtk4_sys as gtk;
 
 use chrome::{Button, Desktop};
+use client::ClientArea;
 use prefs::{Appearance, Prefs};
+
+const APP_ID: &CStr = c"com.elevatesoft.Griffo";
 
 macro_rules! connect {
     ($object:expr, $signal:expr, $callback:path, $data:expr) => {{
@@ -36,9 +41,7 @@ use connect;
 
 struct Frame {
     node: *mut gsk4_sys::GskRenderNode,
-    width: i32,
-    height: i32,
-    scale: f64,
+    area: ClientArea,
     center: (f64, f64),
     paper: f64,
     start: i64,
@@ -59,6 +62,7 @@ struct Shell {
     desktop: Desktop,
     settings: *mut gtk::GtkSettings,
     settings_signals: Cell<[c_ulong; 3]>,
+    scale_signal: Cell<(*mut gdk::GdkSurface, c_ulong)>,
     portal: Cell<*mut gio::GDBusProxy>,
     portal_signal: Cell<c_ulong>,
     portal_scheme_seen: Cell<bool>,
@@ -71,8 +75,9 @@ struct Shell {
     message: *mut gtk::GtkLabel,
     picked: Cell<*mut gio::GFile>,
     preferences: Cell<*mut gtk::GtkWindow>,
+    font_provider: *mut gtk::GtkCssProvider,
     opening: Cell<bool>,
-    prefs: Cell<Prefs>,
+    prefs: RefCell<Prefs>,
     dark: Cell<bool>,
     reveal: RefCell<Option<Frame>>,
     tick: Cell<u32>,
@@ -90,7 +95,9 @@ impl Drop for Shell {
             if self.hide_title.get() != 0 {
                 glib_sys::g_source_remove(self.hide_title.get());
             }
+            self.disconnect_scale();
             gobject_sys::g_object_unref(self.snapshot.cast());
+            gobject_sys::g_object_unref(self.font_provider.cast());
             gobject_sys::g_clear_object(self.picked.as_ptr().cast());
             portal::disconnect(self);
         }
@@ -99,10 +106,7 @@ impl Drop for Shell {
 
 pub(crate) fn run() -> ExitCode {
     unsafe {
-        let app = gtk::gtk_application_new(
-            c"com.elevatesoft.Griffo".as_ptr(),
-            gio::G_APPLICATION_FLAGS_NONE,
-        );
+        let app = gtk::gtk_application_new(APP_ID.as_ptr(), gio::G_APPLICATION_FLAGS_NONE);
         connect!(app, c"activate", activate, ptr::null_mut::<c_void>());
         let status = gio::g_application_run(app.cast(), 0, ptr::null_mut());
         gobject_sys::g_object_unref(app.cast());
@@ -130,6 +134,7 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         let window = gtk::gtk_application_window_new(app);
         let settings = gtk::gtk_widget_get_settings(window);
         gtk::gtk_window_set_title(window.cast(), c"Griffo".as_ptr());
+        gtk::gtk_window_set_icon_name(window.cast(), APP_ID.as_ptr());
         gtk::gtk_window_set_default_size(window.cast(), 480, 621 + desktop.strip());
         css(window, c"griffo");
         css(
@@ -152,6 +157,12 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             gtk::GTK_STYLE_PROVIDER_PRIORITY_APPLICATION as u32,
         );
         gobject_sys::g_object_unref(provider.cast());
+        let font_provider = gtk::gtk_css_provider_new();
+        gtk::gtk_style_context_add_provider_for_display(
+            gtk::gtk_widget_get_display(window),
+            font_provider.cast(),
+            gtk::GTK_STYLE_PROVIDER_PRIORITY_APPLICATION as u32 + 1,
+        );
         if desktop != Desktop::Server {
             let titlebar = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
             gtk::gtk_widget_set_visible(titlebar, 0);
@@ -236,6 +247,7 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             desktop,
             settings,
             settings_signals: Cell::default(),
+            scale_signal: Cell::new((ptr::null_mut(), 0)),
             portal: Cell::new(ptr::null_mut()),
             portal_signal: Cell::new(0),
             portal_scheme_seen: Cell::new(false),
@@ -249,7 +261,8 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             picked: Cell::new(ptr::null_mut()),
             preferences: Cell::new(ptr::null_mut()),
             opening: Cell::new(false),
-            prefs: Cell::new(Prefs::load()),
+            prefs: RefCell::new(Prefs::load()),
+            font_provider,
             dark: Cell::new(false),
             reveal: RefCell::new(None),
             tick: Cell::new(0),
@@ -352,8 +365,17 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             ),
         ]);
         (*shell).rebuild_buttons();
+        settings::sync_font(&*shell);
         (*shell).apply_theme((*shell).want_dark(), false);
         gtk::gtk_window_present(window.cast());
+        let surface = gtk::gtk_native_get_surface(window.cast());
+        if !surface.is_null() {
+            gobject_sys::g_object_ref(surface.cast());
+            (*shell).scale_signal.set((
+                surface,
+                connect!(surface, c"notify::scale", scale_changed, shell),
+            ));
+        }
         portal::watch(&*shell);
     }
 }
@@ -389,6 +411,16 @@ unsafe fn string_property(object: *mut gobject_sys::GObject, name: &CStr) -> Opt
 }
 
 impl Shell {
+    unsafe fn disconnect_scale(&self) {
+        let (surface, id) = self.scale_signal.replace((ptr::null_mut(), 0));
+        if id != 0 {
+            unsafe {
+                gobject_sys::g_signal_handler_disconnect(surface.cast(), id);
+                gobject_sys::g_object_unref(surface.cast());
+            }
+        }
+    }
+
     unsafe fn rebuild_buttons(&self) {
         unsafe {
             gobject_sys::g_object_ref(self.theme.cast());
@@ -472,7 +504,7 @@ impl Shell {
     }
 
     unsafe fn want_dark(&self) -> bool {
-        match self.prefs.get().appearance {
+        match self.prefs.borrow().appearance {
             Appearance::Light => false,
             Appearance::Dark => true,
             Appearance::System => unsafe {
@@ -494,17 +526,21 @@ impl Shell {
                 ptr::null::<std::ffi::c_char>(),
             );
         }
-        self.prefs.get().reduce_motion || enabled == 0
+        self.prefs.borrow().reduce_motion || enabled == 0
     }
 
     unsafe fn set_prefs(&self, value: Prefs, animate: bool) {
-        self.prefs.set(value);
         if let Err(error) = value.save() {
             eprintln!("Griffo could not save Preferences: {error}");
         }
+        let font_changed = self.prefs.borrow().font != value.font;
+        self.prefs.replace(value);
         unsafe {
+            if font_changed {
+                settings::sync_font(self);
+            }
             self.apply_theme(self.want_dark(), animate);
-            dialogs::sync_preferences(self);
+            settings::sync_theme(self);
         }
     }
 
@@ -552,20 +588,31 @@ impl Shell {
         }
     }
 
+    unsafe fn client_area(&self) -> Option<ClientArea> {
+        unsafe {
+            ClientArea::new(
+                gtk::gtk_widget_get_width(self.scene),
+                gtk::gtk_widget_get_height(self.scene),
+                self.scale(),
+            )
+        }
+    }
+
     unsafe fn begin_reveal(&self, old_dark: bool) {
         unsafe {
-            let width = gtk::gtk_widget_get_width(self.scene);
-            let height = gtk::gtk_widget_get_height(self.scene);
+            let Some(area) = self.client_area() else {
+                return;
+            };
             let clock = gtk::gtk_widget_get_frame_clock(self.scene);
-            if width <= 0 || height <= 0 || clock.is_null() {
+            if clock.is_null() {
                 return;
             }
             let snapshot = gtk::gtk_snapshot_new();
             gdk::gdk_paintable_snapshot(
                 self.snapshot,
                 snapshot.cast(),
-                width.into(),
-                height.into(),
+                area.width.into(),
+                area.height.into(),
             );
             let node = gtk::gtk_snapshot_free_to_node(snapshot);
             if node.is_null() {
@@ -586,9 +633,7 @@ impl Shell {
             }
             self.reveal.replace(Some(Frame {
                 node,
-                width,
-                height,
-                scale: self.scale(),
+                area,
                 center: (x, y),
                 paper: if old_dark { 26.0 / 255.0 } else { 1.0 },
                 start: gdk::gdk_frame_clock_get_frame_time(clock),
@@ -647,7 +692,7 @@ unsafe extern "C" fn system_changed(
     let shell = unsafe { &*data.cast::<Shell>() };
     unsafe {
         shell.apply_theme(shell.want_dark(), false);
-        dialogs::sync_preferences(shell);
+        settings::sync_theme(shell);
     }
 }
 
@@ -664,7 +709,17 @@ unsafe extern "C" fn unrealized(_: *mut gtk::GtkWidget, data: *mut c_void) {
             }
         }
         portal::disconnect(shell);
+        shell.disconnect_scale();
     }
+}
+
+unsafe extern "C" fn scale_changed(
+    _: *mut gdk::GdkSurface,
+    _: *mut gobject_sys::GParamSpec,
+    data: *mut c_void,
+) {
+    let shell = unsafe { &*data.cast::<Shell>() };
+    unsafe { gtk::gtk_widget_queue_allocate(shell.scene) };
 }
 
 unsafe extern "C" fn action_activated(
@@ -677,7 +732,7 @@ unsafe extern "C" fn action_activated(
         match CStr::from_ptr(gio::g_action_get_name(action.cast())).to_bytes() {
             b"open" => dialogs::open(shell),
             b"show-folder" => dialogs::show_folder(shell),
-            b"preferences" => dialogs::preferences(shell),
+            b"preferences" => settings::open(shell),
             b"commands" => {
                 shell.show_title();
                 gtk::gtk_menu_button_popup(shell.menu.cast());
@@ -691,17 +746,15 @@ unsafe extern "C" fn action_activated(
                     gtk::gtk_window_maximize(shell.window);
                 }
             }
-            b"theme" => shell.set_prefs(
-                Prefs {
-                    appearance: if shell.dark.get() {
-                        Appearance::Light
-                    } else {
-                        Appearance::Dark
-                    },
-                    ..shell.prefs.get()
-                },
-                true,
-            ),
+            b"theme" => {
+                let mut prefs = shell.prefs.borrow().clone();
+                prefs.appearance = if shell.dark.get() {
+                    Appearance::Light
+                } else {
+                    Appearance::Dark
+                };
+                shell.set_prefs(prefs, true);
+            }
             _ => {}
         }
     }
@@ -721,19 +774,15 @@ unsafe extern "C" fn tick(
         };
         let elapsed =
             (gdk::gdk_frame_clock_get_frame_time(clock) - frame.start) as f64 / 1_000_000.0;
-        if elapsed >= reveal::DURATION
-            || frame.width != gtk::gtk_widget_get_width(shell.scene)
-            || frame.height != gtk::gtk_widget_get_height(shell.scene)
-            || frame.scale != shell.scale()
-            || shell.reduced()
+        if elapsed >= reveal::DURATION || Some(frame.area) != shell.client_area() || shell.reduced()
         {
             reveal.take();
             shell.tick.set(0);
             gtk::gtk_widget_set_visible(shell.cover, 0);
             return 0;
         }
-        frame.radius = reveal::progress(elapsed)
-            * reveal::radius(frame.width, frame.height, frame.center.0, frame.center.1);
+        frame.radius =
+            reveal::progress(elapsed) * frame.area.radius(frame.center.0, frame.center.1);
         gtk::gtk_widget_queue_draw(shell.cover);
         1
     }
@@ -751,10 +800,10 @@ unsafe extern "C" fn draw_cover(
     if let Some(frame) = reveal.as_ref() {
         let pad = reveal::OVERDRAW;
         let (width, height) = (width - 2 * pad, height - 2 * pad);
-        let radius = if width == frame.width
-            && height == frame.height
-            && unsafe { shell.scale() } == frame.scale
-        {
+        let Some(area) = ClientArea::new(width, height, unsafe { shell.scale() }) else {
+            return;
+        };
+        let radius = if area == frame.area {
             frame.radius
         } else {
             0.0
@@ -764,11 +813,14 @@ unsafe extern "C" fn draw_cover(
             cairo_sys::cairo_translate(cr, f64::from(pad), f64::from(pad));
             reveal::cover(
                 cr,
-                width,
-                height,
+                area,
                 (frame.center.0, frame.center.1, radius),
                 frame.paper,
-                || gsk4_sys::gsk_render_node_draw(frame.node, cr),
+                || {
+                    if area == frame.area {
+                        gsk4_sys::gsk_render_node_draw(frame.node, cr);
+                    }
+                },
             );
             cairo_sys::cairo_restore(cr);
         }

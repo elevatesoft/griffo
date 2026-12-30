@@ -53,9 +53,50 @@
 .griffo .scene popover modelbutton:hover { background: #ebebeb; }
 .griffo .scene.dark popover modelbutton:hover { background: #333; }
 
-.griffo .preferences { padding: 16px 24px; }
-.griffo .preferences checkbutton { color: #6b6b6b; }
-.griffo .preferences.dark checkbutton { color: #9a9a9a; }
-.griffo .preferences checkbutton:checked { color: #000; font-weight: 600; }
-.griffo .preferences.dark checkbutton:checked { color: #e6e6e6; }
-.griffo .preferences checkbutton radio { min-width: 0; min-height: 0; opacity: 0; }
+.griffo .settings-panel .quiet-button,
+.griffo .settings-panel .font-field {
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
+    color: inherit;
+}
+
+.griffo .settings-panel .strong,
+.griffo .settings-panel .choice.selected { font-weight: 600; }
+.griffo .settings-panel .choice:not(.selected),
+.griffo .settings-panel .corner,
+.griffo .settings-panel .secondary { color: #6b6b6b; }
+.griffo .settings-panel.dark .choice:not(.selected),
+.griffo .settings-panel.dark .corner,
+.griffo .settings-panel.dark .secondary { color: #9a9a9a; }
+.griffo .settings-panel .choice:hover,
+.griffo .settings-panel .corner:hover { color: inherit; }
+.griffo .settings-panel .corner:active { font-weight: 600; }
+.griffo .settings-panel .font-field,
+.griffo .settings-panel .about-link { border-bottom: 1px solid currentColor; }
+.griffo .settings-panel .font-field:focus-within,
+.griffo .settings-panel .about-link:hover { box-shadow: inset 0 -1px currentColor; }
+.griffo .settings-panel .font-row { padding: 0 8px; }
+.griffo .settings-panel .license-row { border-radius: 9px; }
+.griffo.plasma .settings-panel .license-row,
+.griffo.server .settings-panel .license-row { border-radius: 4px; }
+.griffo .settings-panel .font-row:hover,
+.griffo .settings-panel .font-row.font-candidate,
+.griffo .settings-panel .license-row:hover,
+.griffo .settings-panel .license-row:focus-visible { background: #d4d4d4; }
+.griffo .settings-panel.dark .font-row:hover,
+.griffo .settings-panel.dark .font-row.font-candidate,
+.griffo .settings-panel.dark .license-row:hover,
+.griffo .settings-panel.dark .license-row:focus-visible { background: #4f4f4f; }
+.griffo .settings-panel .hex-error { font-size: 11px; line-height: 14px; }
+.griffo .settings-panel .thin-scroll scrollbar slider {
+    min-width: 4px;
+    min-height: 32px;
+    background: #6b6b6b;
+}
+.griffo .settings-panel.dark .thin-scroll scrollbar slider { background: #9a9a9a; }

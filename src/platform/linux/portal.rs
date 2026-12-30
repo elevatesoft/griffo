@@ -7,7 +7,7 @@ use gio_sys as gio;
 use glib_sys as glib;
 use gtk4_sys as gtk;
 
-use super::{Shell, connect, dialogs};
+use super::{Shell, connect, settings};
 
 const NAMESPACE: &CStr = c"org.freedesktop.appearance";
 const KEY: &CStr = c"color-scheme";
@@ -97,7 +97,7 @@ unsafe fn apply_value(shell: &Shell, variant: *mut glib::GVariant) {
                     _ => None,
                 });
             shell.apply_theme(shell.want_dark(), false);
-            dialogs::sync_preferences(shell);
+            settings::sync_theme(shell);
         }
         glib::g_variant_unref(value);
     }
