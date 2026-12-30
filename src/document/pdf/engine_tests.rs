@@ -265,6 +265,42 @@ fn find_recognizes_a_tight_implicit_word_space() {
 }
 
 #[test]
+fn thin_butt_capped_rule_does_not_widen_the_reader_column() {
+    let content = "0 J 0.4 w 79 700 m 540 700 l S\n";
+    let doc = FixedPdf::from_bytes(
+        pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}endstream",
+                content.len()
+            ),
+        ]),
+        None,
+    )
+    .unwrap();
+    let bounds = doc.content_bounds(0).unwrap();
+    assert_eq!((bounds.visible.x, bounds.visible.width), (79.0, 461.0));
+    assert!(bounds.all_sides.x < 79.0);
+    let crop = PageRect {
+        x: 78.0,
+        y: 91.0,
+        width: 463.0,
+        height: 2.0,
+    };
+    for theme in [Theme::Light, Theme::Dark] {
+        let raster = doc.render(0, 1224, theme).unwrap();
+        assert!(doc.pages()[0].crop_is_clear(
+            crop,
+            (raster.width, raster.height),
+            &raster.rgba,
+            theme
+        ));
+    }
+}
+
+#[test]
 fn object_copy_retains_inheritance_streams_named_links_and_labels() {
     use super::write_pdf;
     use hayro::hayro_syntax::object::{Array, Dict, ObjectIdentifier, Stream};

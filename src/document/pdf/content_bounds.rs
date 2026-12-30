@@ -1,5 +1,7 @@
 use super::{FixedPdf, Theme, readable_contents};
-use crate::document::{PageContentBounds, PageRect, Raster};
+#[cfg(test)]
+use crate::document::Raster;
+use crate::document::{Page as DisplayPage, PageContentBounds, PageRect};
 use hayro::{
     hayro_interpret::{
         BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
@@ -12,7 +14,7 @@ use hayro::{
         object::{Array, Dict, Rect as PdfRect},
         page::Page,
     },
-    kurbo::{Affine, BezPath, Join, PathEl, Rect, Shape},
+    kurbo::{Affine, BezPath, Cap, Join, PathEl, Point, Rect, Shape},
 };
 use std::{
     collections::HashMap,
@@ -29,18 +31,21 @@ impl FixedPdf {
         let page = self.pages.get(index)?;
         let full = Rect::new(0.0, 0.0, page.width, page.height);
         let source = &self.pdf.pages()[index];
-        let all_sides =
+        let (all_sides, visible, blank) =
             if self.failed_geometry.binary_search(&index).is_ok() || !readable_contents(source) {
-                full
+                (full, full, false)
             } else {
                 measure(source, full)
             };
         Some(PageContentBounds {
             top_bottom: page_rect(Rect::new(full.x0, all_sides.y0, full.x1, all_sides.y1)),
             all_sides: page_rect(all_sides),
+            visible: page_rect(visible),
+            blank,
         })
     }
 
+    #[cfg(test)]
     pub fn checked_content_bounds(
         &self,
         index: usize,
@@ -55,9 +60,24 @@ impl FixedPdf {
             width: page.width,
             height: page.height,
         };
-        if proposed == full {
-            return Some(full);
-        }
+        Some(
+            if page.crop_is_clear(proposed, (raster.width, raster.height), &raster.rgba, theme) {
+                proposed
+            } else {
+                full
+            },
+        )
+    }
+}
+
+impl DisplayPage {
+    pub fn crop_is_clear(
+        self,
+        proposed: PageRect,
+        (wide, high): (usize, usize),
+        rgba: &[u8],
+        theme: Theme,
+    ) -> bool {
         let [x0, y0, x1, y1] = [
             proposed.x,
             proposed.y,
@@ -67,52 +87,44 @@ impl FixedPdf {
         if ![x0, y0, x1, y1].into_iter().all(f64::is_finite)
             || x0 < 0.0
             || y0 < 0.0
-            || x1 > page.width
-            || y1 > page.height
+            || x1 > self.width + 1e-8
+            || y1 > self.height + 1e-8
             || x1 <= x0
             || y1 <= y0
-            || raster.width == 0
-            || raster.height == 0
-            || raster
-                .width
-                .checked_mul(raster.height)
-                .and_then(|n| n.checked_mul(4))
-                != Some(raster.rgba.len())
+            || wide == 0
+            || high == 0
+            || wide.checked_mul(high).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
         {
-            return Some(full);
+            return false;
         }
-        let left = (x0 / page.width * raster.width as f64).ceil() as usize;
-        let right = (x1 / page.width * raster.width as f64).floor() as usize;
-        let top = (y0 / page.height * raster.height as f64).ceil() as usize;
-        let bottom = (y1 / page.height * raster.height as f64).floor() as usize;
+        let left = (x0 / self.width * wide as f64).ceil() as usize;
+        let right = ((x1 / self.width * wide as f64).floor() as usize).min(wide);
+        let top = (y0 / self.height * high as f64).ceil() as usize;
+        let bottom = ((y1 / self.height * high as f64).floor() as usize).min(high);
         if left >= right || top >= bottom {
-            return Some(full);
+            return false;
         }
         let paper = match theme {
             Theme::Light => [255, 255, 255, 255],
             Theme::Dark => [26, 26, 26, 255],
         };
         let differs = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().any(|px| *px != paper);
-        let spills = raster
-            .rgba
-            .chunks_exact(raster.width * 4)
-            .enumerate()
-            .any(|(y, row)| {
-                if y < top || y >= bottom {
-                    differs(row)
-                } else {
-                    differs(&row[..left * 4]) || differs(&row[right * 4..])
-                }
-            });
-        Some(if spills { full } else { proposed })
+        !rgba.chunks_exact(wide * 4).enumerate().any(|(y, row)| {
+            if y < top || y >= bottom {
+                differs(row)
+            } else {
+                differs(&row[..left * 4]) || differs(&row[right * 4..])
+            }
+        })
     }
 }
 
-fn measure(source: &Page<'_>, full: Rect) -> Rect {
+fn measure(source: &Page<'_>, full: Rect) -> (Rect, Rect, bool) {
     let transform = source.initial_transform(true).to_kurbo();
     let mut device = Bounds {
         page: full,
         painted: None,
+        visible: None,
         clips: Vec::new(),
         groups: 0,
         type3: 0,
@@ -121,7 +133,7 @@ fn measure(source: &Page<'_>, full: Rect) -> Rect {
         outlines: HashMap::new(),
     };
     if !device.add_annotations(source, transform) {
-        return full;
+        return (full, full, false);
     }
     let uncertainty = Arc::new(AtomicBool::new(false));
     let found = uncertainty.clone();
@@ -141,9 +153,14 @@ fn measure(source: &Page<'_>, full: Rect) -> Rect {
         || !device.clips.is_empty()
         || device.groups != 0
     {
-        return full;
+        return (full, full, false);
     }
-    device.painted.unwrap_or(full)
+    let padded = device.painted.unwrap_or(full);
+    (
+        padded,
+        device.visible.unwrap_or(padded),
+        device.painted.is_none(),
+    )
 }
 
 fn page_rect(b: Rect) -> PageRect {
@@ -164,6 +181,7 @@ struct Clip {
 struct Bounds {
     page: Rect,
     painted: Option<Rect>,
+    visible: Option<Rect>,
     clips: Vec<Clip>,
     groups: usize,
     type3: usize,
@@ -172,10 +190,10 @@ struct Bounds {
     outlines: HashMap<u128, Option<Rect>>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy)]
 enum Mark {
     Path,
-    Segment,
+    Segment(Point, Point),
     Glyph,
 }
 
@@ -204,12 +222,16 @@ impl Bounds {
     }
 
     fn add(&mut self, extent: Rect, edge_artwork: bool) {
-        if !extent.is_finite() {
+        self.add_extents(extent, extent, edge_artwork);
+    }
+
+    fn add_extents(&mut self, nominal: Rect, conservative: Rect, edge_artwork: bool) {
+        if !nominal.is_finite() || !conservative.is_finite() {
             self.uncertain = true;
             return;
         }
         let clip = self.clips.last().map_or(self.page, |clip| clip.bounds);
-        let visible = extent.intersect(clip);
+        let visible = nominal.intersect(clip);
         if edge_artwork && visible.area() > 0.0 {
             let inset = self.page.inset(-EDGE_ARTWORK_INSET);
             if visible.x0 <= inset.x0
@@ -218,11 +240,15 @@ impl Bounds {
                 || visible.y1 >= inset.y1
             {
                 self.painted = Some(self.page);
+                self.visible = Some(self.page);
                 return;
             }
         }
         let pad = self.padding;
-        let padded = extent
+        if visible.area() > 0.0 {
+            self.visible = Some(self.visible.map_or(visible, |b| b.union(visible)));
+        }
+        let padded = conservative
             .inflate(pad, pad)
             .intersect(clip.inflate(pad, pad))
             .intersect(self.page);
@@ -231,36 +257,54 @@ impl Bounds {
         }
     }
 
-    fn stroke(&mut self, extent: Rect, transform: Affine, stroke: &StrokeProps, mark: &Mark) {
+    fn stroke(&mut self, extent: Rect, transform: Affine, stroke: &StrokeProps, mark: Mark) {
         let [a, b, c, d, _, _] = transform.as_coeffs();
         let magnification = a.hypot(b).max(c.hypot(d));
-        let minimum = if *mark == Mark::Glyph { 0.25 } else { 1.0 };
-        let width = f64::from(stroke.line_width).max(minimum * self.padding / magnification);
-        let miter = if *mark != Mark::Segment && stroke.line_join == Join::Miter {
+        let minimum = if matches!(mark, Mark::Glyph) {
+            0.25
+        } else {
+            1.0
+        };
+        let width = f64::from(stroke.line_width).max(minimum / magnification);
+        let guarded_width =
+            f64::from(stroke.line_width).max(minimum * self.padding / magnification);
+        let miter = if !matches!(mark, Mark::Segment(..)) && stroke.line_join == Join::Miter {
             f64::from(stroke.miter_limit)
         } else {
             1.0
         };
-        let distance = width * miter.max(std::f64::consts::SQRT_2) / 2.0;
-        self.add(
-            transform.transform_rect_bbox(extent.inflate(distance, distance)),
-            false,
-        );
+        let stroke_box = |width: f64| {
+            let distance = width * miter.max(std::f64::consts::SQRT_2) / 2.0;
+            transform.transform_rect_bbox(extent.inflate(distance, distance))
+        };
+        let nominal = match mark {
+            Mark::Segment(start, end) if start != end && stroke.line_cap == Cap::Butt => {
+                let tangent = (end - start).normalize();
+                let normal_x = -tangent.y * width / 2.0;
+                let normal_y = tangent.x * width / 2.0;
+                Rect::from_points(transform * start, transform * end).inflate(
+                    (a * normal_x + c * normal_y).abs(),
+                    (b * normal_x + d * normal_y).abs(),
+                )
+            }
+            _ => stroke_box(width),
+        };
+        self.add_extents(nominal, stroke_box(guarded_width), false);
     }
 
     fn mark(&mut self, extent: Rect, props: &DrawProps<'_>, mode: &DrawMode, mark: Mark) {
         match mode {
             DrawMode::Fill(_) => self.add(
                 props.transform.transform_rect_bbox(extent),
-                mark != Mark::Glyph,
+                !matches!(mark, Mark::Glyph),
             ),
-            DrawMode::Stroke(stroke) => self.stroke(extent, props.transform, stroke, &mark),
+            DrawMode::Stroke(stroke) => self.stroke(extent, props.transform, stroke, mark),
             DrawMode::FillAndStroke(_, stroke) => {
                 self.add(
                     props.transform.transform_rect_bbox(extent),
-                    mark != Mark::Glyph,
+                    !matches!(mark, Mark::Glyph),
                 );
-                self.stroke(extent, props.transform, stroke, &mark);
+                self.stroke(extent, props.transform, stroke, mark);
             }
             DrawMode::Invisible => {}
         }
@@ -284,10 +328,9 @@ impl Bounds {
 impl<'a> Device<'a> for Bounds {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
         if !path.is_empty() {
-            let shape = if matches!(path.elements(), [PathEl::MoveTo(_), PathEl::LineTo(_)]) {
-                Mark::Segment
-            } else {
-                Mark::Path
+            let shape = match path.elements() {
+                [PathEl::MoveTo(start), PathEl::LineTo(end)] => Mark::Segment(*start, *end),
+                _ => Mark::Path,
             };
             self.mark(path.control_box(), &props, mode, shape);
         }

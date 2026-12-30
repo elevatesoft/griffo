@@ -14,7 +14,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSMutableAttributedString, NSNotification, NSNotificationCenter, NSPoint, NSRange, NSRect,
-    NSString, ns_string,
+    NSSize, NSString, ns_string,
 };
 
 use crate::colors::{ACCENTS, Appearance, Choice, Pick, Prefs, Rgb, SELECTS, by_theme, ink, paper};
@@ -23,17 +23,24 @@ use super::{
     control::{Control, Field, Kind, cancel_later, later},
     font_list::FontList,
     layout::rect,
+    margins::Mode,
     motion::{self, Spring},
-    paper::{Weight, color, hairline, label, secondary, theme},
+    paper::{Weight, color, hairline, label, secondary, text_width, theme},
     prefs, typeface,
 };
 
 const MOTION: f64 = 100.0;
-const ROWS: [f64; 2] = [140.0, 180.0];
-const FONT: f64 = 220.0;
+const MARGINS: f64 = MOTION + 40.0;
+const ROWS: [f64; 2] = [MARGINS + 40.0, MARGINS + 80.0];
+const FONT: f64 = MARGINS + 120.0;
 const FONT_TAG: isize = 2;
-const CLOSED: f64 = 264.0;
-const OPEN: f64 = 480.0;
+const CLOSED: f64 = FONT + 44.0;
+const OPEN: f64 = CLOSED + 216.0;
+const MARGIN_CHOICES: [(&str, Mode); 3] = [
+    ("Original", Mode::Original),
+    ("Top and bottom", Mode::Vertical),
+    ("All sides", Mode::All),
+];
 
 struct Row {
     dots: Vec<Retained<Control>>,
@@ -57,6 +64,7 @@ pub(super) struct SettingsState {
     open: Cell<bool>,
     height: Cell<Spring>,
     words: RefCell<Vec<Retained<Control>>>,
+    margin_words: RefCell<Vec<Retained<Control>>>,
     motion: RefCell<Vec<Retained<Control>>>,
     rows: RefCell<Vec<Row>>,
     editing: Cell<Option<usize>>,
@@ -101,6 +109,14 @@ define_class!(
             };
             super::set_appearance(appearance);
             self.refresh();
+        }
+
+        #[unsafe(method(pickPageMargins:))]
+        fn pick_page_margins(&self, sender: &NSControl) {
+            if let Some((_, mode)) = MARGIN_CHOICES.get(sender.tag() as usize) {
+                super::set_page_margins(*mode);
+                self.refresh();
+            }
         }
 
         #[unsafe(method(pickMotion:))]
@@ -321,6 +337,11 @@ impl Settings {
         *view.ivars().words.borrow_mut() =
             words(&["System", "Light", "Dark"], 60.0, sel!(pickAppearance:));
         *view.ivars().motion.borrow_mut() = words(&["Off", "On"], MOTION, sel!(pickMotion:));
+        *view.ivars().margin_words.borrow_mut() = words(
+            &MARGIN_CHOICES.map(|(name, _)| name),
+            MARGINS,
+            sel!(pickPageMargins:),
+        );
         let names = [
             ["Black or white", "Red", "Orange", "Green", "Blue", "Violet"],
             ["Gray", "Yellow", "Orange", "Green", "Blue", "Pink"],
@@ -548,6 +569,7 @@ impl Settings {
     pub fn refresh(&self) {
         let theme = theme(self);
         let mut prefs = prefs::get();
+        let margins = Mode::get();
         for (words, chosen, top) in [
             (&self.ivars().words, prefs.appearance as usize, 60.0),
             (
@@ -562,6 +584,26 @@ impl Settings {
                 word.setFrameOrigin(NSPoint::new(x, top - 6.0));
                 x += word.frame().size.width + 4.0;
             }
+        }
+        let mut x = 144.0;
+        for (word, (name, mode)) in self
+            .ivars()
+            .margin_words
+            .borrow()
+            .iter()
+            .zip(MARGIN_CHOICES)
+        {
+            let current = mode == margins;
+            let weight = if current {
+                Weight::Medium
+            } else {
+                Weight::Regular
+            };
+            let width = text_width(name, 13.0, weight);
+            word.set_current(current);
+            word.setFrameOrigin(NSPoint::new(x, MARGINS - 6.0));
+            word.setFrameSize(NSSize::new(width.ceil() + 16.0, 28.0));
+            x += width + 20.0;
         }
         self.name_font();
         for (index, row) in self.ivars().rows.borrow().iter().enumerate() {
@@ -682,6 +724,7 @@ impl Settings {
         title.draw(x, 8.0);
         text("Appearance", 13.0, ink(theme), 24.0, 60.0);
         text("Reduce motion", 13.0, ink(theme), 24.0, MOTION);
+        text("Page margins", 13.0, ink(theme), 24.0, MARGINS);
         text("Accent color", 13.0, ink(theme), 24.0, ROWS[0]);
         text("Select color", 13.0, ink(theme), 24.0, ROWS[1]);
         text("Interface font", 13.0, ink(theme), 24.0, FONT);
