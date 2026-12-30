@@ -16,15 +16,20 @@ cargo check --locked --target "$target"
 cargo test --locked --target "$target"
 ```
 
-Keep the pin in `rust-toolchain.toml`. Use `route.md` and count the actual locked graph. The starting shell has a native window, menu, Open and Show in Folder, basic appearance and motion settings, GTK label shaping, and a theme reveal. A file selection does not render a document until the reader is wired. Save, edit and print/find/zoom actions are not implemented in this shell. It was cross-type-checked on macOS without GTK library probing; native linking, Linux unit test execution, desktop behavior and visual fidelity are not yet verified. Record baseline shared-module warnings separately from warnings in new code. The repository's `scripts/ci.sh` contains Mac-only app checks and is not the Linux test runner.
+Keep the pin in `rust-toolchain.toml`. Use `route.md` and count the actual locked graph. The starting shell has a native window, menu, Open and Show in Folder, Preferences, About, Licenses, GTK label shaping, and a theme reveal. A file selection does not render a document until the reader is wired. Save, edit and print/find/zoom actions are not implemented in this shell. It was cross-type-checked on macOS without GTK library probing; native linking, Linux unit test execution, desktop behavior and visual fidelity are not yet verified. Record baseline shared-module warnings separately from warnings in new code. The repository's `scripts/ci.sh` contains Mac-only app checks and is not the Linux test runner.
 
 ## 2. Native shell, input and headless smoke
 
-Verify the GTK shell and finish the document canvas and final title-strip states as the reader comes online. Check desktop button order, keyboard focus/shortcuts, native close/drag/resize and server-decoration negotiation (`GTK_CSD=0` explicitly uses the no-buttons layout). Expose UI controls as actual accessible widgets/actions. Build with:
+Verify the GTK shell and finish the document canvas and final title-strip states as the reader comes online. Check desktop button order, keyboard focus/shortcuts, native close/drag/resize and server-decoration negotiation (`GTK_CSD=0` explicitly uses the no-buttons layout). Expose UI controls as actual accessible widgets/actions. Build and stage the debug binary and installation data without a system install:
 
 ```bash
 cargo build --locked --target "$target"
-bin="$(pwd)/target/$target/debug/griffo"
+stage="$(mktemp -d)"
+bin="$stage/bin/griffo"
+install -Dm755 "target/$target/debug/griffo" "$bin"
+python3 scripts/prepare-linux-bundle.py "$stage"
+test -s "$stage/share/griffo/licenses/index.tsv"
+test -s "$stage/share/applications/com.elevatesoft.Griffo.desktop"
 ```
 
 Run X11 under Xvfb:
@@ -68,6 +73,8 @@ dbus-run-session -- bash -eu -c '
 
 Kiosk Weston is a protocol/map/render smoke, not a window placement reference. An Xvfb server without a real window manager likewise cannot prove decorations or desktop integration. If Weston is unavailable, report the actual startup error and keep the X11 smoke; never run under XWayland and label that native Wayland. Unit-test the app's decoration and placement policy with mocked work areas/desktop settings. Add a deterministic check that visible controls have names, roles, focus and actions; test real AT-SPI separately.
 
+Use the staged binary for About captures too. For an unstaged binary, set `GRIFFO_LINUX_LICENSES_DIR` to `$stage/share/griffo/licenses`. Compare the notice manifest with the locked **Linux** normal runtime dependency graph, not the Mac sample text or build-only proc macros. The SVG loader is supplied by the system `librsvg2-common` package. With a temporary `XDG_CONFIG_HOME`, change the accent, custom color and interface font, relaunch and verify that they persisted. Traverse Preferences → About → Licenses and back by keyboard; check that expanding one notice closes the previous one, and that the notice body can be selected.
+
 ## 3. Integrate shared reader and platform services
 
 Use `architecture.md`. Enable common flow parsing through the agreed extraction, but keep native text shaping/selection, read-only PDF rendering and file dialogs in the shell. Connect an Open-with/command-line file, Open, drag-and-drop, print, WM close, and cancel/failure paths. Implement the title menu, sidebar/outline/find, preferences, all three margins, document errors and the no-buttons layout. Use fresh temporary XDG config in checks. Add unit tests for position/index conversion, mode/crop intent, viewport anchor with sidebar and disabled file actions. Under virtual displays open synthetic PDF, DOCX, RTF, Markdown and text plus truncated/unsupported examples; verify first draw, find wraps with counts, selection/copy, resize and stable scroll position. Test the GTK file chooser fallback without claiming that it proves portal selection. Enable edits and save only after the independent verifier/publication tests in `architecture.md`; otherwise exercise the refusal and state that editing is gated.
@@ -80,7 +87,7 @@ For the intermediate frames run `python3 scripts/check-linux-reveal.py old.png n
 
 Use an app-owned test render entry for content PNGs: fixed viewport, document/scroll offset, clock, desktop flavor, button layout, focus and theme. Drive real widgets through their allocated size and GTK/GSK drawing; capture app content separately from WM shadows. Render at 1x and 2x (Xvfb or render-only), and at real 1.25x surface scale if a compositor can provide it; otherwise render the same scene at an explicit 1.25x device transform in the test harness and mark real fractional output pending. Scaling a captured 1x screenshot to 1.25x or changing font DPI is not equivalent. Record the reported surface scale and pixel dimensions with each capture.
 
-For each state in `artboards/README.md`, map the source from its 2x grid to the target device pixels for side-by-side/diff. Use a nearest-neighbor transform on masks or independently rasterized shape coordinates when measuring thin rules; resample reference imagery with Lanczos for the preview, not as the proof of a one-pixel stroke. For same-size crops:
+For each state in `artboards/README.md`, map the source from its 2x grid to the target device pixels for side-by-side/diff. Convert the tagged Display P3 reference and the native capture to a common color space before comparing color values. Use a nearest-neighbor transform on masks or independently rasterized shape coordinates when measuring thin rules; resample reference imagery with Lanczos for the preview, not as the proof of a one-pixel stroke. For same-size crops:
 
 ```bash
 compare -metric AE reference.png captured.png diff.png

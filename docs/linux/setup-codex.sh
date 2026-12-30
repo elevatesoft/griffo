@@ -25,7 +25,7 @@ fi
 "${admin[@]}" apt-get -o Acquire::Retries=3 update
 "${admin[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 \
     install -y --no-install-recommends \
-    build-essential binutils ca-certificates curl file pkg-config libgtk-4-dev \
+    build-essential binutils ca-certificates curl file pkg-config libgtk-4-dev librsvg2-common \
     xvfb xauth x11-utils xdotool weston dbus-x11 imagemagick python3-pil \
     fonts-cantarell fonts-inter fonts-noto-core xdg-utils
 pkg-config --atleast-version=4.14 gtk4
