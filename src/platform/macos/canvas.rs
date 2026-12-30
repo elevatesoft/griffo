@@ -2,29 +2,24 @@ use std::{
     cell::RefCell,
     collections::{HashSet, VecDeque},
     ops::Range,
-    path::PathBuf,
     ptr,
     sync::{Once, OnceLock},
 };
 
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
-    rc::Retained,
-    runtime::{NSObjectProtocol, ProtocolObject},
-    sel,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, rc::Retained,
+    runtime::NSObjectProtocol, sel,
 };
 use objc2_app_kit::{
     NSBezierPath, NSBitmapImageRep, NSClipView, NSColorSpace, NSCompositingOperation,
-    NSDeviceRGBColorSpace, NSDownArrowFunctionKey, NSDragOperation, NSDraggingDestination,
-    NSDraggingInfo, NSEndFunctionKey, NSEvent, NSEventModifierFlags, NSHomeFunctionKey, NSImage,
-    NSImageCacheMode, NSLeftArrowFunctionKey, NSMenuItem, NSMenuItemValidation,
-    NSPageDownFunctionKey, NSPageUpFunctionKey, NSPasteboard, NSPasteboardTypeFileURL,
+    NSDeviceRGBColorSpace, NSDownArrowFunctionKey, NSEndFunctionKey, NSEvent, NSEventModifierFlags,
+    NSHomeFunctionKey, NSImage, NSImageCacheMode, NSLeftArrowFunctionKey, NSMenuItem,
+    NSMenuItemValidation, NSPageDownFunctionKey, NSPageUpFunctionKey, NSPasteboard,
     NSPasteboardTypeString, NSRectFill, NSRightArrowFunctionKey, NSScrollView,
     NSUpArrowFunctionKey, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
-    NSArray, NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize, NSString,
-    NSURL,
+    NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize, NSString,
 };
 
 use crate::{
@@ -195,23 +190,6 @@ define_class!(
             item.action() != Some(sel!(copy:)) || self.selected_range().is_some()
         }
     }
-
-    unsafe impl NSDraggingDestination for Canvas {
-        #[allow(non_snake_case)]
-        #[unsafe(method(draggingEntered:))]
-        fn draggingEntered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if dropped_file(sender).is_some() { NSDragOperation::Copy } else { NSDragOperation::None }
-        }
-
-        #[allow(non_snake_case)]
-        #[unsafe(method(performDragOperation:))]
-        fn performDragOperation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            if let Some(path) = dropped_file(sender) {
-                super::open(path);
-                true
-            } else { false }
-        }
-    }
 );
 
 impl Canvas {
@@ -235,7 +213,6 @@ impl Canvas {
         let view: Retained<Self> = unsafe {
             objc2::msg_send![super(this), initWithFrame: rect(0.0, 0.0, size.width, size.height)]
         };
-        view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
         view.resize(size);
         view
     }
@@ -1096,16 +1073,6 @@ fn rep_image(rep: &NSBitmapImageRep, size: NSSize) -> Retained<NSImage> {
 pub(super) fn bitmap_image(raster: Raster) -> Option<Retained<NSImage>> {
     let size = NSSize::new(raster.width as f64, raster.height as f64);
     Some(rep_image(&*bitmap_rep(raster)?, size))
-}
-
-fn dropped_file(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
-    let value = sender
-        .draggingPasteboard()
-        .stringForType(unsafe { NSPasteboardTypeFileURL })?;
-    NSURL::URLWithString(&value)
-        .filter(|url| url.isFileURL())?
-        .path()
-        .map(|path| PathBuf::from(path.to_string()))
 }
 
 #[cfg(test)]
