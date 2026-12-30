@@ -92,6 +92,7 @@ struct Reader {
     after_save: Option<Leave>,
     restore: Option<Restore>,
     margin_fraction: Option<f64>,
+    defer_pdf_show: bool,
 }
 
 const PAGE_DELETION: bool = false;
@@ -1056,6 +1057,24 @@ impl App {
         }
     }
 
+    fn reveal_ready_pdf(&self, canvas: &Canvas) {
+        if !canvas.ready() {
+            return;
+        }
+        let first_window = {
+            let mut s = self.ivars().reader.borrow_mut();
+            if std::mem::take(&mut s.defer_pdf_show) {
+                s.window.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(window) = first_window {
+            window.makeKeyAndOrderFront(None);
+        }
+        self.start_reveal();
+    }
+
     fn recheck_problem(&self) {
         let reopen = {
             let mut s = self.ivars().reader.borrow_mut();
@@ -1217,9 +1236,7 @@ impl App {
                         canvas.mark_unreadable(key.page);
                         pages.mark_unreadable(key.page);
                     }
-                    if canvas.ready() {
-                        self.start_reveal();
-                    }
+                    self.reveal_ready_pdf(&canvas);
                 }
             }
             Response::Text(page, glyphs) => {
@@ -1236,9 +1253,7 @@ impl App {
                     if canvas.received_margins(page, bounds) {
                         self.layout_page_margins();
                     }
-                    if canvas.ready() {
-                        self.start_reveal();
-                    }
+                    self.reveal_ready_pdf(&canvas);
                 }
             }
             Response::Outline(_, entries) => {
@@ -1313,6 +1328,7 @@ impl App {
     ) {
         let mtm = self.mtm();
         let existing = self.ivars().reader.borrow().window.clone();
+        let first_window = existing.is_none();
         let fullscreen_size = existing
             .as_ref()
             .filter(|window| window.styleMask().contains(NSWindowStyleMask::FullScreen))
@@ -1339,7 +1355,7 @@ impl App {
                         page,
                         NSSize::new(
                             available.size.width * 0.94,
-                            available.size.height * 0.94 - STRIP,
+                            (available.size.height * 0.94 - STRIP).min(880.0),
                         ),
                     )
                 },
@@ -1401,6 +1417,8 @@ impl App {
             scroll.setDocumentView(Some(&canvas));
             canvas
         });
+        let defer_pdf_show =
+            first_window && canvas.as_ref().is_some_and(|canvas| canvas.trims_margins());
         root.addSubview(&scroll);
         let strip = TitleStrip::new(mtm, rect(0.0, body.height, size.width, STRIP), self, fixed);
         strip.setClipsToBounds(true);
@@ -1451,6 +1469,7 @@ impl App {
             });
             s.outline_wanted = fixed;
             s.margin_fraction = fixed.then_some(1.0);
+            s.defer_pdf_show = defer_pdf_show;
             s.document += 1;
             s.edits.clear();
             s.restore.take()
@@ -1480,7 +1499,9 @@ impl App {
             self.enable_flow_sidebar(flow);
             flow.watch_scroll(scrolled);
         }
-        window.makeKeyAndOrderFront(None);
+        if !defer_pdf_show {
+            window.makeKeyAndOrderFront(None);
+        }
         if let Some(canvas) = canvas {
             window.makeFirstResponder(Some(&canvas));
             if let Some(restore) = restore {

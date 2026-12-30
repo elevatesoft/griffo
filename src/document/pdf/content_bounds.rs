@@ -31,15 +31,16 @@ impl FixedPdf {
         let page = self.pages.get(index)?;
         let full = Rect::new(0.0, 0.0, page.width, page.height);
         let source = &self.pdf.pages()[index];
-        let (all_sides, blank) =
+        let (all_sides, visible, blank) =
             if self.failed_geometry.binary_search(&index).is_ok() || !readable_contents(source) {
-                (full, false)
+                (full, full, false)
             } else {
                 measure(source, full)
             };
         Some(PageContentBounds {
             top_bottom: page_rect(Rect::new(full.x0, all_sides.y0, full.x1, all_sides.y1)),
             all_sides: page_rect(all_sides),
+            visible: page_rect(visible),
             blank,
         })
     }
@@ -118,11 +119,12 @@ impl DisplayPage {
     }
 }
 
-fn measure(source: &Page<'_>, full: Rect) -> (Rect, bool) {
+fn measure(source: &Page<'_>, full: Rect) -> (Rect, Rect, bool) {
     let transform = source.initial_transform(true).to_kurbo();
     let mut device = Bounds {
         page: full,
         painted: None,
+        visible: None,
         clips: Vec::new(),
         groups: 0,
         type3: 0,
@@ -131,7 +133,7 @@ fn measure(source: &Page<'_>, full: Rect) -> (Rect, bool) {
         outlines: HashMap::new(),
     };
     if !device.add_annotations(source, transform) {
-        return (full, false);
+        return (full, full, false);
     }
     let uncertainty = Arc::new(AtomicBool::new(false));
     let found = uncertainty.clone();
@@ -151,9 +153,14 @@ fn measure(source: &Page<'_>, full: Rect) -> (Rect, bool) {
         || !device.clips.is_empty()
         || device.groups != 0
     {
-        return (full, false);
+        return (full, full, false);
     }
-    (device.painted.unwrap_or(full), device.painted.is_none())
+    let padded = device.painted.unwrap_or(full);
+    (
+        padded,
+        device.visible.unwrap_or(padded),
+        device.painted.is_none(),
+    )
 }
 
 fn page_rect(b: Rect) -> PageRect {
@@ -174,6 +181,7 @@ struct Clip {
 struct Bounds {
     page: Rect,
     painted: Option<Rect>,
+    visible: Option<Rect>,
     clips: Vec<Clip>,
     groups: usize,
     type3: usize,
@@ -228,10 +236,14 @@ impl Bounds {
                 || visible.y1 >= inset.y1
             {
                 self.painted = Some(self.page);
+                self.visible = Some(self.page);
                 return;
             }
         }
         let pad = self.padding;
+        if visible.area() > 0.0 {
+            self.visible = Some(self.visible.map_or(visible, |b| b.union(visible)));
+        }
         let padded = extent
             .inflate(pad, pad)
             .intersect(clip.inflate(pad, pad))

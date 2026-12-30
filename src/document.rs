@@ -54,6 +54,7 @@ pub(crate) struct PageRect {
 pub(crate) struct PageContentBounds {
     pub top_bottom: PageRect,
     pub all_sides: PageRect,
+    pub visible: PageRect,
     pub blank: bool,
 }
 

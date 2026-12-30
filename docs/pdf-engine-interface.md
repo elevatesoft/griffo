@@ -41,10 +41,11 @@ indistinguishable from a scan to this heuristic.
 `FixedPdf::content_bounds(index) -> Option<PageContentBounds>` estimates the
 visible content envelope in the same top-left, cropped, rotated page points
 as search results. `top_bottom` and `all_sides` are `PageRect`s from the same
-pass. `top_bottom` keeps `x = 0` and the original page width. Use
-`all_sides` for sampling left and right margins separately on original odd
-and even pages; it does not average away the binding inset. Original is
-the default and never calls this method.
+pass. `top_bottom` keeps `x = 0` and the original page width. The reader
+uses the `visible` extent before safety padding to place the whitespace
+caps and sample left and right margins separately on original odd and
+even pages. It then verifies the resulting crop against the displayed bitmap.
+Original is the default and never calls this method.
 
 The pass includes paint geometry even when ink is faint or glyph text is
 unavailable, along with annotation and widget rectangles. It ignores a

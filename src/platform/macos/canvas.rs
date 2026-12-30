@@ -320,6 +320,10 @@ impl Canvas {
         self.ivars().borrow().margins.width_fraction()
     }
 
+    pub fn trims_margins(&self) -> bool {
+        self.ivars().borrow().margins.mode != Mode::Original
+    }
+
     pub fn layout_margins(&self, size: NSSize) {
         self.relayout(size, true);
     }

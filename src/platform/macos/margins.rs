@@ -109,7 +109,12 @@ impl Margins {
         pages[visible]
             .iter()
             .map(|p| p.index)
-            .chain(self.sample.iter().copied())
+            .chain(
+                self.sample
+                    .iter()
+                    .copied()
+                    .filter(|_| self.mode == Mode::All),
+            )
             .chain(pages[end..].iter().take(4).map(|p| p.index))
             .chain(pages.get(start).map(|p| p.index))
             .find(|p| !self.measured.contains_key(p))
@@ -169,9 +174,8 @@ impl Margins {
         let (y, height) = if bounds.blank {
             (0.0, page.height.min(TOP_BOTTOM * 2.0))
         } else {
-            let y = (bounds.top_bottom.y - TOP_BOTTOM).max(0.0);
-            let end =
-                (bounds.top_bottom.y + bounds.top_bottom.height + TOP_BOTTOM).min(page.height);
+            let y = (bounds.visible.y - TOP_BOTTOM).max(0.0);
+            let end = (bounds.visible.y + bounds.visible.height + TOP_BOTTOM).min(page.height);
             (y, end - y)
         };
         let vertical = PageRect { y, height, ..whole };
@@ -183,10 +187,10 @@ impl Margins {
             .min(page.width - width)
             .max(0.0);
         if !bounds.blank
-            && (bounds.all_sides.x < x + MIN_SIDE.min(bounds.all_sides.x)
-                || bounds.all_sides.x + bounds.all_sides.width
+            && (bounds.visible.x < x + MIN_SIDE.min(bounds.visible.x)
+                || bounds.visible.x + bounds.visible.width
                     > x + width
-                        - MIN_SIDE.min(page.width - bounds.all_sides.x - bounds.all_sides.width))
+                        - MIN_SIDE.min(page.width - bounds.visible.x - bounds.visible.width))
         {
             whole
         } else {
@@ -215,7 +219,7 @@ impl Margins {
             if let Some(b) =
                 self.measured[&page.index].filter(|b| !b.blank && b.all_sides != full(page))
             {
-                let b = b.all_sides;
+                let b = b.visible;
                 let parity = &mut margins[page.index % 2];
                 parity[0].push((b.x - SIDES).max(0.0) / page.width);
                 parity[1].push((page.width - b.x - b.width - SIDES).max(0.0) / page.width);
@@ -268,13 +272,15 @@ mod tests {
             height: 600.0,
             ..full(page)
         };
+        let all_sides = PageRect {
+            x: left,
+            width: page.width - left - right,
+            ..top_bottom
+        };
         PageContentBounds {
-            all_sides: PageRect {
-                x: left,
-                width: page.width - left - right,
-                ..top_bottom
-            },
+            all_sides,
             top_bottom,
+            visible: all_sides,
             blank: false,
         }
     }
@@ -327,6 +333,7 @@ mod tests {
         let full_bounds = PageContentBounds {
             all_sides: full(edge),
             top_bottom: full(edge),
+            visible: full(edge),
             blank: false,
         };
         trim.record(edge.index, Some(full_bounds), &pages, false);
