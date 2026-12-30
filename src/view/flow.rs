@@ -38,7 +38,7 @@ use crate::document::{OutlineEntry, Theme};
 
 const SCALE: f64 = 4.0 / 3.0;
 const MAX_HEIGHT: f64 = 100_000_000.0;
-const TOP_INSET: f64 = 70.0;
+const TOP_INSET: f64 = 64.0;
 
 #[derive(Clone)]
 pub(crate) struct FlowView {
