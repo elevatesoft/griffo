@@ -91,7 +91,7 @@ impl Margins {
         for indices in parity {
             let count = indices.len().min(12);
             for n in 0..count {
-                let page = indices[n * (indices.len() - 1) / (count - 1).max(1)];
+                let page = indices[(2 * n + 1) * indices.len() / (2 * count)];
                 if !self.sample.contains(&page) {
                     self.sample.push(page);
                 }
@@ -305,6 +305,17 @@ mod tests {
         assert!((crop.y - 78.4).abs() < 1e-8);
         assert!((crop.height - 643.2).abs() < 1e-8);
         assert_eq!(trim.width_fraction(), 1.0);
+    }
+
+    #[test]
+    fn all_sides_samples_each_group_interior_in_addition_to_visible_pages() {
+        let pages: Vec<_> = (0..480).map(page).collect();
+        let trim = Margins::with_mode(Mode::All, &pages);
+        let expected = [0, 1]
+            .into_iter()
+            .chain((0..2).flat_map(|parity| (0..12).map(move |n| 20 + 40 * n + parity)))
+            .collect::<Vec<_>>();
+        assert_eq!(trim.sample, expected);
     }
 
     #[test]
