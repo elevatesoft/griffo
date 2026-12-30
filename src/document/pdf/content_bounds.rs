@@ -14,7 +14,7 @@ use hayro::{
         object::{Array, Dict, Rect as PdfRect},
         page::Page,
     },
-    kurbo::{Affine, BezPath, Join, PathEl, Rect, Shape},
+    kurbo::{Affine, BezPath, Cap, Join, PathEl, Point, Rect, Shape},
 };
 use std::{
     collections::HashMap,
@@ -190,10 +190,10 @@ struct Bounds {
     outlines: HashMap<u128, Option<Rect>>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy)]
 enum Mark {
     Path,
-    Segment,
+    Segment(Point, Point),
     Glyph,
 }
 
@@ -222,12 +222,16 @@ impl Bounds {
     }
 
     fn add(&mut self, extent: Rect, edge_artwork: bool) {
-        if !extent.is_finite() {
+        self.add_extents(extent, extent, edge_artwork);
+    }
+
+    fn add_extents(&mut self, nominal: Rect, conservative: Rect, edge_artwork: bool) {
+        if !nominal.is_finite() || !conservative.is_finite() {
             self.uncertain = true;
             return;
         }
         let clip = self.clips.last().map_or(self.page, |clip| clip.bounds);
-        let visible = extent.intersect(clip);
+        let visible = nominal.intersect(clip);
         if edge_artwork && visible.area() > 0.0 {
             let inset = self.page.inset(-EDGE_ARTWORK_INSET);
             if visible.x0 <= inset.x0
@@ -244,7 +248,7 @@ impl Bounds {
         if visible.area() > 0.0 {
             self.visible = Some(self.visible.map_or(visible, |b| b.union(visible)));
         }
-        let padded = extent
+        let padded = conservative
             .inflate(pad, pad)
             .intersect(clip.inflate(pad, pad))
             .intersect(self.page);
@@ -253,36 +257,54 @@ impl Bounds {
         }
     }
 
-    fn stroke(&mut self, extent: Rect, transform: Affine, stroke: &StrokeProps, mark: &Mark) {
+    fn stroke(&mut self, extent: Rect, transform: Affine, stroke: &StrokeProps, mark: Mark) {
         let [a, b, c, d, _, _] = transform.as_coeffs();
         let magnification = a.hypot(b).max(c.hypot(d));
-        let minimum = if *mark == Mark::Glyph { 0.25 } else { 1.0 };
-        let width = f64::from(stroke.line_width).max(minimum * self.padding / magnification);
-        let miter = if *mark != Mark::Segment && stroke.line_join == Join::Miter {
+        let minimum = if matches!(mark, Mark::Glyph) {
+            0.25
+        } else {
+            1.0
+        };
+        let width = f64::from(stroke.line_width).max(minimum / magnification);
+        let guarded_width =
+            f64::from(stroke.line_width).max(minimum * self.padding / magnification);
+        let miter = if !matches!(mark, Mark::Segment(..)) && stroke.line_join == Join::Miter {
             f64::from(stroke.miter_limit)
         } else {
             1.0
         };
-        let distance = width * miter.max(std::f64::consts::SQRT_2) / 2.0;
-        self.add(
-            transform.transform_rect_bbox(extent.inflate(distance, distance)),
-            false,
-        );
+        let stroke_box = |width: f64| {
+            let distance = width * miter.max(std::f64::consts::SQRT_2) / 2.0;
+            transform.transform_rect_bbox(extent.inflate(distance, distance))
+        };
+        let nominal = match mark {
+            Mark::Segment(start, end) if start != end && stroke.line_cap == Cap::Butt => {
+                let tangent = (end - start).normalize();
+                let normal_x = -tangent.y * width / 2.0;
+                let normal_y = tangent.x * width / 2.0;
+                Rect::from_points(transform * start, transform * end).inflate(
+                    (a * normal_x + c * normal_y).abs(),
+                    (b * normal_x + d * normal_y).abs(),
+                )
+            }
+            _ => stroke_box(width),
+        };
+        self.add_extents(nominal, stroke_box(guarded_width), false);
     }
 
     fn mark(&mut self, extent: Rect, props: &DrawProps<'_>, mode: &DrawMode, mark: Mark) {
         match mode {
             DrawMode::Fill(_) => self.add(
                 props.transform.transform_rect_bbox(extent),
-                mark != Mark::Glyph,
+                !matches!(mark, Mark::Glyph),
             ),
-            DrawMode::Stroke(stroke) => self.stroke(extent, props.transform, stroke, &mark),
+            DrawMode::Stroke(stroke) => self.stroke(extent, props.transform, stroke, mark),
             DrawMode::FillAndStroke(_, stroke) => {
                 self.add(
                     props.transform.transform_rect_bbox(extent),
-                    mark != Mark::Glyph,
+                    !matches!(mark, Mark::Glyph),
                 );
-                self.stroke(extent, props.transform, stroke, &mark);
+                self.stroke(extent, props.transform, stroke, mark);
             }
             DrawMode::Invisible => {}
         }
@@ -306,10 +328,9 @@ impl Bounds {
 impl<'a> Device<'a> for Bounds {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
         if !path.is_empty() {
-            let shape = if matches!(path.elements(), [PathEl::MoveTo(_), PathEl::LineTo(_)]) {
-                Mark::Segment
-            } else {
-                Mark::Path
+            let shape = match path.elements() {
+                [PathEl::MoveTo(start), PathEl::LineTo(end)] => Mark::Segment(*start, *end),
+                _ => Mark::Path,
             };
             self.mark(path.control_box(), &props, mode, shape);
         }
