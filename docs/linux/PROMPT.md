@@ -1,0 +1,5 @@
+Build the Linux port of Griffo from `griffo/linux` in Codex Cloud. Run setup with `bash scripts/setup-linux-codex.sh` in the environment setup phase; keep agent internet off. Read `docs/linux/{tasks,design,architecture,route}.md` and use `docs/linux/artboards/` as the approved reference. Start with the existing GTK 4 system-library shell; use the shared reader seams when present, not a new UI toolkit or a fork of the Mac reader.
+
+Keep it minimal, monochrome by default, and visually 1:1 with the approved screens. Check both X11 and Wayland. The theme circle must not show even one new-theme pixel at any edge before the circle reaches it, in either direction or at fractional scale. Follow the ordered offline checks and report the exact head, crate count (≤110), stripped ELF bytes (≤8 MiB), measured screenshot differences, and what still needs GNOME/KDE on real hardware.
+
+Use only synthetic or publicly redistributable fixtures. Do not add AI attribution, private material, GitHub CI, release files, or an unapproved About design. Do not push, open/merge PRs, tag, release, or upload. Leave the work and test evidence for review.
