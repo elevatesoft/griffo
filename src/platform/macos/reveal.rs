@@ -46,11 +46,6 @@ impl Outgoing {
         let bounds = root.bounds();
         let picture: Retained<NSBitmapImageRep> =
             root.bitmapImageRepForCachingDisplayInRect(bounds)?;
-        let picture = root
-            .window()
-            .and_then(|window| window.colorSpace())
-            .and_then(|space| picture.bitmapImageRepByRetaggingWithColorSpace(&space))
-            .unwrap_or(picture);
         root.cacheDisplayInRect_toBitmapImageRep(bounds, &picture);
         let view: Retained<Self> =
             unsafe { msg_send![super(mtm.alloc::<Self>().set_ivars(())), initWithFrame: bounds] };
