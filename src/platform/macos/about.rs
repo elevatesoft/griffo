@@ -14,9 +14,8 @@ use objc2_app_kit::{
     NSBackgroundColorAttributeName, NSBezierPath, NSColor, NSDownArrowFunctionKey, NSEvent,
     NSEventModifierFlags, NSFontAttributeName, NSForegroundColorAttributeName,
     NSMutableParagraphStyle, NSPageDownFunctionKey, NSPageUpFunctionKey,
-    NSParagraphStyleAttributeName, NSRectFill, NSScrollView, NSScrollerStyle,
-    NSStandardKeyBindingResponding, NSTextView, NSTrackingArea, NSTrackingAreaOptions,
-    NSUpArrowFunctionKey, NSView, NSWorkspace,
+    NSParagraphStyleAttributeName, NSRectFill, NSScrollView, NSStandardKeyBindingResponding,
+    NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSUpArrowFunctionKey, NSView, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSBundle, NSDictionary, NSMutableAttributedString, NSPoint,
@@ -29,7 +28,7 @@ use crate::{
 };
 
 use super::{
-    control::{Control, Entry, Item, Items, describe, list_items, track},
+    control::{Control, Entry, Item, Items, describe, list_items, scroll_view, track},
     font_list::ROW,
     layout::rect,
     motion::{self, Spring},
@@ -197,11 +196,8 @@ impl About {
         view.addSubview(&summary);
 
         let list = Licenses::new(mtm);
-        let scroll =
-            NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, STRIP, WIDTH, TALL - STRIP));
-        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        let scroll = scroll_view(mtm, rect(0.0, STRIP, WIDTH, TALL - STRIP));
         scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
         scroll.setDrawsBackground(false);
         scroll.setAutomaticallyAdjustsContentInsets(false);
         scroll.setDocumentView(Some(&list));

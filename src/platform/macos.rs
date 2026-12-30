@@ -35,10 +35,10 @@ use objc2_app_kit::{
     NSApplicationTerminateReply, NSBackingStoreType, NSBeep, NSColor, NSControl,
     NSControlTextEditingDelegate, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
     NSEventModifierFlags, NSMenu, NSMenuItem, NSMenuItemValidation, NSModalResponseOK, NSOpenPanel,
-    NSPasteboardTypeFileURL, NSSavePanel, NSScreen, NSScrollView, NSScrollerStyle,
-    NSSecureTextField, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior,
-    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSPasteboardTypeFileURL, NSSavePanel, NSScreen, NSScrollView, NSSecureTextField,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
@@ -1733,14 +1733,11 @@ impl App {
             window
         });
         let root = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, size.width, size.height));
-        let scroll =
-            NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, body.width, body.height));
-        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        let scroll = control::scroll_view(mtm, rect(0.0, 0.0, body.width, body.height));
         let fixed = !pages.is_empty();
         let reading = fixed || flow.is_some();
         scroll.setHasVerticalScroller(reading);
         scroll.setHasHorizontalScroller(fixed);
-        scroll.setAutohidesScrollers(true);
         scroll.setBackgroundColor(&NSColor::windowBackgroundColor());
         scroll.setAllowsMagnification(fixed);
         scroll.setMinMagnification(0.5);
