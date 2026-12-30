@@ -174,7 +174,7 @@ impl About {
             link
         });
         let corner = |text: &str, name, action| {
-            let word = Control::word(mtm, text, 0.0, 8.0, Some(&view), action);
+            let word = Control::corner(mtm, text, Some(&view), action);
             describe(&word, name);
             view.addSubview(&word);
             word

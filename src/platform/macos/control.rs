@@ -174,6 +174,17 @@ impl Control {
         )
     }
 
+    pub fn corner(
+        mtm: MainThreadMarker,
+        text: &str,
+        target: Option<&AnyObject>,
+        action: Sel,
+    ) -> Retained<Self> {
+        let word = Self::word(mtm, text, 0.0, 8.0, target, action);
+        word.sendActionOn(NSEventMask::LeftMouseUp);
+        word
+    }
+
     pub fn link(
         mtm: MainThreadMarker,
         text: &str,

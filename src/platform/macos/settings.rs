@@ -394,7 +394,7 @@ impl Settings {
             });
         }
         view.add_fonts();
-        let corner = Control::word(mtm, "About", 0.0, 8.0, Some(&view), sel!(showAbout:));
+        let corner = Control::corner(mtm, "About", Some(&view), sel!(showAbout:));
         describe(&corner, ns_string!("About Griffo"));
         view.addSubview(&corner);
         *view.ivars().corner.borrow_mut() = Some(corner);
