@@ -9,8 +9,9 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibilityCustomAction, NSAccessibilityElement, NSBackgroundColorAttributeName,
     NSBezierPath, NSButton, NSCursor, NSEvent, NSEventMask, NSEventType, NSFocusRingType,
-    NSForegroundColorAttributeName, NSGraphicsContext, NSLineCapStyle, NSTextField, NSTextView,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindingRule,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSLineCapStyle, NSScrollView,
+    NSScrollerStyle, NSTextField, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWindingRule,
 };
 use objc2_foundation::{
     NSArray, NSDictionary, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string,
@@ -624,6 +625,31 @@ pub(super) fn list_items(
 
 pub(super) fn describe(view: &NSObject, name: &NSString) {
     let _: () = unsafe { objc2::msg_send![view, setAccessibilityLabel: name] };
+}
+
+define_class!(
+    #[unsafe(super(NSScrollView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GriffoScroll"]
+    struct Scroll;
+
+    impl Scroll {
+        #[unsafe(method(setScrollerStyle:))]
+        fn stay_overlaid(&self, _: NSScrollerStyle) {
+            let _: () = unsafe {
+                objc2::msg_send![super(self), setScrollerStyle: NSScrollerStyle::Overlay]
+            };
+        }
+    }
+);
+
+pub(super) fn scroll_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSScrollView> {
+    let scroll: Retained<Scroll> = unsafe {
+        objc2::msg_send![super(mtm.alloc::<Scroll>().set_ivars(())), initWithFrame: frame]
+    };
+    scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+    scroll.setAutohidesScrollers(true);
+    scroll.into_super()
 }
 
 pub(super) fn arrived_by_keyboard(view: &NSView) -> bool {

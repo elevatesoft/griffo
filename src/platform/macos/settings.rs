@@ -8,9 +8,9 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSBackingStoreType, NSColorPanel, NSColorSpace, NSControl, NSControlTextEditingDelegate,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSRectFill, NSScrollView, NSScrollerStyle,
-    NSTextField, NSTextFieldDelegate, NSTextView, NSView, NSViewBoundsDidChangeNotification,
-    NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSRectFill, NSScrollView, NSTextField,
+    NSTextFieldDelegate, NSTextView, NSView, NSViewBoundsDidChangeNotification, NSWindow,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     NSMutableAttributedString, NSNotification, NSNotificationCenter, NSPoint, NSRange, NSRect,
@@ -21,7 +21,7 @@ use crate::colors::{ACCENTS, Appearance, Choice, Pick, Prefs, Rgb, SELECTS, by_t
 use crate::document::Theme;
 
 use super::{
-    control::{Control, Field, Kind, cancel_later, describe, later},
+    control::{Control, Field, Kind, cancel_later, describe, later, scroll_view},
     font_list::FontList,
     layout::rect,
     margins::Mode,
@@ -432,10 +432,8 @@ impl Settings {
         let pinned = FontList::new(mtm);
         pinned.setFrameOrigin(NSPoint::new(0.0, FONT + 26.0));
         let list = FontList::new(mtm);
-        let scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 492.0, 10.0));
-        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        let scroll = scroll_view(mtm, rect(0.0, 0.0, 492.0, 10.0));
         scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
         scroll.setDrawsBackground(false);
         scroll.setAutomaticallyAdjustsContentInsets(false);
         scroll.setDocumentView(Some(&list));

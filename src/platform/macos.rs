@@ -33,11 +33,12 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertThirdButtonReturn, NSApplication,
     NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationDelegateReply,
     NSApplicationTerminateReply, NSBackingStoreType, NSBeep, NSColor, NSControl,
-    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem,
-    NSMenuItemValidation, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen, NSScrollView,
-    NSScrollerStyle, NSSecureTextField, NSTextAlignment, NSTextField, NSTextFieldDelegate,
-    NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior,
-    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSControlTextEditingDelegate, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
+    NSEventModifierFlags, NSMenu, NSMenuItem, NSMenuItemValidation, NSModalResponseOK, NSOpenPanel,
+    NSPasteboardTypeFileURL, NSSavePanel, NSScreen, NSScrollView, NSSecureTextField,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
@@ -249,6 +250,23 @@ define_class!(
 
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self, _: &NSWindow) -> bool { self.may_leave(|| Leave::Close) }
+    }
+
+    unsafe impl NSDraggingDestination for App {
+        #[allow(non_snake_case)]
+        #[unsafe(method(draggingEntered:))]
+        fn draggingEntered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            if dropped_file(sender).is_some() { NSDragOperation::Copy } else { NSDragOperation::None }
+        }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(performDragOperation:))]
+        fn performDragOperation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            if let Some(path) = dropped_file(sender) {
+                self.request_open(path);
+                true
+            } else { false }
+        }
     }
 
     unsafe impl NSMenuItemValidation for App {
@@ -466,9 +484,6 @@ fn with_app(f: impl FnOnce(&App)) {
 
 fn pump() {
     with_app(App::pump);
-}
-fn open(path: PathBuf) {
-    with_app(|app| app.request_open(path));
 }
 fn scrolled() {
     with_app(App::follow);
@@ -1712,17 +1727,17 @@ impl App {
             window.setAutorecalculatesKeyViewLoop(true);
             window.setContentMinSize(NSSize::new(220.0, 96.0));
             window.setDelegate(Some(ProtocolObject::from_ref(self)));
+            window.registerForDraggedTypes(&NSArray::from_slice(&[unsafe {
+                NSPasteboardTypeFileURL
+            }]));
             window
         });
         let root = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, size.width, size.height));
-        let scroll =
-            NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, body.width, body.height));
-        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        let scroll = control::scroll_view(mtm, rect(0.0, 0.0, body.width, body.height));
         let fixed = !pages.is_empty();
         let reading = fixed || flow.is_some();
         scroll.setHasVerticalScroller(reading);
         scroll.setHasHorizontalScroller(fixed);
-        scroll.setAutohidesScrollers(true);
         scroll.setBackgroundColor(&NSColor::windowBackgroundColor());
         scroll.setAllowsMagnification(fixed);
         scroll.setMinMagnification(0.5);
@@ -1732,7 +1747,7 @@ impl App {
             sidebar.setHidden(true);
             root.addSubview(sidebar);
         }
-        let flow = flow.map(|doc| FlowView::new(mtm, &scroll, doc, open, prefs::get()));
+        let flow = flow.map(|doc| FlowView::new(mtm, &scroll, doc, prefs::get()));
         let canvas = flow.is_none().then(|| {
             let canvas = Canvas::new(mtm, body, pages);
             scroll.setDocumentView(Some(&canvas));
@@ -1902,6 +1917,16 @@ fn file_name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+fn dropped_file(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
+    let value = sender
+        .draggingPasteboard()
+        .stringForType(unsafe { NSPasteboardTypeFileURL })?;
+    NSURL::URLWithString(&value)
+        .filter(|url| url.isFileURL())?
+        .path()
+        .map(|path| PathBuf::from(path.to_string()))
 }
 
 fn file_url(path: &Path) -> Retained<NSURL> {

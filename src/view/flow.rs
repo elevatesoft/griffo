@@ -1,33 +1,31 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    path::PathBuf,
 };
 
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
     rc::{Retained, autoreleasepool},
-    runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
+    runtime::{AnyObject, NSObjectProtocol},
     sel,
 };
 use objc2_app_kit::{
     NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSAttachmentAttributeName, NSAutoresizingMaskOptions, NSBackgroundColorAttributeName,
-    NSBaselineOffsetAttributeName, NSBezierPath, NSColor, NSDragOperation, NSDraggingDestination,
-    NSDraggingInfo, NSFont, NSFontAttributeName, NSFontFeatureSelectorIdentifierKey,
-    NSFontFeatureSettingsAttribute, NSFontFeatureTypeIdentifierKey, NSFontManager, NSFontTraitMask,
-    NSForegroundColorAttributeName, NSImage, NSKernAttributeName, NSLayoutManager,
-    NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSPasteboard,
-    NSPasteboardTypeFileURL, NSScrollView, NSStrikethroughStyleAttributeName, NSTextAlignment,
-    NSTextAttachment, NSTextAttachmentCell, NSTextBlock, NSTextBlockDimension, NSTextBlockLayer,
-    NSTextBlockValueType, NSTextContainer, NSTextStorage, NSTextTab, NSTextTable, NSTextTableBlock,
-    NSTextTableLayoutAlgorithm, NSTextView, NSToolTipAttributeName, NSUnderlineStyleAttributeName,
-    NSViewBoundsDidChangeNotification,
+    NSBaselineOffsetAttributeName, NSBezierPath, NSColor, NSFont, NSFontAttributeName,
+    NSFontFeatureSelectorIdentifierKey, NSFontFeatureSettingsAttribute,
+    NSFontFeatureTypeIdentifierKey, NSFontManager, NSFontTraitMask, NSForegroundColorAttributeName,
+    NSImage, NSKernAttributeName, NSLayoutManager, NSLinkAttributeName, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSPasteboard, NSScrollView, NSStrikethroughStyleAttributeName,
+    NSTextAlignment, NSTextAttachment, NSTextAttachmentCell, NSTextBlock, NSTextBlockDimension,
+    NSTextBlockLayer, NSTextBlockValueType, NSTextContainer, NSTextStorage, NSTextTab, NSTextTable,
+    NSTextTableBlock, NSTextTableLayoutAlgorithm, NSTextView, NSToolTipAttributeName,
+    NSUnderlineStyleAttributeName, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSIntersectsRect, NSMutableAttributedString, NSNotification,
     NSNotificationCenter, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString,
-    NSStringCompareOptions, NSURL, ns_string,
+    NSStringCompareOptions, ns_string,
 };
 
 use crate::colors::{Prefs, Rgb, ink as paper_ink, paper};
@@ -69,7 +67,6 @@ struct TextState {
     pinned: Cell<Option<(usize, f64)>>,
     revealing: Cell<bool>,
     scrolled: Cell<Option<fn()>>,
-    open: fn(PathBuf),
 }
 
 struct TextContent {
@@ -99,24 +96,10 @@ define_class!(
 
     unsafe impl NSObjectProtocol for ReaderText {}
 
-    unsafe impl NSDraggingDestination for ReaderText {
-        #[unsafe(method(draggingEntered:))]
-        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if drop_path(sender).is_some() { NSDragOperation::Copy } else { NSDragOperation::None }
-        }
-
-        #[unsafe(method(performDragOperation:))]
-        fn perform_drop(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            if let Some(path) = drop_path(sender) {
-                (self.ivars().open)(path);
-                true
-            } else {
-                false
-            }
-        }
-    }
-
     impl ReaderText {
+        #[unsafe(method(updateDragTypeRegistration))]
+        fn leave_drops_to_the_window(&self) { self.unregisterDraggedTypes(); }
+
         #[unsafe(method(clickedOnLink:atIndex:))]
         fn activate_link(&self, link: &AnyObject, _: usize) {
             if let Some(anchor) = link.downcast_ref::<NSString>()
@@ -431,7 +414,6 @@ impl FlowView {
         mtm: MainThreadMarker,
         scroll: &NSScrollView,
         doc: FlowDoc,
-        open: fn(PathBuf),
         prefs: Prefs,
     ) -> Self {
         let size = scroll.contentSize();
@@ -460,7 +442,6 @@ impl FlowView {
                     pinned: Cell::new(None),
                     revealing: Cell::new(false),
                     scrolled: Cell::new(None),
-                    open,
                 })),
                 initWithFrame: NSRect::new(NSPoint::ZERO, size),
                 textContainer: &*container,
@@ -475,7 +456,7 @@ impl FlowView {
         text.setMaxSize(NSSize::new(16_384.0, MAX_HEIGHT));
         text.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         text.setDrawsBackground(true);
-        text.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
+        text.unregisterDraggedTypes();
         unsafe {
             text.setLinkTextAttributes(Some(&NSDictionary::new()));
         }
@@ -1375,16 +1356,6 @@ fn small_caps(font: &NSFont, size: f64) -> Option<Retained<NSFont>> {
             .fontDescriptorByAddingAttributes(&attrs)
     };
     NSFont::fontWithDescriptor_size(&descriptor, size)
-}
-
-fn drop_path(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
-    let value = sender
-        .draggingPasteboard()
-        .stringForType(unsafe { NSPasteboardTypeFileURL })?;
-    NSURL::URLWithString(&value)
-        .filter(|url| url.isFileURL())?
-        .path()
-        .map(|path| PathBuf::from(path.to_string()))
 }
 
 fn make_attachment(
