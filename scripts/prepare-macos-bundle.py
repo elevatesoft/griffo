@@ -27,10 +27,10 @@ UPSTREAM_NOTICES = {
 LICENSES = {"MIT": "MIT", "BSD-3-Clause": "BSD-3-Clause", "Apache-2.0": "APACHE",
             "Unicode-3.0": "Unicode-3.0", "Zlib": "ZLIB"}
 EMBEDDED = {
-    "hayro-cmap": ("Adobe Character Maps", "BSD 3-Clause", "assets/LICENSE.txt"),
-    "hayro-font": ("Foxit Fonts", "BSD 3-Clause", "assets/LICENSE_FOXIT"),
-    "hayro-interpret": ("Hayro Color Profiles", "CC0 1.0", "assets/CGATS_LICENSE.txt"),
-    "hayro-jpeg2000": ("Hayro JPEG 2000 Color Profile", "CC0 1.0", "assets/LICENSE.txt"),
+    "hayro-cmap": ("Adobe character maps", "BSD 3-Clause", "assets/LICENSE.txt"),
+    "hayro-font": ("Foxit fonts", "BSD 3-Clause", "assets/LICENSE_FOXIT"),
+    "hayro-interpret": ("Hayro color profiles", "CC0 1.0", "assets/CGATS_LICENSE.txt"),
+    "hayro-jpeg2000": ("Hayro JPEG 2000 color profile", "CC0 1.0", "assets/LICENSE.txt"),
 }
 
 
@@ -154,6 +154,8 @@ def write_notices(resources, packages):
 
     for package in packages:
         license, paths = notice_files(package)
+        if license == "BSD-3-Clause AND MIT":
+            license = "MIT AND BSD"
         label = (license.replace("BSD-", "BSD ").replace("Apache-", "Apache ")
                  .replace("Unicode-", "Unicode ").replace(" AND ", " and "))
         name, version = package["name"], package["version"]
