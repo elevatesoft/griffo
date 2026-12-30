@@ -10,7 +10,11 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod apple;
+#[cfg(target_os = "macos")]
+mod file_save;
 mod search;
+#[cfg(target_os = "macos")]
+mod write_pdf;
 
 use hayro::{
     PixmapSettings, RenderCache, RenderSettings,
@@ -31,9 +35,9 @@ use hayro::{
     vello_cpu::color::{AlphaColor, palette::css::WHITE},
 };
 
-#[cfg(target_os = "macos")]
-use super::OutlineEntry;
 use super::{Glyph, OpenError, Page, Raster, SearchHit, Theme};
+#[cfg(target_os = "macos")]
+use super::{OutlineEntry, SaveError};
 
 const FILE_LIMIT: u64 = 256 * 1024 * 1024;
 const PAGE_LIMIT: usize = 20_000;
@@ -46,11 +50,21 @@ pub(crate) struct FixedPdf {
     pages: Vec<Page>,
     failed_geometry: Vec<usize>,
     #[cfg(target_os = "macos")]
-    outline: std::cell::OnceCell<Vec<OutlineEntry>>,
+    outline: std::sync::OnceLock<Vec<OutlineEntry>>,
+    #[cfg(target_os = "macos")]
+    source: Option<file_save::Source>,
 }
 
 impl FixedPdf {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, OpenError> {
+        #[cfg(target_os = "macos")]
+        let (requested, resolved) = {
+            let requested = std::path::absolute(path).map_err(OpenError::Io)?;
+            let resolved = std::fs::canonicalize(&requested).map_err(OpenError::Io)?;
+            (requested, resolved)
+        };
+        #[cfg(target_os = "macos")]
+        let path = resolved.as_path();
         let mut file = File::open(path).map_err(OpenError::Io)?;
         let meta = file.metadata().map_err(OpenError::Io)?;
         if !meta.is_file() {
@@ -67,6 +81,15 @@ impl FixedPdf {
         if bytes.len() as u64 > FILE_LIMIT {
             return Err(OpenError::TooLarge);
         }
+        #[cfg(target_os = "macos")]
+        {
+            let source = file_save::Source::for_open(requested, resolved, &meta);
+            source.check().map_err(|_| OpenError::Damaged)?;
+            let mut document = Self::from_bytes(bytes, password)?;
+            document.source = Some(source);
+            Ok(document)
+        }
+        #[cfg(not(target_os = "macos"))]
         Self::from_bytes(bytes, password)
     }
 
@@ -141,6 +164,8 @@ impl FixedPdf {
             failed_geometry,
             #[cfg(target_os = "macos")]
             outline,
+            #[cfg(target_os = "macos")]
+            source: None,
         })
     }
 
@@ -159,6 +184,179 @@ impl FixedPdf {
             return Vec::new();
         }
         search::find(&self.glyphs(index), query)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn check_editability(&self) -> Result<(), SaveError> {
+        use hayro::hayro_syntax::object::{Array, Dict, FromBytes, Name};
+
+        if self.pages.len() == 1 {
+            return Err(SaveError::OnePage);
+        }
+        let xref = self.pdf.xref();
+        for bytes in xref.raw_trailers().ok_or(SaveError::Damaged)? {
+            let trailer = Dict::from_bytes(bytes).ok_or(SaveError::Damaged)?;
+            if trailer.contains_key(b"Encrypt") {
+                return Err(SaveError::Encrypted);
+            }
+        }
+        let root = xref
+            .get::<Dict<'_>>(xref.root_id())
+            .ok_or(SaveError::Damaged)?;
+        if root.contains_key(b"Perms") {
+            return Err(SaveError::Signed);
+        }
+        let Some(form) = root.get::<Dict<'_>>(b"AcroForm") else {
+            return Ok(());
+        };
+        if form.contains_key(b"XFA") {
+            return Err(SaveError::Xfa);
+        }
+        if form
+            .get::<i32>(b"SigFlags")
+            .is_some_and(|flags| flags & 1 != 0)
+        {
+            return Err(SaveError::Signed);
+        }
+        let mut pending: Vec<_> = form.get::<Array<'_>>(b"Fields").into_iter().collect();
+        let mut remaining = 8192usize;
+        while let Some(fields) = pending.pop() {
+            for field in fields.filter_iter::<Dict<'_>>() {
+                remaining = remaining.checked_sub(1).ok_or(SaveError::Unsupported)?;
+                if field
+                    .get::<Name<'_>>(b"FT")
+                    .is_some_and(|kind| kind.as_ref() == b"Sig")
+                {
+                    return Err(SaveError::Signed);
+                }
+                if let Some(kids) = field.get::<Array<'_>>(b"Kids") {
+                    pending.push(kids);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn save_copy(&self, path: &Path, keep: &[usize]) -> Result<(), SaveError> {
+        self.check_save(keep)?;
+        file_save::check_destination(path)?;
+        let bytes = self.rewrite(keep)?;
+        let mode = self
+            .source
+            .as_ref()
+            .map_or(0o600, file_save::Source::copy_mode);
+        file_save::publish_copy(path, &bytes, mode)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
+        let source = self.source.as_ref().ok_or(SaveError::Unsupported)?;
+        source.check()?;
+        self.check_save(keep)?;
+        let original = self.pdf.data().as_ref();
+        let bytes = self.rewrite(keep)?;
+        source.replace(original, &bytes)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn rewrite(&self, keep: &[usize]) -> Result<Vec<u8>, SaveError> {
+        let bytes = write_pdf::delete(&self.pdf, keep)?;
+        let original = self.pdf.data().as_ref();
+        if bytes.len() as u64 > FILE_LIMIT
+            || bytes.len() > original.len() + (original.len() / 100).max(4096)
+        {
+            return Err(SaveError::TooLarge);
+        }
+        let copy = Self::from_bytes(bytes, None).map_err(|_| SaveError::Damaged)?;
+        if copy.pages().len() != keep.len() {
+            return Err(SaveError::Damaged);
+        }
+        self.validate_rasters(&copy, keep)?;
+        apple::validate_copy(self, &copy, keep)?;
+        Ok(copy.pdf.data().as_ref().to_vec())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn validate_rasters(&self, copy: &Self, keep: &[usize]) -> Result<(), SaveError> {
+        let check = |start: usize, pages: &[usize]| -> Result<(), SaveError> {
+            for (new, &old) in (start..).zip(pages) {
+                if copy.pages[new].width != self.pages[old].width
+                    || copy.pages[new].height != self.pages[old].height
+                {
+                    return Err(SaveError::Fidelity);
+                }
+                let before = self
+                    .render(old, 240, Theme::Light)
+                    .map_err(|_| SaveError::Fidelity)?;
+                let after = copy
+                    .render(new, 240, Theme::Light)
+                    .map_err(|_| SaveError::Fidelity)?;
+                if before.rgba != after.rgba {
+                    return Err(SaveError::Fidelity);
+                }
+            }
+            Ok(())
+        };
+        let workers = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
+        let chunk_size = keep.len().div_ceil(workers).max(16);
+        if keep.len() <= chunk_size {
+            return check(0, keep);
+        }
+        std::thread::scope(|scope| {
+            let (first, rest) = keep.split_at(chunk_size);
+            let jobs: Vec<_> = rest
+                .chunks(chunk_size)
+                .enumerate()
+                .map(|(i, chunk)| scope.spawn(move || check((i + 1) * chunk_size, chunk)))
+                .collect();
+            let mut result = check(0, first);
+            for job in jobs {
+                let outcome = job.join().unwrap_or(Err(SaveError::Damaged));
+                result = result.and(outcome);
+            }
+            result
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_save(&self, keep: &[usize]) -> Result<(), SaveError> {
+        if keep.is_empty()
+            || keep.last().is_some_and(|&page| page >= self.pages.len())
+            || keep.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(SaveError::InvalidPages);
+        }
+        self.check_editability()?;
+        for object in self.pdf.objects() {
+            let dict = match &object {
+                Object::Dict(dict) => dict,
+                Object::Stream(stream) => stream.dict(),
+                _ => continue,
+            };
+            use hayro::hayro_syntax::object::Name;
+            if dict
+                .get::<Name<'_>>(b"Type")
+                .is_some_and(|name| matches!(name.as_ref(), b"Sig" | b"DocTimeStamp"))
+                || dict
+                    .get::<Name<'_>>(b"FT")
+                    .is_some_and(|name| name.as_ref() == b"Sig")
+                || dict.contains_key(b"ByteRange")
+                || dict.contains_key(b"Perms")
+            {
+                return Err(SaveError::Signed);
+            }
+            if dict.contains_key(b"XFA") {
+                return Err(SaveError::Xfa);
+            }
+        }
+        if keep
+            .iter()
+            .any(|&index| self.failed_geometry.contains(&index))
+        {
+            return Err(SaveError::Damaged);
+        }
+        Ok(())
     }
 
     pub fn render(
