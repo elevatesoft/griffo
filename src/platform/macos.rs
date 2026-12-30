@@ -2,6 +2,7 @@ mod canvas;
 mod control;
 mod font_list;
 mod layout;
+mod margins;
 mod paper;
 mod prefs;
 mod reveal;
@@ -47,6 +48,7 @@ use crate::{
 use canvas::Canvas;
 use control::{Field, cancel_later, later};
 use layout::{fit, rect};
+use margins::Mode as MarginMode;
 use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
 use reveal::Outgoing;
 use sidebar::Sidebar;
@@ -89,6 +91,7 @@ struct Reader {
     saving: Option<PathBuf>,
     after_save: Option<Leave>,
     restore: Option<Restore>,
+    margin_fraction: Option<f64>,
 }
 
 const PAGE_DELETION: bool = false;
@@ -187,6 +190,14 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(windowDidResize:))]
         fn windowDidResize(&self, _: &NSNotification) { self.arrange(); }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, _: &NSNotification) {
+            let narrowed = self.ivars().reader.borrow().margin_fraction.is_some_and(|f| f != 1.0);
+            if narrowed || self.parts().canvas.is_some_and(|canvas| canvas.margin_width_fraction() != 1.0) {
+                self.layout_page_margins();
+            }
+        }
 
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self, _: &NSWindow) -> bool { self.may_leave(|| Leave::Close) }
@@ -437,6 +448,23 @@ fn set_appearance(appearance: Appearance) {
     prefs::update(|prefs| prefs.appearance = appearance);
     with_app(|app| prefs::apply_appearance(app.mtm()));
 }
+fn set_page_margins(mode: MarginMode) {
+    mode.save();
+    with_app(|app| {
+        if let Some(canvas) = app.parts().canvas
+            && canvas.margin_mode(mode)
+        {
+            app.layout_page_margins();
+            app.pump();
+        }
+    });
+}
+fn pdf_margins_changed() {
+    with_app(|app| {
+        app.layout_page_margins();
+        app.pump();
+    });
+}
 fn prefs_changed() {
     with_app(|app| {
         if let Some(flow) = app.parts().flow {
@@ -505,6 +533,46 @@ fn schedule_flow_tail() {
 }
 
 impl App {
+    fn layout_page_margins(&self) {
+        let (canvas, window, scroll, inset) = {
+            let s = self.ivars().reader.borrow();
+            let inset = if s.opened.is_some() { SIDEBAR } else { 0.0 };
+            (s.canvas.clone(), s.window.clone(), s.scroll.clone(), inset)
+        };
+        let (Some(canvas), Some(window), Some(scroll)) = (canvas, window, scroll) else {
+            return;
+        };
+        let fraction = canvas.margin_width_fraction();
+        let previous = if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            None
+        } else {
+            self.ivars()
+                .reader
+                .borrow_mut()
+                .margin_fraction
+                .as_mut()
+                .map(|applied| std::mem::replace(applied, fraction))
+        };
+        if let Some(previous) = previous.filter(|&previous| previous != fraction) {
+            let frame = window.frame();
+            let visible = window
+                .screen()
+                .map_or(frame, |screen| screen.visibleFrame());
+            let width = (inset + (frame.size.width - inset) * fraction / previous)
+                .round()
+                .max(inset + 220.0)
+                .min(visible.size.width);
+            let x = (frame.origin.x + (frame.size.width - width) / 2.0).clamp(
+                visible.origin.x,
+                visible.origin.x + visible.size.width - width,
+            );
+            window.setFrame_display(rect(x, frame.origin.y, width, frame.size.height), false);
+            self.arrange();
+        }
+        canvas.layout_margins(scroll.bounds().size);
+        self.follow();
+    }
+
     fn parts(&self) -> Parts {
         let s = self.ivars().reader.borrow();
         Parts {
@@ -1051,6 +1119,11 @@ impl App {
     fn background(&self, s: &mut Reader) -> Option<Request> {
         s.thumbnail = false;
         let canvas = s.canvas.clone()?;
+        if !canvas.margins_ready()
+            && let Some(request) = canvas.margin_request(s.document)
+        {
+            return Some(request);
+        }
         if let Some(request) = canvas.next() {
             return Some(request);
         }
@@ -1066,7 +1139,9 @@ impl App {
         if std::mem::take(&mut s.outline_wanted) {
             return Some(Request::Outline(s.document));
         }
-        canvas.find_request()
+        canvas
+            .margin_request(s.document)
+            .or_else(|| canvas.find_request())
     }
 
     fn receive(&self, response: Response) {
@@ -1152,8 +1227,20 @@ impl App {
                     canvas.text(page, glyphs);
                 }
             }
-            Response::Outline(document, _) | Response::Saved(document, _)
+            Response::Outline(document, _)
+            | Response::Saved(document, _)
+            | Response::MeasuredMargins(document, _, _)
                 if document != self.ivars().reader.borrow().document => {}
+            Response::MeasuredMargins(_, page, bounds) => {
+                if let Some(canvas) = self.parts().canvas {
+                    if canvas.received_margins(page, bounds) {
+                        self.layout_page_margins();
+                    }
+                    if canvas.ready() {
+                        self.start_reveal();
+                    }
+                }
+            }
             Response::Outline(_, entries) => {
                 let parts = self.parts();
                 if let (Some(canvas), Some(sidebar)) = (parts.canvas, parts.sidebar) {
@@ -1363,6 +1450,7 @@ impl App {
                 latest: stamp(path),
             });
             s.outline_wanted = fixed;
+            s.margin_fraction = fixed.then_some(1.0);
             s.document += 1;
             s.edits.clear();
             s.restore.take()
@@ -1383,6 +1471,9 @@ impl App {
         if let Some(canvas) = &canvas {
             canvas.resize(scroll.bounds().size);
             canvas.watch_clip(&scroll.contentView());
+            if fixed {
+                canvas.watch_margin_scroll(&scroll);
+            }
         }
         if let Some(flow) = &flow {
             flow.resize(scroll.contentSize());

@@ -49,23 +49,22 @@ the default and never calls this method.
 The pass includes paint geometry even when ink is faint or glyph text is
 unavailable, along with annotation and widget rectangles. It ignores a
 plain opaque full-page white fill. Artwork within four PDF points of an
-edge, blank pages, and uncertain geometry keep the entire page. An invalid
-index returns `None`.
+edge and uncertain geometry keep the entire page. Geometrically empty
+pages are identified by `blank`; their rectangle is the entire page so
+callers can choose a safe placeholder. An invalid index returns `None`.
 
 Before displaying a crop, call
-`FixedPdf::checked_content_bounds(index, proposed, &raster, theme)` with
+`Page::crop_is_clear(proposed, (width, height), rgba, theme)` with
 the actual raster being displayed. Hinting, antialiasing and hairlines
 depend on the raster size. If any pixel outside the proposed crop differs
 from the renderer's paper color, including a partially cut pixel, the
-engine returns the entire page. Keep a page full-size until this check
-finishes for its first displayed raster. Recheck after changing the
-raster size or appearance.
+guard refuses the crop and the reader shows the entire page. Recheck
+after changing the raster size or appearance.
 
-Open and render do not compute bounds. After the first visible render,
-queue one page at a time off the main thread, prioritizing upcoming
-pages and discarding results for an old document. Layout can use a
-verified box before a page becomes visible, rather than shrinking an
-already visible page; preserve the current page and point when applying a
+Open and render do not compute bounds. The opt-in reader queues one page
+at a time off the main thread, prioritizing visible pages and discarding
+results for an old document. Defer geometry changes during live scrolling;
+preserve the current page and source point when applying a
 batch of new geometry, and defer changes to visible pages during a scroll
 gesture. Bounds do not modify source page geometry, render, text, printing,
 copying or saving.

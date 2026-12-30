@@ -6,7 +6,9 @@ use std::{
 };
 
 use crate::document::flow::{FlowDoc, Format};
-use crate::document::{FixedPdf, Glyph, OpenError, OutlineEntry, Page, Raster, SearchHit, Theme};
+use crate::document::{
+    FixedPdf, Glyph, OpenError, OutlineEntry, Page, PageContentBounds, Raster, SearchHit, Theme,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RenderKey {
@@ -27,6 +29,7 @@ pub(super) enum Request {
     Render(RenderKey),
     Text(usize),
     Outline(u64),
+    MeasureMargins(u64, usize),
     SearchPage(u64, usize, String),
     #[allow(dead_code)]
     Save(u64, Save),
@@ -38,6 +41,7 @@ pub(super) enum Response {
     Rendered(RenderKey, Result<Raster, OpenError>),
     Text(usize, Vec<Glyph>),
     Outline(u64, Vec<OutlineEntry>),
+    MeasuredMargins(u64, usize, Option<PageContentBounds>),
     SearchPage(u64, usize, Vec<SearchHit>),
     Saved(u64, Result<(), String>),
 }
@@ -93,6 +97,12 @@ pub(super) fn start() -> Sender<Request> {
                             Ok(entries.to_vec())
                         })
                         .unwrap_or_default(),
+                    ),
+                    Request::MeasureMargins(token, page) => Response::MeasuredMargins(
+                        token,
+                        page,
+                        guarded(|| Ok(document.as_ref().and_then(|pdf| pdf.content_bounds(page))))
+                            .unwrap_or_default(),
                     ),
                     Request::SearchPage(token, page, query) => Response::SearchPage(
                         token,

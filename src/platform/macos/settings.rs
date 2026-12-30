@@ -23,15 +23,22 @@ use super::{
     control::{Control, Field, Kind, cancel_later, later},
     font_list::FontList,
     layout::rect,
+    margins::Mode,
     paper::{Weight, color, hairline, label, secondary, theme},
     prefs, typeface,
 };
 
-const ROWS: [f64; 2] = [100.0, 140.0];
-const FONT: f64 = 180.0;
+const MARGINS: f64 = 100.0;
+const ROWS: [f64; 2] = [MARGINS + 40.0, MARGINS + 80.0];
+const FONT: f64 = MARGINS + 120.0;
 const FONT_TAG: isize = 2;
-const CLOSED: f64 = 224.0;
-const OPEN: f64 = 440.0;
+const CLOSED: f64 = FONT + 44.0;
+const OPEN: f64 = CLOSED + 216.0;
+const MARGIN_CHOICES: [(&str, Mode); 3] = [
+    ("Original", Mode::Original),
+    ("Top and bottom", Mode::Vertical),
+    ("All sides", Mode::All),
+];
 
 struct Row {
     dots: Vec<Retained<Control>>,
@@ -54,6 +61,7 @@ pub(super) struct SettingsState {
     active: Cell<usize>,
     open: Cell<bool>,
     words: RefCell<Vec<Retained<Control>>>,
+    margin_words: RefCell<Vec<Retained<Control>>>,
     rows: RefCell<Vec<Row>>,
     editing: Cell<Option<usize>>,
     invalid: Cell<Option<usize>>,
@@ -97,6 +105,14 @@ define_class!(
             };
             super::set_appearance(appearance);
             self.refresh();
+        }
+
+        #[unsafe(method(pickPageMargins:))]
+        fn pick_page_margins(&self, sender: &NSControl) {
+            if let Some((_, mode)) = MARGIN_CHOICES.get(sender.tag() as usize) {
+                super::set_page_margins(*mode);
+                self.refresh();
+            }
         }
 
         #[unsafe(method(pickPreset:))]
@@ -299,6 +315,19 @@ impl Settings {
             x += word.frame().size.width - 16.0 + 20.0;
             view.addSubview(&word);
             view.ivars().words.borrow_mut().push(word);
+        }
+        for (tag, (name, _)) in MARGIN_CHOICES.into_iter().enumerate() {
+            let word = Control::word(
+                mtm,
+                name,
+                152.0,
+                MARGINS,
+                Some(&view),
+                sel!(pickPageMargins:),
+            );
+            word.setTag(tag as isize);
+            view.addSubview(&word);
+            view.ivars().margin_words.borrow_mut().push(word);
         }
         let names = [
             ["Black or white", "Red", "Orange", "Green", "Blue", "Violet"],
@@ -515,6 +544,19 @@ impl Settings {
             word.setFrameOrigin(NSPoint::new(x, 54.0));
             x += word.frame().size.width + 4.0;
         }
+        let margins = Mode::get();
+        let mut x = 144.0;
+        for (word, (_, mode)) in self
+            .ivars()
+            .margin_words
+            .borrow()
+            .iter()
+            .zip(MARGIN_CHOICES)
+        {
+            word.set_current(mode == margins);
+            word.setFrameOrigin(NSPoint::new(x, MARGINS - 6.0));
+            x += word.frame().size.width + 4.0;
+        }
         self.name_font();
         for (index, row) in self.ivars().rows.borrow().iter().enumerate() {
             let pick = *pick(&mut prefs, index);
@@ -633,6 +675,7 @@ impl Settings {
         let x = ((self.bounds().size.width - title.width()) / 2.0).round();
         title.draw(x, 8.0);
         text("Appearance", 13.0, ink(theme), 24.0, 60.0);
+        text("Page margins", 13.0, ink(theme), 24.0, MARGINS);
         text("Accent color", 13.0, ink(theme), 24.0, ROWS[0]);
         text("Select color", 13.0, ink(theme), 24.0, ROWS[1]);
         text("Interface font", 13.0, ink(theme), 24.0, FONT);
@@ -645,7 +688,7 @@ impl Settings {
             && fonts.scroll.contentView().bounds().origin.y > 0.0
         {
             color(hairline(theme)).set();
-            NSRectFill(rect(152.0, 237.0, 316.0, 1.0));
+            NSRectFill(rect(152.0, FONT + 57.0, 316.0, 1.0));
         }
         for (row, top) in ROWS.into_iter().enumerate() {
             let editing = self

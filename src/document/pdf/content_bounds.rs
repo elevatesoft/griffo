@@ -1,5 +1,7 @@
 use super::{FixedPdf, Theme, readable_contents};
-use crate::document::{PageContentBounds, PageRect, Raster};
+#[cfg(test)]
+use crate::document::Raster;
+use crate::document::{Page as DisplayPage, PageContentBounds, PageRect};
 use hayro::{
     hayro_interpret::{
         BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
@@ -29,18 +31,20 @@ impl FixedPdf {
         let page = self.pages.get(index)?;
         let full = Rect::new(0.0, 0.0, page.width, page.height);
         let source = &self.pdf.pages()[index];
-        let all_sides =
+        let (all_sides, blank) =
             if self.failed_geometry.binary_search(&index).is_ok() || !readable_contents(source) {
-                full
+                (full, false)
             } else {
                 measure(source, full)
             };
         Some(PageContentBounds {
             top_bottom: page_rect(Rect::new(full.x0, all_sides.y0, full.x1, all_sides.y1)),
             all_sides: page_rect(all_sides),
+            blank,
         })
     }
 
+    #[cfg(test)]
     pub fn checked_content_bounds(
         &self,
         index: usize,
@@ -55,9 +59,24 @@ impl FixedPdf {
             width: page.width,
             height: page.height,
         };
-        if proposed == full {
-            return Some(full);
-        }
+        Some(
+            if page.crop_is_clear(proposed, (raster.width, raster.height), &raster.rgba, theme) {
+                proposed
+            } else {
+                full
+            },
+        )
+    }
+}
+
+impl DisplayPage {
+    pub fn crop_is_clear(
+        self,
+        proposed: PageRect,
+        (wide, high): (usize, usize),
+        rgba: &[u8],
+        theme: Theme,
+    ) -> bool {
         let [x0, y0, x1, y1] = [
             proposed.x,
             proposed.y,
@@ -67,48 +86,39 @@ impl FixedPdf {
         if ![x0, y0, x1, y1].into_iter().all(f64::is_finite)
             || x0 < 0.0
             || y0 < 0.0
-            || x1 > page.width
-            || y1 > page.height
+            || x1 > self.width + 1e-8
+            || y1 > self.height + 1e-8
             || x1 <= x0
             || y1 <= y0
-            || raster.width == 0
-            || raster.height == 0
-            || raster
-                .width
-                .checked_mul(raster.height)
-                .and_then(|n| n.checked_mul(4))
-                != Some(raster.rgba.len())
+            || wide == 0
+            || high == 0
+            || wide.checked_mul(high).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
         {
-            return Some(full);
+            return false;
         }
-        let left = (x0 / page.width * raster.width as f64).ceil() as usize;
-        let right = (x1 / page.width * raster.width as f64).floor() as usize;
-        let top = (y0 / page.height * raster.height as f64).ceil() as usize;
-        let bottom = (y1 / page.height * raster.height as f64).floor() as usize;
+        let left = (x0 / self.width * wide as f64).ceil() as usize;
+        let right = ((x1 / self.width * wide as f64).floor() as usize).min(wide);
+        let top = (y0 / self.height * high as f64).ceil() as usize;
+        let bottom = ((y1 / self.height * high as f64).floor() as usize).min(high);
         if left >= right || top >= bottom {
-            return Some(full);
+            return false;
         }
         let paper = match theme {
             Theme::Light => [255, 255, 255, 255],
             Theme::Dark => [26, 26, 26, 255],
         };
         let differs = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().any(|px| *px != paper);
-        let spills = raster
-            .rgba
-            .chunks_exact(raster.width * 4)
-            .enumerate()
-            .any(|(y, row)| {
-                if y < top || y >= bottom {
-                    differs(row)
-                } else {
-                    differs(&row[..left * 4]) || differs(&row[right * 4..])
-                }
-            });
-        Some(if spills { full } else { proposed })
+        !rgba.chunks_exact(wide * 4).enumerate().any(|(y, row)| {
+            if y < top || y >= bottom {
+                differs(row)
+            } else {
+                differs(&row[..left * 4]) || differs(&row[right * 4..])
+            }
+        })
     }
 }
 
-fn measure(source: &Page<'_>, full: Rect) -> Rect {
+fn measure(source: &Page<'_>, full: Rect) -> (Rect, bool) {
     let transform = source.initial_transform(true).to_kurbo();
     let mut device = Bounds {
         page: full,
@@ -121,7 +131,7 @@ fn measure(source: &Page<'_>, full: Rect) -> Rect {
         outlines: HashMap::new(),
     };
     if !device.add_annotations(source, transform) {
-        return full;
+        return (full, false);
     }
     let uncertainty = Arc::new(AtomicBool::new(false));
     let found = uncertainty.clone();
@@ -141,9 +151,9 @@ fn measure(source: &Page<'_>, full: Rect) -> Rect {
         || !device.clips.is_empty()
         || device.groups != 0
     {
-        return full;
+        return (full, false);
     }
-    device.painted.unwrap_or(full)
+    (device.painted.unwrap_or(full), device.painted.is_none())
 }
 
 fn page_rect(b: Rect) -> PageRect {
