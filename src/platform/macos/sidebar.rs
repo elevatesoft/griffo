@@ -600,7 +600,7 @@ impl Pages {
             )
             .draw_in(rect(
                 THUMB_X - BUTTON_SHIFT * shown,
-                top + height + 5.0,
+                top + height + 4.0,
                 THUMB,
                 16.0,
             ));
@@ -1207,7 +1207,7 @@ define_class!(
             if count > 0 {
                 let text = if count == 1 { "1 page deleted".into() } else { format!("{count} pages deleted") };
                 label(&text, 13.0, Weight::Regular, secondary(theme))
-                    .draw(20.0, bounds.size.height - 55.0);
+                    .draw(20.0, bounds.size.height - 56.0);
             }
         }
 
@@ -1398,7 +1398,7 @@ impl Sidebar {
         s.pages_word.set_current(!contents);
         s.contents_word.set_current(contents);
         s.undo.setHidden(footer == 0.0);
-        s.undo.setFrameOrigin(NSPoint::new(12.0, height - 41.0));
+        s.undo.setFrameOrigin(NSPoint::new(12.0, height - 42.0));
         self.setNeedsDisplay(true);
     }
 }
