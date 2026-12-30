@@ -3,7 +3,6 @@ mod canvas;
 mod control;
 mod font_list;
 mod layout;
-mod margins;
 mod motion;
 mod paper;
 mod prefs;
@@ -11,7 +10,6 @@ mod reveal;
 mod settings;
 mod sidebar;
 mod typeface;
-mod worker;
 
 use std::{
     cell::RefCell,
@@ -48,18 +46,20 @@ use crate::{
     colors::Appearance,
     document::flow::{Block, FlowDoc, Format},
     document::{OpenError, Page, SaveError, Theme},
-    edits::Edits,
+    reader::{
+        margins::Mode as MarginMode,
+        save::{Finished, Saves},
+        worker::{self, Background, Opened as OpenedDocument, Queue, Request, Response},
+    },
     view::flow::FlowView,
 };
 use canvas::Canvas;
 use control::{Field, cancel_later, later};
 use layout::{fit, rect};
-use margins::Mode as MarginMode;
 use motion::Spring;
 use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
 use reveal::{Outgoing, REVEAL};
 use sidebar::Sidebar;
-use worker::{Opened as OpenedDocument, Request, Response};
 
 const FLOW_APPEND_BLOCKS: usize = 192;
 const FLOW_APPEND_DELAY: Duration = Duration::from_millis(12);
@@ -87,35 +87,20 @@ struct Reader {
     flow_tail: Option<std::vec::IntoIter<Block>>,
     flow_tail_scheduled: bool,
     headings_shown: usize,
-    pending: Option<(PathBuf, Option<String>)>,
-    opening: Option<PathBuf>,
     flow_preview: bool,
-    working: bool,
-    thumbnail: bool,
+    queue: Queue,
+    saves: Saves<Leave>,
     path: Option<PathBuf>,
     problem: Option<Problem>,
     token: u64,
     document: u64,
-    outline_wanted: bool,
-    check_wanted: bool,
     editable: Option<Result<(), SaveError>>,
-    edits: Edits,
-    save: Option<Save>,
-    saving: Option<PathBuf>,
-    replacing: Option<(PathBuf, PathBuf)>,
-    after_save: Option<Leave>,
     restore: Option<Restore>,
     margin_fraction: Option<f64>,
     defer_pdf_show: bool,
 }
 
 const PAGE_DELETION: bool = true;
-
-struct Save {
-    path: PathBuf,
-    copy: bool,
-    keep: Vec<usize>,
-}
 
 enum Leave {
     Close,
@@ -179,12 +164,6 @@ struct Parts {
     sidebar: Option<Retained<Sidebar>>,
 }
 
-impl Reader {
-    fn busy_saving(&self) -> bool {
-        self.save.is_some() || self.saving.is_some()
-    }
-}
-
 struct AppState {
     reader: RefCell<Reader>,
     worker: Sender<Request>,
@@ -205,7 +184,7 @@ define_class!(
         fn applicationDidFinishLaunching(&self, _: &NSNotification) {
             let show_empty = {
                 let s = self.ivars().reader.borrow();
-                s.window.is_none() && !s.working && s.pending.is_none()
+                s.window.is_none() && !s.queue.working && !s.queue.pending()
             };
             if show_empty { self.show(None, Vec::new(), None, None); }
         }
@@ -275,7 +254,7 @@ define_class!(
             let s = self.ivars().reader.borrow();
             let action = item.action();
             if action == Some(sel!(undoDeletion:)) || action == Some(sel!(saveDocument:)) {
-                s.edits.edited()
+                s.saves.edits.edited()
             } else if action == Some(sel!(toggleSidebar:)) {
                 let title = if s.opened.is_some() { "Hide Sidebar" } else { "Show Sidebar" };
                 item.setTitle(&NSString::from_str(title));
@@ -410,7 +389,7 @@ define_class!(
         fn undo_deletion(&self, _: Option<&AnyObject>) {
             let pages = {
                 let mut s = self.ivars().reader.borrow_mut();
-                if s.busy_saving() { None } else { s.edits.undo() }
+                if s.saves.busy() { None } else { s.saves.edits.undo() }
             };
             if let Some(pages) = pages { self.set_pages(pages, 0); }
         }
@@ -455,7 +434,9 @@ pub(crate) fn run() {
             objc2::msg_send![
                 super(mtm.alloc::<App>().set_ivars(AppState {
                     reader: RefCell::default(),
-                    worker: worker::start(),
+                    worker: worker::start(|response| {
+                        dispatch2::DispatchQueue::main().exec_async(move || receive(response));
+                    }),
                 })),
                 init
             ]
@@ -520,7 +501,7 @@ fn set_appearance(appearance: Appearance) {
     with_app(|app| prefs::apply_appearance(app.mtm()));
 }
 fn set_page_margins(mode: MarginMode) {
-    mode.save();
+    prefs::set_margin_mode(mode);
     with_app(|app| {
         if let Some(canvas) = app.parts().canvas
             && canvas.margin_mode(mode)
@@ -882,7 +863,7 @@ impl App {
             return;
         };
         let pages = canvas.pages();
-        if selected.is_empty() || self.ivars().reader.borrow().busy_saving() {
+        if selected.is_empty() || self.ivars().reader.borrow().saves.busy() {
             return;
         }
         if canvas.has_unreadable() {
@@ -907,6 +888,7 @@ impl App {
             .ivars()
             .reader
             .borrow_mut()
+            .saves
             .edits
             .delete(pages, selected);
         let Some(kept) = kept else {
@@ -924,7 +906,7 @@ impl App {
         };
         let (window, path, edited) = {
             let s = self.ivars().reader.borrow();
-            (s.window.clone(), s.path.clone(), s.edits.edited())
+            (s.window.clone(), s.path.clone(), s.saves.edits.edited())
         };
         canvas.set_pages(pages.clone());
         sidebar.set_pages(pages);
@@ -942,17 +924,13 @@ impl App {
 
     fn save(&self) {
         let mut s = self.ivars().reader.borrow_mut();
-        if !s.edits.edited() || s.busy_saving() {
+        if !s.saves.edits.edited() || s.saves.busy() {
             return;
         }
         let (Some(path), Some(canvas)) = (s.path.clone(), s.canvas.clone()) else {
             return;
         };
-        s.save = Some(Save {
-            path,
-            copy: false,
-            keep: canvas.page_indices(),
-        });
+        s.saves.queue(path, false, canvas.page_indices());
         drop(s);
         self.show_saving(true);
         self.pump();
@@ -967,10 +945,7 @@ impl App {
     fn save_as(&self) {
         let (path, canvas) = {
             let s = self.ivars().reader.borrow();
-            (
-                s.path.clone(),
-                s.canvas.clone().filter(|_| !s.busy_saving()),
-            )
+            (s.path.clone(), s.canvas.clone().filter(|_| !s.saves.busy()))
         };
         let (Some(path), Some(canvas)) = (path, canvas) else {
             return;
@@ -1006,17 +981,13 @@ impl App {
         let written = staged.clone().unwrap_or_else(|| target.clone());
         let edited = {
             let mut s = self.ivars().reader.borrow_mut();
-            s.replacing = staged.map(|staged| (staged, target.clone()));
-            if s.edits.edited() {
-                s.save = Some(Save {
-                    path: written.clone(),
-                    copy: true,
-                    keep: canvas.page_indices(),
-                });
+            s.saves.replacing = staged.map(|staged| (staged, target.clone()));
+            if s.saves.edits.edited() {
+                s.saves.queue(written.clone(), true, canvas.page_indices());
             } else {
-                s.saving = Some(target);
+                s.saves.begin_unedited_copy(target);
             }
-            s.edits.edited()
+            s.saves.edits.edited()
         };
         if edited {
             self.show_saving(true);
@@ -1028,10 +999,11 @@ impl App {
     }
 
     fn saved(&self, result: Result<(), SaveError>) {
-        let (path, leave, replacing) = {
-            let mut s = self.ivars().reader.borrow_mut();
-            (s.saving.take(), s.after_save.take(), s.replacing.take())
-        };
+        let Finished {
+            path,
+            leave,
+            replacing,
+        } = self.ivars().reader.borrow_mut().saves.finish();
         let (path, result) = match replacing {
             Some((staged, target)) => {
                 let result =
@@ -1051,7 +1023,7 @@ impl App {
         let place = self.parts().canvas.map(|canvas| canvas.place());
         let window = {
             let mut s = self.ivars().reader.borrow_mut();
-            s.edits.clear();
+            s.saves.edits.clear();
             s.window.clone()
         };
         match (leave, path) {
@@ -1094,10 +1066,10 @@ impl App {
                 .canvas
                 .as_ref()
                 .map_or(0, |canvas| canvas.page_indices().len());
-            (s.edits.deleted(now), s.path.clone(), s.busy_saving())
+            (s.saves.edits.deleted(now), s.path.clone(), s.saves.busy())
         };
         if busy {
-            self.ivars().reader.borrow_mut().after_save = Some(leave());
+            self.ivars().reader.borrow_mut().saves.after_save = Some(leave());
             return false;
         }
         if count == 0 {
@@ -1119,11 +1091,11 @@ impl App {
         }
         let answer = alert.runModal();
         if answer == NSAlertThirdButtonReturn {
-            self.ivars().reader.borrow_mut().edits.clear();
+            self.ivars().reader.borrow_mut().saves.edits.clear();
             return true;
         }
         if answer == NSAlertFirstButtonReturn {
-            self.ivars().reader.borrow_mut().after_save = Some(leave());
+            self.ivars().reader.borrow_mut().saves.after_save = Some(leave());
             self.save();
         }
         false
@@ -1416,80 +1388,56 @@ impl App {
     fn queue_open(&self, path: PathBuf, password: Option<String>) {
         let path = std::path::absolute(&path).unwrap_or(path);
         let mut s = self.ivars().reader.borrow_mut();
-        if password.is_none()
-            && (s.opening.as_ref() == Some(&path)
-                || s.pending
-                    .as_ref()
-                    .is_some_and(|(pending, _)| *pending == path))
-        {
+        if !s.queue.queue_open(path, password) {
             return;
         }
         s.flow_tail = None;
-        s.pending = Some((path, password));
         drop(s);
         self.pump();
     }
 
     fn pump(&self) {
         let mut s = self.ivars().reader.borrow_mut();
-        if s.working {
+        if s.queue.working {
             return;
         }
-        let request = if let Some((path, password)) = s.pending.take() {
-            s.opening = Some(path.clone());
-            Some(Request::Open(path, password))
-        } else if let Some(Save { path, copy, keep }) = s.save.take() {
-            s.saving = Some(path.clone());
-            Some(if copy {
-                Request::SaveCopy(s.document, path, keep)
-            } else {
-                Request::SaveInPlace(s.document, keep)
-            })
-        } else {
-            self.background(&mut s)
-        };
+        let document = s.document;
+        let request = s
+            .queue
+            .take_open()
+            .or_else(|| s.saves.begin(document))
+            .or_else(|| self.background(&mut s));
         if let Some(request) = request {
-            s.working = self.ivars().worker.send(request).is_ok();
+            s.queue.working = self.ivars().worker.send(request).is_ok();
         }
     }
 
     fn background(&self, s: &mut Reader) -> Option<Request> {
-        s.thumbnail = false;
-        let canvas = s.canvas.clone()?;
-        if !canvas.margins_ready()
-            && let Some(request) = canvas.margin_request(s.document)
-        {
-            return Some(request);
-        }
-        if !s.slide.moving()
-            && let Some(request) = canvas.next()
-        {
-            return Some(request);
-        }
-        if std::mem::take(&mut s.check_wanted) {
-            return Some(Request::CheckEditability(s.document));
-        }
-        if s.opened.is_some()
-            && let Some(key) = s
+        let Some(canvas) = s.canvas.clone() else {
+            s.queue.thumbnail = false;
+            return None;
+        };
+        let document = s.document;
+        s.queue.background(document, |stage| match stage {
+            Background::RequiredMargins if !canvas.margins_ready() => {
+                canvas.margin_request(document)
+            }
+            Background::Canvas if !s.slide.moving() => canvas.next(),
+            Background::Thumbnail if s.opened.is_some() => s
                 .sidebar
                 .as_ref()
                 .and_then(|sidebar| sidebar.ivars().pages.next())
-        {
-            s.thumbnail = true;
-            return Some(Request::Render(key));
-        }
-        if std::mem::take(&mut s.outline_wanted) {
-            return Some(Request::Outline(s.document));
-        }
-        canvas
-            .margin_request(s.document)
-            .or_else(|| canvas.find_request())
+                .map(Request::Render),
+            Background::Margins => canvas.margin_request(document),
+            Background::Find => canvas.find_request(),
+            _ => None,
+        })
     }
 
     fn receive(&self, response: Response) {
         match response {
             Response::FlowPreview(path, flow) => {
-                if self.ivars().reader.borrow().pending.is_none() {
+                if !self.ivars().reader.borrow().queue.pending() {
                     self.show(Some(&path), Vec::new(), Some(flow), None);
                     let window = {
                         let mut reader = self.ivars().reader.borrow_mut();
@@ -1505,9 +1453,9 @@ impl App {
             Response::Opened(path, Ok(opened)) => {
                 let (preview, newer) = {
                     let mut s = self.ivars().reader.borrow_mut();
-                    s.opening = None;
+                    s.queue.opened();
                     let preview = std::mem::take(&mut s.flow_preview) && s.flow.is_some();
-                    (preview, s.pending.is_some())
+                    (preview, s.queue.pending())
                 };
                 if !newer {
                     match opened {
@@ -1525,14 +1473,14 @@ impl App {
             Response::Opened(path, Err(error)) => {
                 let newer = {
                     let mut s = self.ivars().reader.borrow_mut();
-                    s.opening = None;
+                    s.queue.opened();
                     s.flow_preview = false;
-                    s.pending.is_some()
+                    s.queue.pending()
                 };
                 if !newer && matches!(error, OpenError::Password | OpenError::WrongPassword) {
                     self.ensure_empty();
                     let password = self.password(&path, &error);
-                    let newer = self.ivars().reader.borrow().pending.is_some();
+                    let newer = self.ivars().reader.borrow().queue.pending();
                     if let Some(password) = password
                         && !newer
                     {
@@ -1544,7 +1492,7 @@ impl App {
             }
             Response::Rendered(key, result) => {
                 let parts = self.parts();
-                let thumbnail = self.ivars().reader.borrow().thumbnail;
+                let thumbnail = self.ivars().reader.borrow().queue.thumbnail;
                 if let (Some(canvas), Some(sidebar)) = (parts.canvas, parts.sidebar) {
                     let pages = &sidebar.ivars().pages;
                     let drawn = match result {
@@ -1603,7 +1551,7 @@ impl App {
                 self.saved(result);
             }
         }
-        self.ivars().reader.borrow_mut().working = false;
+        self.ivars().reader.borrow_mut().queue.working = false;
         self.pump();
     }
 
@@ -1806,13 +1754,13 @@ impl App {
                 failed: stamp(path),
                 latest: stamp(path),
             });
-            s.outline_wanted = fixed;
+            s.queue.outline_wanted = fixed;
             s.margin_fraction = fixed.then_some(1.0);
             s.defer_pdf_show = defer_pdf_show;
-            s.check_wanted = fixed;
+            s.queue.check_wanted = fixed;
             s.editable = None;
             s.document += 1;
-            s.edits.clear();
+            s.saves.edits.clear();
         }
         if error.is_some() {
             later(self, sel!(checkProblem:), 1.0);

@@ -2,42 +2,19 @@ use std::collections::{HashMap, HashSet};
 
 use crate::document::{Page, PageContentBounds, PageRect};
 
-use super::prefs;
-
 const TOP_BOTTOM: f64 = 21.6;
 const SIDES: f64 = 36.0;
 const MIN_SIDE: f64 = 7.2;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     #[default]
     Original,
     Vertical,
     All,
 }
 
-impl Mode {
-    pub fn get() -> Self {
-        match prefs::read("PageMargins").as_deref() {
-            Some("vertical") => Self::Vertical,
-            Some("all") => Self::All,
-            _ => Self::Original,
-        }
-    }
-
-    pub fn save(self) {
-        prefs::write(
-            "PageMargins",
-            match self {
-                Self::Original => "original",
-                Self::Vertical => "vertical",
-                Self::All => "all",
-            },
-        );
-    }
-}
-
-pub(super) struct Margins {
+pub(crate) struct Margins {
     pub mode: Mode,
     measured: HashMap<usize, Option<PageContentBounds>>,
     active: HashSet<usize>,
@@ -52,16 +29,7 @@ struct Columns {
 }
 
 impl Margins {
-    pub fn new(pages: &[Page]) -> Self {
-        let mode = if pages.is_empty() {
-            Mode::Original
-        } else {
-            Mode::get()
-        };
-        Self::with_mode(mode, pages)
-    }
-
-    fn with_mode(mode: Mode, pages: &[Page]) -> Self {
+    pub fn new(mode: Mode, pages: &[Page]) -> Self {
         let mut this = Self {
             mode: Mode::Original,
             measured: HashMap::new(),
@@ -245,7 +213,7 @@ impl Margins {
     }
 }
 
-pub(super) fn full(page: Page) -> PageRect {
+pub(crate) fn full(page: Page) -> PageRect {
     PageRect {
         x: 0.0,
         y: 0.0,
@@ -288,7 +256,7 @@ mod tests {
     #[test]
     fn original_does_not_schedule_bounds_and_vertical_keeps_width() {
         let pages = [page(0), page(1)];
-        let mut trim = Margins::with_mode(Mode::Original, &pages);
+        let mut trim = Margins::new(Mode::Original, &pages);
         assert!(trim.ready(&pages, 0..1));
         assert_eq!(trim.next(&pages, 0..1), None);
         assert!(trim.sample.is_empty());
@@ -310,7 +278,7 @@ mod tests {
     #[test]
     fn all_sides_samples_each_group_interior_in_addition_to_visible_pages() {
         let pages: Vec<_> = (0..480).map(page).collect();
-        let trim = Margins::with_mode(Mode::All, &pages);
+        let trim = Margins::new(Mode::All, &pages);
         let expected = [0, 1]
             .into_iter()
             .chain((0..2).flat_map(|parity| (0..12).map(move |n| 20 + 40 * n + parity)))
@@ -321,7 +289,7 @@ mod tests {
     #[test]
     fn all_sides_fixes_width_by_original_parity_and_keeps_exceptions_whole() {
         let pages: Vec<_> = (0..48).map(page).collect();
-        let mut trim = Margins::with_mode(Mode::All, &pages);
+        let mut trim = Margins::new(Mode::All, &pages);
         assert!(trim.sample.len() <= 26);
         assert!(trim.sample.iter().filter(|&&idx| idx % 2 == 1).count() >= 12);
         for idx in trim.sample.clone() {

@@ -36,9 +36,7 @@ use hayro::{
     vello_cpu::color::{AlphaColor, palette::css::WHITE},
 };
 
-use super::{Glyph, OpenError, Page, Raster, SearchHit, Theme};
-#[cfg(target_os = "macos")]
-use super::{OutlineEntry, SaveError};
+use super::{Glyph, OpenError, OutlineEntry, Page, Raster, SaveError, SearchHit, Theme};
 
 const FILE_LIMIT: u64 = 256 * 1024 * 1024;
 const PAGE_LIMIT: usize = 20_000;
@@ -180,11 +178,31 @@ impl FixedPdf {
             .get_or_init(|| apple::outline(self.pdf.data().as_ref(), self.pages.len(), None))
     }
 
+    #[cfg(not(target_os = "macos"))]
+    pub fn outline(&self) -> &[OutlineEntry] {
+        &[]
+    }
+
     pub fn search_page(&self, index: usize, query: &str) -> Vec<SearchHit> {
         if query.trim().is_empty() {
             return Vec::new();
         }
         search::find(&self.glyphs(index), query)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn check_editability(&self) -> Result<(), SaveError> {
+        Err(SaveError::Unsupported)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn save_copy(&self, _path: &Path, _keep: &[usize]) -> Result<(), SaveError> {
+        Err(SaveError::Unsupported)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn save_in_place(&self, _keep: &[usize]) -> Result<(), SaveError> {
+        Err(SaveError::Unsupported)
     }
 
     #[cfg(target_os = "macos")]

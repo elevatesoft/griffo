@@ -18,13 +18,12 @@ use objc2_foundation::{
 };
 
 use crate::colors::{ACCENTS, Appearance, Choice, Pick, Prefs, Rgb, SELECTS, by_theme, ink, paper};
-use crate::document::Theme;
+use crate::{document::Theme, reader::margins::Mode};
 
 use super::{
     control::{Control, Field, Kind, cancel_later, describe, later, scroll_view},
     font_list::FontList,
     layout::rect,
-    margins::Mode,
     motion::{self, Spring},
     paper::{Weight, color, hairline, label, secondary, text_width, theme},
     prefs, typeface,
@@ -598,7 +597,7 @@ impl Settings {
     pub fn refresh(&self) {
         let theme = theme(self);
         let mut prefs = prefs::get();
-        let margins = Mode::get();
+        let margins = prefs::margin_mode();
         for (words, chosen, top) in [
             (&self.ivars().words, prefs.appearance as usize, 60.0),
             (
