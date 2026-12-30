@@ -60,6 +60,7 @@ define_class!(
                     name: family.clone().unwrap_or_else(|| "System font".into()),
                     frame: rect(144.0, row as f64 * ROW, 332.0, ROW),
                     current: s.active.get() == Some(base + row),
+                    action: None,
                     enabled: true,
                 })
                 .collect::<Vec<_>>();

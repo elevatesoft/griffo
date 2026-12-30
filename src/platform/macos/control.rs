@@ -4,17 +4,16 @@ use std::{
 };
 
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
     rc::{Retained, Weak},
-    runtime::AnyObject,
-    runtime::Sel,
+    runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibilityElement, NSBackgroundColorAttributeName, NSBezierPath, NSButton, NSEvent,
-    NSEventMask, NSEventType, NSFocusRingType, NSForegroundColorAttributeName, NSGraphicsContext,
-    NSLineCapStyle, NSTextField, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWindingRule,
+    NSAccessibilityCustomAction, NSAccessibilityElement, NSBackgroundColorAttributeName,
+    NSBezierPath, NSButton, NSEvent, NSEventMask, NSEventType, NSFocusRingType,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSLineCapStyle, NSTextField, NSTextView,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindingRule,
 };
 use objc2_foundation::{
     NSArray, NSDictionary, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string,
@@ -461,6 +460,7 @@ pub(super) struct Entry {
     pub name: String,
     pub frame: NSRect,
     pub current: bool,
+    pub action: Option<String>,
     pub enabled: bool,
 }
 
@@ -473,6 +473,7 @@ pub(super) struct ItemState {
     enabled: Cell<bool>,
     view: Weak<NSView>,
     press: fn(usize),
+    action: RefCell<Option<String>>,
 }
 
 define_class!(
@@ -481,6 +482,8 @@ define_class!(
     #[name = "GriffoListItem"]
     #[ivars = ItemState]
     pub(super) struct Item;
+
+    unsafe impl NSObjectProtocol for Item {}
 
     impl Item {
         #[unsafe(method(accessibilityPerformPress))]
@@ -495,6 +498,12 @@ define_class!(
         #[unsafe(method(isAccessibilityEnabled))]
         fn is_enabled(&self) -> bool {
             self.ivars().enabled.get()
+        }
+
+        #[unsafe(method(deletePages:))]
+        fn delete_pages(&self, _: Option<&AnyObject>) -> bool {
+            super::delete_from(self.ivars().index);
+            true
         }
 
         #[unsafe(method(accessibilityFrame))]
@@ -519,6 +528,7 @@ impl Item {
             enabled: Cell::new(entry.enabled),
             view: Weak::new(view),
             press,
+            action: RefCell::default(),
         });
         unsafe {
             let item: Retained<Self> = objc2::msg_send![super(this), init];
@@ -527,6 +537,25 @@ impl Item {
             describe(&item, &NSString::from_str(&entry.name));
             item
         }
+    }
+}
+
+impl Item {
+    fn offer(&self, action: Option<&str>) {
+        if self.ivars().action.borrow().as_deref() == action {
+            return;
+        }
+        *self.ivars().action.borrow_mut() = action.map(String::from);
+        let actions = action.map(|name| unsafe {
+            NSAccessibilityCustomAction::initWithName_target_selector(
+                NSAccessibilityCustomAction::alloc(),
+                &NSString::from_str(name),
+                ProtocolObject::from_ref(self),
+                sel!(deletePages:),
+            )
+        });
+        let actions = NSArray::from_retained_slice(actions.as_slice());
+        let _: () = unsafe { objc2::msg_send![self, setAccessibilityCustomActions: &*actions] };
     }
 }
 
@@ -553,6 +582,7 @@ pub(super) fn list_items(
         item.ivars().frame.set(entry.frame);
         item.ivars().enabled.set(entry.enabled);
         let _: () = unsafe { objc2::msg_send![&**item, setAccessibilitySelected: entry.current] };
+        item.offer(entry.action.as_deref());
     }
     NSArray::from_retained_slice(&items)
 }

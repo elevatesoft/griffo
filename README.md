@@ -117,7 +117,7 @@ Griffo is a native Mac app written in Rust, with no web view. It builds on four 
 | Word files | [zip](https://github.com/zip-rs/zip2) and [quick-xml](https://github.com/tafia/quick-xml), with Griffo's own reader on top |
 | RTF, Markdown and plain text | Griffo's own readers |
 | Window, menus and flowing text | AppKit, through [objc2](https://github.com/madsmtm/objc2) |
-| A PDF's contents list | PDFKit, used for nothing else |
+| A PDF's contents list, and a check of each PDF you save after deleting pages | PDFKit, used for nothing else |
 
 ### Change it
 

@@ -6,7 +6,9 @@ use std::{
 };
 
 use crate::document::flow::{FlowDoc, Format};
-use crate::document::{FixedPdf, Glyph, OpenError, OutlineEntry, Page, Raster, SearchHit, Theme};
+use crate::document::{
+    FixedPdf, Glyph, OpenError, OutlineEntry, Page, Raster, SaveError, SearchHit, Theme,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RenderKey {
@@ -15,21 +17,15 @@ pub(super) struct RenderKey {
     pub theme: Theme,
 }
 
-#[allow(dead_code)]
-pub(super) struct Save {
-    pub path: PathBuf,
-    pub copy: bool,
-    pub keep: Vec<usize>,
-}
-
 pub(super) enum Request {
     Open(PathBuf, Option<String>),
     Render(RenderKey),
     Text(usize),
     Outline(u64),
     SearchPage(u64, usize, String),
-    #[allow(dead_code)]
-    Save(u64, Save),
+    CheckEditability(u64),
+    SaveCopy(u64, PathBuf, Vec<usize>),
+    SaveInPlace(u64, Vec<usize>),
 }
 
 pub(super) enum Response {
@@ -39,7 +35,9 @@ pub(super) enum Response {
     Text(usize, Vec<Glyph>),
     Outline(u64, Vec<OutlineEntry>),
     SearchPage(u64, usize, Vec<SearchHit>),
-    Saved(u64, Result<(), String>),
+    Editability(u64, Result<(), SaveError>),
+    SavedCopy(u64, Result<(), SaveError>),
+    SavedInPlace(u64, Result<(), SaveError>),
 }
 
 pub(super) enum Opened {
@@ -53,10 +51,12 @@ pub(super) fn start() -> Sender<Request> {
         .name("griffo-reader".into())
         .spawn(move || {
             let mut document = None::<FixedPdf>;
+            let mut damaged = false;
             while let Ok(request) = rx.recv() {
                 let response = match request {
                     Request::Open(path, password) => {
                         document = None;
+                        damaged = false;
                         let opened = if let Some(format) = Format::for_path(&path) {
                             let mut preview = |flow| {
                                 send(Response::FlowPreview(path.clone(), flow));
@@ -79,6 +79,9 @@ pub(super) fn start() -> Sender<Request> {
                                 .ok_or(OpenError::Damaged)?
                                 .render(key.page, key.width, key.theme)
                         });
+                        damaged |= rendered
+                            .as_ref()
+                            .is_err_and(|e| matches!(e, OpenError::Damaged));
                         Response::Rendered(key, rendered)
                     }
                     Request::Text(page) => Response::Text(
@@ -105,9 +108,20 @@ pub(super) fn start() -> Sender<Request> {
                         })
                         .unwrap_or_default(),
                     ),
-                    Request::Save(token, _) => {
-                        Response::Saved(token, Err("Griffo can’t save PDFs yet.".into()))
-                    }
+                    Request::CheckEditability(token) => Response::Editability(
+                        token,
+                        save(document.as_ref(), damaged, FixedPdf::check_editability),
+                    ),
+                    Request::SaveCopy(token, path, keep) => Response::SavedCopy(
+                        token,
+                        save(document.as_ref(), damaged, |pdf| {
+                            pdf.save_copy(&path, &keep)
+                        }),
+                    ),
+                    Request::SaveInPlace(token, keep) => Response::SavedInPlace(
+                        token,
+                        save(document.as_ref(), damaged, |pdf| pdf.save_in_place(&keep)),
+                    ),
                 };
                 send(response);
             }
@@ -122,4 +136,16 @@ fn send(response: Response) {
 
 fn guarded<T>(work: impl FnOnce() -> Result<T, OpenError>) -> Result<T, OpenError> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(OpenError::Damaged))
+}
+
+fn save(
+    pdf: Option<&FixedPdf>,
+    damaged: bool,
+    write: impl FnOnce(&FixedPdf) -> Result<(), SaveError>,
+) -> Result<(), SaveError> {
+    if damaged {
+        return Err(SaveError::Damaged);
+    }
+    let pdf = pdf.ok_or(SaveError::Damaged)?;
+    catch_unwind(AssertUnwindSafe(|| write(pdf))).unwrap_or(Err(SaveError::Damaged))
 }
