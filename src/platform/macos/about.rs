@@ -315,19 +315,11 @@ const CORNER: [Curve; 3] = [
     [(924.39, 45.17), (978.83, 99.61), (1003.98, 168.73)],
     [(1024.0, 232.02), (1024.0, 290.83), (1024.0, 408.44)],
 ];
-const FEATHERS: [[Curve; 2]; 3] = [
-    [
-        [(360.82, 765.25), (532.59, 756.25), (661.41, 749.5)],
-        [(647.54, 895.55), (455.44, 927.41), (232.0, 772.0)],
-    ],
-    [
-        [(389.71, 691.64), (599.99, 584.5), (757.69, 504.15)],
-        [(803.73, 659.48), (578.02, 801.3), (232.0, 772.0)],
-    ],
-    [
-        [(377.37, 592.48), (571.2, 353.12), (716.58, 173.6)],
-        [(821.6, 308.19), (622.93, 593.17), (232.0, 772.0)],
-    ],
+const ROOT: (f64, f64) = (217.89, 755.64);
+const FEATHERS: [((f64, f64), Curve); 3] = [
+    ((667.83, 763.49), [(642.62, 918.33), (439.74, 938.08), ROOT]),
+    ((788.33, 483.56), [(818.31, 619.8), (570.38, 760.64), ROOT]),
+    ((721.35, 133.92), [(817.41, 263.18), (609.04, 557.68), ROOT]),
 ];
 
 fn paint_icon(left: f64, top: f64, scale: f64, theme: Theme) {
@@ -364,12 +356,11 @@ fn paint_icon(left: f64, top: f64, scale: f64, theme: Theme) {
     color(paper(theme)).set();
     sheet(0.0).fill();
     color(ink(theme)).set();
-    for feather in FEATHERS {
+    for (tip, edge) in FEATHERS {
         let path = NSBezierPath::bezierPath();
-        path.moveToPoint(at((232.0, 772.0), 0.0));
-        for part in feather {
-            curve(&path, part, 0.0);
-        }
+        path.moveToPoint(at(ROOT, 0.0));
+        path.lineToPoint(at(tip, 0.0));
+        curve(&path, edge, 0.0);
         path.fill();
     }
 }
@@ -662,7 +653,7 @@ impl Licenses {
             let drop = typeface::face(13.0, Weight::Regular).drop.unwrap_or(0.0);
             s.text.setFrame(rect(
                 24.0,
-                self.top(row) + ROW + GAP + drop,
+                self.top(row) + ROW + GAP + drop - 2.0,
                 436.0,
                 s.height.get(),
             ));
