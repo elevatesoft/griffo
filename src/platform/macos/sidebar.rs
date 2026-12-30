@@ -583,7 +583,9 @@ impl Pages {
             edge.setLineWidth(line);
             edge.stroke();
             let weight = s.number_weight(slot);
-            let tint = if current || s.selected.contains(&slot) {
+            let tint = if current {
+                marks.accent
+            } else if s.selected.contains(&slot) {
                 ink(theme)
             } else {
                 secondary(theme)
