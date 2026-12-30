@@ -78,6 +78,7 @@ bundle() {
     (( bytes <= MAX_BINARY_BYTES )) || fail "Release binary budget exceeded."
 
     python3 - "$app" "$exe" <<'PY'
+import json
 import os
 import plistlib
 import subprocess
@@ -92,6 +93,32 @@ with (app / "Contents/Info.plist").open("rb") as file:
 if (info.get("CFBundlePackageType"), info.get("CFBundleIdentifier"),
         info.get("CFBundleExecutable")) != ("APPL", "com.elevatesoft.griffo", exe.name):
     sys.exit("Invalid Griffo app bundle metadata")
+metadata = json.loads(subprocess.check_output(
+    ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]
+))
+package = next(p for p in metadata["packages"] if p["name"] == "griffo")
+version, _, beta = package["version"].partition("-beta.")
+if (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion"),
+        info.get("GriffoDisplayVersion")) != (
+        version, str(package["metadata"]["griffo"]["build"]),
+        f"{version} beta {beta}" if beta else version):
+    sys.exit("Bundle version does not match Cargo.toml")
+resources = app / "Contents/Resources"
+license_dir = resources / "Licenses"
+entries = plistlib.loads((license_dir / "Index.plist").read_bytes())
+by_name = {entry["Name"]: entry for entry in entries}
+if not entries or entries[0]["Name"] != "Griffo" or entries[0]["Version"] != package["version"]:
+    sys.exit("Griffo's notice does not match Cargo.toml")
+for name in ("Adobe Character Maps", "Foxit Fonts", "Rust standard library", "yoke"):
+    if name not in by_name:
+        sys.exit(f"Missing notice: {name}")
+for entry in entries:
+    if not (license_dir / entry["File"]).read_text(encoding="utf-8").strip():
+        sys.exit(f'Empty notice: {entry["Name"]}')
+if (info.get("CFBundleIconFile"), info.get("CFBundleIconName")) != ("Griffo", "Griffo"):
+    sys.exit("Invalid Griffo icon metadata")
+if not (resources / "Assets.car").stat().st_size or (resources / "Griffo.icns").read_bytes()[:4] != b"icns":
+    sys.exit("Invalid Griffo icon resource")
 if not any(doc.get("CFBundleTypeRole") == "Viewer"
            and "com.adobe.pdf" in doc.get("LSItemContentTypes", [])
            for doc in info.get("CFBundleDocumentTypes", [])):
