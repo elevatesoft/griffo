@@ -419,6 +419,7 @@ struct Placed {
     height: f64,
     number_x: f64,
     title_x: f64,
+    right: f64,
     truncated: bool,
 }
 
@@ -656,6 +657,7 @@ impl Contents {
                 };
                 let text = title(&row.title, Weight::Semibold, Theme::Light);
                 let height = text.height(220.0 - title_x).max(17.0);
+                let right = title_x + text.width().ceil().min(220.0 - title_x);
                 let truncated = s.limit_title && height > 34.0;
                 let height = if truncated { 34.0 } else { height };
                 let top = y;
@@ -666,6 +668,7 @@ impl Contents {
                     height,
                     number_x,
                     title_x,
+                    right,
                     truncated,
                 }
             })
@@ -823,7 +826,7 @@ impl Contents {
                     rect(
                         placed.number_x - 5.0,
                         placed.top - 3.0,
-                        230.0 - placed.number_x,
+                        placed.right - placed.number_x + 10.0,
                         placed.height + 6.0,
                     ),
                     theme,
