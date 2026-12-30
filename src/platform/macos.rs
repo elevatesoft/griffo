@@ -1,3 +1,4 @@
+mod about;
 mod canvas;
 mod control;
 mod font_list;
@@ -73,7 +74,8 @@ struct Reader {
     strip: Option<Retained<TitleStrip>>,
     sidebar: Option<Retained<Sidebar>>,
     opened: Option<Opened>,
-    settings: Option<Retained<NSWindow>>,
+    settings: Option<(Retained<NSWindow>, Retained<settings::Settings>)>,
+    about: Option<Retained<about::About>>,
     room: Opened,
     slide: Spring,
     shifted: Opened,
@@ -360,16 +362,10 @@ define_class!(
         fn end_reveal(&self, _: Option<&AnyObject>) { self.finish_reveal(); }
 
         #[unsafe(method(showSettings:))]
-        fn show_settings(&self, _: Option<&AnyObject>) {
-            let existing = self.ivars().reader.borrow().settings.clone();
-            let window = existing.unwrap_or_else(|| {
-                let window = settings::window(self.mtm());
-                self.ivars().reader.borrow_mut().settings = Some(window.clone());
-                window
-            });
-            calm(&window);
-            window.makeKeyAndOrderFront(None);
-        }
+        fn show_settings(&self, _: Option<&AnyObject>) { self.show_panel(false); }
+
+        #[unsafe(method(showAbout:))]
+        fn show_about(&self, _: Option<&AnyObject>) { self.show_panel(true); }
 
         #[unsafe(method(beginFind:))]
         fn begin_find(&self, _: Option<&AnyObject>) { self.show_find(); }
@@ -501,7 +497,10 @@ fn set_reduce_motion(reduce: bool) {
     with_app(|app| {
         let windows = {
             let s = app.ivars().reader.borrow();
-            [s.window.clone(), s.settings.clone()]
+            [
+                s.window.clone(),
+                s.settings.as_ref().map(|(window, _)| window.clone()),
+            ]
         };
         for window in windows.iter().flatten() {
             calm(window);
@@ -557,13 +556,22 @@ fn refit(view: &NSView) {
 }
 fn with_settings(use_settings: impl FnOnce(&settings::Settings)) {
     with_app(|app| {
-        let window = app.ivars().reader.borrow().settings.clone();
-        if let Some(view) = window.and_then(|window| window.contentView())
-            && let Ok(view) = view.downcast::<settings::Settings>()
-        {
+        let settings = app.ivars().reader.borrow().settings.clone();
+        if let Some((_, view)) = settings {
             use_settings(&view);
         }
     });
+}
+fn with_about(use_about: impl FnOnce(&about::About)) {
+    with_app(|app| {
+        let about = app.ivars().reader.borrow().about.clone();
+        if let Some(about) = about {
+            use_about(&about);
+        }
+    });
+}
+fn show_panel(about: bool) {
+    with_app(|app| app.show_panel(about));
 }
 fn redraw(view: &NSView) {
     view.setNeedsDisplay(true);
@@ -1034,6 +1042,42 @@ impl App {
             self.save();
         }
         false
+    }
+
+    fn show_panel(&self, about: bool) {
+        let mtm = self.mtm();
+        let existing = self.ivars().reader.borrow().settings.clone();
+        let (window, settings) = existing.unwrap_or_else(|| {
+            let made = settings::window(mtm);
+            self.ivars().reader.borrow_mut().settings = Some(made.clone());
+            made
+        });
+        let shown = window.contentView();
+        let show = |view: &NSView| {
+            if shown.as_deref() != Some(view) {
+                window.setContentView(Some(view));
+                window.setInitialFirstResponder(Some(view));
+            }
+        };
+        if about {
+            settings.leave();
+            let about = self
+                .ivars()
+                .reader
+                .borrow_mut()
+                .about
+                .get_or_insert_with(|| about::About::new(mtm))
+                .clone();
+            show(&about);
+            about.arrive();
+        } else if shown.as_deref() != Some(&**settings) {
+            show(&settings);
+            window.setTitle(ns_string!("Settings"));
+            window.recalculateKeyViewLoop();
+            settings.arrive();
+        }
+        calm(&window);
+        window.makeKeyAndOrderFront(None);
     }
 
     fn show_find(&self) {
@@ -1921,13 +1965,7 @@ fn menus(app: &NSApplication, delegate: &App) {
     };
     let separator = |menu: &NSMenu| menu.addItem(&NSMenuItem::separatorItem(mtm));
     let griffo = add_menu("Griffo");
-    add(
-        &griffo,
-        "About Griffo",
-        sel!(orderFrontStandardAboutPanel:),
-        "",
-        false,
-    );
+    add(&griffo, "About Griffo", sel!(showAbout:), "", true);
     separator(&griffo);
     add(&griffo, "Settings…", sel!(showSettings:), ",", true);
     separator(&griffo);

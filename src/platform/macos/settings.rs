@@ -18,13 +18,14 @@ use objc2_foundation::{
 };
 
 use crate::colors::{ACCENTS, Appearance, Choice, Pick, Prefs, Rgb, SELECTS, by_theme, ink, paper};
+use crate::document::Theme;
 
 use super::{
-    control::{Control, Field, Kind, cancel_later, later},
+    control::{Control, Field, Kind, cancel_later, describe, later},
     font_list::FontList,
     layout::rect,
     motion::{self, Spring},
-    paper::{Weight, color, hairline, label, secondary, theme},
+    paper::{Weight, color, hairline, label, secondary, text_width, theme},
     prefs, typeface,
 };
 
@@ -58,6 +59,7 @@ pub(super) struct SettingsState {
     height: Cell<Spring>,
     words: RefCell<Vec<Retained<Control>>>,
     motion: RefCell<Vec<Retained<Control>>>,
+    corner: RefCell<Option<Retained<Control>>>,
     rows: RefCell<Vec<Row>>,
     editing: Cell<Option<usize>>,
     invalid: Cell<Option<usize>>,
@@ -91,6 +93,9 @@ define_class!(
         fn cancel(&self, _: Option<&AnyObject>) {
             if let Some(window) = self.window() { window.performClose(None); }
         }
+
+        #[unsafe(method(showAbout:))]
+        fn show_about(&self, _: Option<&AnyObject>) { super::show_panel(true); }
 
         #[unsafe(method(pickAppearance:))]
         fn pick_appearance(&self, sender: &NSControl) {
@@ -227,7 +232,7 @@ fn pick(prefs: &mut Prefs, row: usize) -> &mut Pick {
     }
 }
 
-pub(super) fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
+pub(super) fn window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<Settings>) {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -247,7 +252,28 @@ pub(super) fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     window.setContentView(Some(&view));
     window.setInitialFirstResponder(Some(&view));
     window.center();
-    window
+    (window, view)
+}
+
+pub(super) fn set_height(view: &NSView, height: f64) {
+    let Some(window) = view.window() else { return };
+    let mut frame = window.frame();
+    frame.origin.y += frame.size.height - height;
+    frame.size.height = height;
+    if let Some(screen) = window.screen() {
+        frame.origin.y = frame.origin.y.max(screen.visibleFrame().origin.y);
+    }
+    window.setFrame_display(frame, true);
+}
+
+pub(super) fn paint_title(text: &str, theme: Theme) {
+    let title = label(text, 13.0, Weight::Semibold, ink(theme));
+    title.draw(((492.0 - title.width()) / 2.0).round(), 8.0);
+}
+
+pub(super) fn place_corner(word: &Control, text: &str) {
+    let width = text_width(text, 13.0, Weight::Regular);
+    word.setFrameOrigin(NSPoint::new((468.0 - width).round(), 2.0));
 }
 
 fn field_text(text: &str, tint: Rgb) -> Retained<NSMutableAttributedString> {
@@ -368,6 +394,10 @@ impl Settings {
             });
         }
         view.add_fonts();
+        let corner = Control::word(mtm, "About", 0.0, 8.0, Some(&view), sel!(showAbout:));
+        describe(&corner, ns_string!("About Griffo"));
+        view.addSubview(&corner);
+        *view.ivars().corner.borrow_mut() = Some(corner);
         view.refresh();
         view
     }
@@ -435,6 +465,18 @@ impl Settings {
         self.refresh();
     }
 
+    pub fn leave(&self) {
+        self.stop_editing();
+        self.ivars().height.set(Spring::resting(CLOSED));
+        self.grow(f64::INFINITY);
+    }
+
+    pub fn arrive(&self) {
+        set_height(self, CLOSED);
+        self.refresh();
+        self.stop_editing();
+    }
+
     fn head_for(&self, height: f64) {
         let mut spring = self.ivars().height.get();
         spring.goal = height;
@@ -447,7 +489,7 @@ impl Settings {
         let mut height = s.height.get();
         let moving = height.advance(seconds);
         s.height.set(height);
-        self.resize(height.at.clamp(CLOSED, OPEN).round());
+        set_height(self, height.at.clamp(CLOSED, OPEN).round());
         if !moving
             && !s.open.get()
             && let Some(fonts) = s.fonts.borrow().as_ref()
@@ -456,17 +498,6 @@ impl Settings {
             fonts.scroll.setHidden(true);
         }
         moving
-    }
-
-    fn resize(&self, height: f64) {
-        let Some(window) = self.window() else { return };
-        let mut frame = window.frame();
-        frame.origin.y += frame.size.height - height;
-        frame.size.height = height;
-        if let Some(screen) = window.screen() {
-            frame.origin.y = frame.origin.y.max(screen.visibleFrame().origin.y);
-        }
-        window.setFrame_display(frame, true);
     }
 
     fn filter(&self) {
@@ -562,6 +593,9 @@ impl Settings {
                 word.setFrameOrigin(NSPoint::new(x, top - 6.0));
                 x += word.frame().size.width + 4.0;
             }
+        }
+        if let Some(corner) = self.ivars().corner.borrow().as_ref() {
+            place_corner(corner, "About");
         }
         self.name_font();
         for (index, row) in self.ivars().rows.borrow().iter().enumerate() {
@@ -677,9 +711,7 @@ impl Settings {
         let text = |text: &str, size: f64, tint: Rgb, x: f64, y: f64| {
             label(text, size, Weight::Regular, tint).draw(x, y);
         };
-        let title = label("Settings", 13.0, Weight::Semibold, ink(theme));
-        let x = ((self.bounds().size.width - title.width()) / 2.0).round();
-        title.draw(x, 8.0);
+        paint_title("Settings", theme);
         text("Appearance", 13.0, ink(theme), 24.0, 60.0);
         text("Reduce motion", 13.0, ink(theme), 24.0, MOTION);
         text("Accent color", 13.0, ink(theme), 24.0, ROWS[0]);
