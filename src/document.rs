@@ -64,6 +64,55 @@ pub(crate) struct SearchHit {
 }
 
 #[derive(Debug)]
+pub(crate) enum SaveError {
+    InvalidPages,
+    OnePage,
+    Unsupported,
+    Signed,
+    Encrypted,
+    Xfa,
+    PageReferences,
+    TooLarge,
+    Damaged,
+    Fidelity,
+    Exists,
+    SourceChanged,
+    Io(io::Error),
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPages => f.write_str("A PDF copy must keep at least one page, in order."),
+            Self::OnePage => f.write_str("This PDF has only one page. There are no pages to remove."),
+            Self::Unsupported => f.write_str("This PDF can’t be edited safely."),
+            Self::Signed => {
+                f.write_str("This PDF is signed. Removing pages would invalidate its signature.")
+            }
+            Self::Encrypted => {
+                f.write_str("This PDF is encrypted. Griffo can open it, but can’t remove pages.")
+            }
+            Self::Xfa => f.write_str("Pages can’t be removed from this XFA form."),
+            Self::PageReferences => f.write_str(
+                "This PDF still references a removed page from kept content. The PDF was not changed.",
+            ),
+            Self::TooLarge => {
+                f.write_str("Removing pages would make this PDF larger. The PDF was not changed.")
+            }
+            Self::Damaged => f.write_str("A readable PDF copy couldn’t be created."),
+            Self::Fidelity => f.write_str(
+                "Saving would change content on the pages you kept. The PDF was not changed.",
+            ),
+            Self::Exists => f.write_str("A file already exists at that location."),
+            Self::SourceChanged => {
+                f.write_str("This PDF changed on disk. Reopen it before saving.")
+            }
+            Self::Io(error) => write!(f, "The PDF copy couldn’t be written: {error}"),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) enum OpenError {
     Password,
     WrongPassword,

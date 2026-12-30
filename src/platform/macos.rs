@@ -13,6 +13,7 @@ mod worker;
 
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     fs::File,
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -41,7 +42,7 @@ use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL,
 use crate::{
     colors::Appearance,
     document::flow::{Block, FlowDoc, Format},
-    document::{OpenError, Page, Theme},
+    document::{OpenError, Page, SaveError, Theme},
     edits::Edits,
     view::flow::FlowView,
 };
@@ -52,7 +53,7 @@ use margins::Mode as MarginMode;
 use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
 use reveal::Outgoing;
 use sidebar::Sidebar;
-use worker::{Opened as OpenedDocument, Request, Response, Save};
+use worker::{Opened as OpenedDocument, Request, Response};
 
 const FLOW_APPEND_BLOCKS: usize = 192;
 const FLOW_APPEND_DELAY: Duration = Duration::from_millis(12);
@@ -86,16 +87,25 @@ struct Reader {
     token: u64,
     document: u64,
     outline_wanted: bool,
+    check_wanted: bool,
+    editable: Option<Result<(), SaveError>>,
     edits: Edits,
     save: Option<Save>,
     saving: Option<PathBuf>,
+    replacing: Option<(PathBuf, PathBuf)>,
     after_save: Option<Leave>,
     restore: Option<Restore>,
     margin_fraction: Option<f64>,
     defer_pdf_show: bool,
 }
 
-const PAGE_DELETION: bool = false;
+const PAGE_DELETION: bool = true;
+
+struct Save {
+    path: PathBuf,
+    copy: bool,
+    keep: Vec<usize>,
+}
 
 enum Leave {
     Close,
@@ -112,7 +122,9 @@ struct Opened {
 struct Restore {
     slot: usize,
     fraction: f64,
-    sidebar: bool,
+    opened: Option<Opened>,
+    frame: NSRect,
+    zoom: f64,
 }
 
 type Stamp = Option<(SystemTime, u64)>;
@@ -442,8 +454,15 @@ fn go_to(slot: usize) {
         }
     });
 }
-fn delete_selected() {
-    with_app(App::delete_selected);
+fn delete_pages(slots: &BTreeSet<usize>) {
+    with_app(|app| app.delete_pages(slots));
+}
+fn delete_from(slot: usize) {
+    with_app(|app| {
+        if let Some(sidebar) = app.parts().sidebar {
+            sidebar.ivars().pages.delete_from(slot);
+        }
+    });
 }
 fn set_appearance(appearance: Appearance) {
     prefs::update(|prefs| prefs.appearance = appearance);
@@ -724,15 +743,14 @@ impl App {
         }
     }
 
-    fn delete_selected(&self) {
+    fn delete_pages(&self, selected: &BTreeSet<usize>) {
         if !PAGE_DELETION {
             return;
         }
         let parts = self.parts();
-        let (Some(canvas), Some(sidebar)) = (parts.canvas, parts.sidebar) else {
+        let Some(canvas) = parts.canvas else {
             return;
         };
-        let selected = sidebar.ivars().pages.selected();
         let pages = canvas.pages();
         if selected.is_empty() || self.ivars().reader.borrow().busy_saving() {
             return;
@@ -744,12 +762,23 @@ impl App {
             );
             return;
         }
+        let refused = match &self.ivars().reader.borrow().editable {
+            Some(result) => result.as_ref().err().map(reason),
+            None => {
+                NSBeep();
+                return;
+            }
+        };
+        if let Some(refused) = refused {
+            self.alert("Pages can’t be deleted from this file", &refused);
+            return;
+        }
         let kept = self
             .ivars()
             .reader
             .borrow_mut()
             .edits
-            .delete(pages, &selected);
+            .delete(pages, selected);
         let Some(kept) = kept else {
             NSBeep();
             return;
@@ -795,7 +824,14 @@ impl App {
             keep: canvas.page_indices(),
         });
         drop(s);
+        self.show_saving(true);
         self.pump();
+    }
+
+    fn show_saving(&self, saving: bool) {
+        if let Some(strip) = self.parts().strip {
+            strip.set_saving(saving);
+        }
     }
 
     fn save_as(&self) {
@@ -830,31 +866,56 @@ impl App {
             self.save();
             return;
         }
-        if target.exists() {
-            self.alert(
-                "Choose a new name",
-                &format!(
-                    "{} already exists. Griffo doesn’t replace other files.",
-                    file_name(&target)
-                ),
-            );
-            return;
-        }
-        self.ivars().reader.borrow_mut().save = Some(Save {
-            path: target,
-            copy: true,
-            keep: canvas.page_indices(),
+        let staged = target.exists().then(|| {
+            target.with_file_name(format!(
+                ".{}.{}.griffo",
+                file_name(&target),
+                std::process::id()
+            ))
         });
-        self.pump();
+        let written = staged.clone().unwrap_or_else(|| target.clone());
+        let edited = {
+            let mut s = self.ivars().reader.borrow_mut();
+            s.replacing = staged.map(|staged| (staged, target.clone()));
+            if s.edits.edited() {
+                s.save = Some(Save {
+                    path: written.clone(),
+                    copy: true,
+                    keep: canvas.page_indices(),
+                });
+            } else {
+                s.saving = Some(target);
+            }
+            s.edits.edited()
+        };
+        if edited {
+            self.show_saving(true);
+            self.pump();
+        } else {
+            let copied = std::fs::copy(&path, &written);
+            self.saved(copied.map(|_| ()).map_err(SaveError::Io));
+        }
     }
 
-    fn saved(&self, result: Result<(), String>) {
-        let (path, leave) = {
+    fn saved(&self, result: Result<(), SaveError>) {
+        let (path, leave, replacing) = {
             let mut s = self.ivars().reader.borrow_mut();
-            (s.saving.take(), s.after_save.take())
+            (s.saving.take(), s.after_save.take(), s.replacing.take())
+        };
+        let (path, result) = match replacing {
+            Some((staged, target)) => {
+                let result =
+                    result.and_then(|()| std::fs::rename(&staged, &target).map_err(SaveError::Io));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&staged);
+                }
+                (Some(target), result)
+            }
+            None => (path, result),
         };
         if let Err(error) = result {
-            self.alert("The PDF wasn’t saved", &error);
+            self.show_saving(false);
+            self.alert("The PDF wasn’t saved", &refusal(&error));
             return;
         }
         let place = self.parts().canvas.map(|canvas| canvas.place());
@@ -875,10 +936,16 @@ impl App {
             (Some(Leave::Open(path)), _) => self.queue_open(path, None),
             (None, Some(path)) => {
                 let mut s = self.ivars().reader.borrow_mut();
-                s.restore = place.map(|(slot, fraction)| Restore {
+                let zoom = s
+                    .scroll
+                    .as_ref()
+                    .map_or(1.0, |scroll| scroll.magnification());
+                s.restore = place.zip(window).map(|((slot, fraction), window)| Restore {
                     slot,
                     fraction,
-                    sidebar: s.opened.is_some(),
+                    opened: s.opened,
+                    frame: window.frame(),
+                    zoom,
                 });
                 drop(s);
                 self.queue_open(path, None);
@@ -1124,9 +1191,13 @@ impl App {
         let request = if let Some((path, password)) = s.pending.take() {
             s.opening = Some(path.clone());
             Some(Request::Open(path, password))
-        } else if let Some(save) = s.save.take() {
-            s.saving = Some(save.path.clone());
-            Some(Request::Save(s.document, save))
+        } else if let Some(Save { path, copy, keep }) = s.save.take() {
+            s.saving = Some(path.clone());
+            Some(if copy {
+                Request::SaveCopy(s.document, path, keep)
+            } else {
+                Request::SaveInPlace(s.document, keep)
+            })
         } else {
             self.background(&mut s)
         };
@@ -1145,6 +1216,9 @@ impl App {
         }
         if let Some(request) = canvas.next() {
             return Some(request);
+        }
+        if std::mem::take(&mut s.check_wanted) {
+            return Some(Request::CheckEditability(s.document));
         }
         if s.opened.is_some()
             && let Some(key) = s
@@ -1245,8 +1319,10 @@ impl App {
                 }
             }
             Response::Outline(document, _)
-            | Response::Saved(document, _)
             | Response::MeasuredMargins(document, _, _)
+            | Response::Editability(document, _)
+            | Response::SavedCopy(document, _)
+            | Response::SavedInPlace(document, _)
                 if document != self.ivars().reader.borrow().document => {}
             Response::MeasuredMargins(_, page, bounds) => {
                 if let Some(canvas) = self.parts().canvas {
@@ -1268,7 +1344,13 @@ impl App {
                 }
                 self.follow();
             }
-            Response::Saved(_, result) => {
+            Response::Editability(_, result) => {
+                if let Some(sidebar) = self.parts().sidebar {
+                    sidebar.ivars().pages.set_editable(result.is_ok());
+                }
+                self.ivars().reader.borrow_mut().editable = Some(result);
+            }
+            Response::SavedCopy(_, result) | Response::SavedInPlace(_, result) => {
                 self.saved(result);
             }
         }
@@ -1327,6 +1409,8 @@ impl App {
         error: Option<&OpenError>,
     ) {
         let mtm = self.mtm();
+        let restore = self.ivars().reader.borrow_mut().restore.take();
+        let restore = restore.filter(|_| !pages.is_empty());
         let existing = self.ivars().reader.borrow().window.clone();
         let first_window = existing.is_none();
         let fullscreen_size = existing
@@ -1361,7 +1445,9 @@ impl App {
                 },
             )
         };
-        let size = fullscreen_size.unwrap_or(NSSize::new(body.width, body.height + STRIP));
+        let size = fullscreen_size
+            .or(restore.as_ref().map(|restore| restore.frame.size))
+            .unwrap_or(NSSize::new(body.width, body.height + STRIP));
         let body = NSSize::new(size.width, size.height - STRIP);
         let frame = rect(
             available.origin.x + (available.size.width - size.width) / 2.0,
@@ -1369,6 +1455,7 @@ impl App {
             size.width,
             size.height,
         );
+        let frame = restore.as_ref().map_or(frame, |restore| restore.frame);
         let window = existing.unwrap_or_else(|| {
             let window = unsafe {
                 NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -1448,7 +1535,7 @@ impl App {
         }
         cancel_later(self, sel!(checkProblem:));
         cancel_later(self, sel!(openReveal:));
-        let restore = {
+        {
             let mut s = self.ivars().reader.borrow_mut();
             s.window = Some(window.clone());
             s.root = Some(root.clone());
@@ -1470,10 +1557,11 @@ impl App {
             s.outline_wanted = fixed;
             s.margin_fraction = fixed.then_some(1.0);
             s.defer_pdf_show = defer_pdf_show;
+            s.check_wanted = fixed;
+            s.editable = None;
             s.document += 1;
             s.edits.clear();
-            s.restore.take()
-        };
+        }
         if error.is_some() {
             later(self, sel!(checkProblem:), 1.0);
         }
@@ -1505,7 +1593,15 @@ impl App {
         if let Some(canvas) = canvas {
             window.makeFirstResponder(Some(&canvas));
             if let Some(restore) = restore {
-                self.set_sidebar(restore.sidebar);
+                if restore.opened.is_some() {
+                    self.ivars().reader.borrow_mut().opened = restore.opened;
+                    window.setContentMinSize(NSSize::new(SIDEBAR + 220.0, 96.0));
+                    self.arrange();
+                    if let Some(sidebar) = self.parts().sidebar {
+                        sidebar.opened();
+                    }
+                }
+                scroll.setMagnification(restore.zoom);
                 canvas.go_to(restore.slot, restore.fraction);
             }
         }
@@ -1576,16 +1672,35 @@ fn stamp(path: &Path) -> Stamp {
 }
 
 fn explain(path: &Path, error: &OpenError) -> Message {
+    let (detail, sheet) = error_detail(path, error);
+    let app = (sheet == Sheet::Folded).then(|| other_app(path)).flatten();
+    Message {
+        name: file_name(path),
+        detail,
+        action: app.map_or_else(|| FINDER.into(), |app| format!("Open in {app}")),
+        sheet,
+    }
+}
+
+fn error_detail(path: &Path, error: &OpenError) -> (String, Sheet) {
     let extension = path
         .extension()
         .map(|extension| extension.to_string_lossy().to_lowercase());
     let pdf = extension.as_deref() == Some("pdf");
-    let (detail, sheet) = match error {
-        OpenError::Damaged if ends_early(path) => (
+    let kind = match Format::for_path(path) {
+        Some(Format::Docx) => "DOCX file",
+        Some(Format::Rtf) => "RTF file",
+        Some(Format::Markdown) => "Markdown file",
+        Some(Format::Text) => "text file",
+        None if pdf => "PDF",
+        None => "file",
+    };
+    match error {
+        OpenError::Damaged if pdf && ends_early(path) => (
             "This PDF can’t be read. The end of the file is missing, which usually means a download stopped early.".into(),
             Sheet::Torn,
         ),
-        OpenError::Damaged => ("This PDF can’t be read. The file is damaged.".into(), Sheet::Torn),
+        OpenError::Damaged => (format!("This {kind} can’t be read. The file is damaged."), Sheet::Torn),
         OpenError::Unsupported if pdf => {
             ("This PDF uses features Griffo can’t open.".into(), Sheet::Folded)
         }
@@ -1598,19 +1713,44 @@ fn explain(path: &Path, error: &OpenError) -> Message {
             Sheet::Folded,
         ),
         OpenError::TooLarge => {
-            ("This PDF is larger than Griffo can open.".into(), Sheet::Folded)
+            (format!("This {kind} is larger than Griffo can open."), Sheet::Folded)
         }
         OpenError::Io(error) if error.kind() == ErrorKind::NotFound => {
             ("This file is no longer here.".into(), Sheet::Blank)
         }
         error => (error.to_string(), Sheet::Blank),
-    };
-    let app = (sheet == Sheet::Folded).then(|| other_app(path)).flatten();
-    Message {
-        name: file_name(path),
-        detail,
-        action: app.map_or_else(|| FINDER.into(), |app| format!("Open in {app}")),
-        sheet,
+    }
+}
+
+fn reason(error: &SaveError) -> String {
+    match error {
+        SaveError::OnePage => "This PDF has only one page.",
+        SaveError::Signed => "This PDF is signed, and deleting pages would break the signature.",
+        SaveError::Encrypted => "This PDF is locked with a password, so Griffo can’t delete its pages.",
+        SaveError::Xfa => "This PDF is an interactive form that Griffo can’t delete pages from.",
+        SaveError::PageReferences => {
+            "Something on a page you kept still depends on a page you deleted."
+        }
+        SaveError::TooLarge => "Deleting these pages would make the file larger.",
+        SaveError::Fidelity => "Saving would have changed something on the pages you kept.",
+        SaveError::Damaged => "Griffo couldn’t make a copy that opens correctly.",
+        SaveError::SourceChanged => {
+            "Another app changed this file after Griffo opened it. Open it again, then delete the pages."
+        }
+        SaveError::Exists => "A file with that name already exists.",
+        SaveError::InvalidPages | SaveError::Unsupported => {
+            "This PDF is built in a way Griffo can’t edit safely."
+        }
+        SaveError::Io(error) => return format!("The file couldn’t be written: {error}."),
+    }
+    .into()
+}
+
+fn refusal(error: &SaveError) -> String {
+    let reason = reason(error);
+    match error {
+        SaveError::SourceChanged | SaveError::Exists | SaveError::Io(_) => reason,
+        _ => format!("{reason} The file has not been changed."),
     }
 }
 
@@ -1791,5 +1931,32 @@ mod tests {
         assert_eq!((open.moved, open.grown), (0., 0.));
         let frame = rect(100., 50., 680., 912.);
         assert_eq!(widened(widened(frame, 100., 240.), -100., -240.), frame);
+    }
+
+    #[test]
+    fn open_errors_name_the_file_format() {
+        for (name, kind) in [
+            ("sample.PDF", "PDF"),
+            ("sample.DOCX", "DOCX file"),
+            ("sample.rtf", "RTF file"),
+            ("sample.md", "Markdown file"),
+            ("sample.MARKDOWN", "Markdown file"),
+            ("sample.txt", "text file"),
+            ("sample", "file"),
+        ] {
+            let path = std::path::Path::new(name);
+            let (damaged, sheet) = super::error_detail(path, &super::OpenError::Damaged);
+            assert_eq!(
+                damaged,
+                format!("This {kind} can’t be read. The file is damaged.")
+            );
+            assert!(matches!(sheet, super::Sheet::Torn));
+            let (large, sheet) = super::error_detail(path, &super::OpenError::TooLarge);
+            assert_eq!(
+                large,
+                format!("This {kind} is larger than Griffo can open.")
+            );
+            assert!(matches!(sheet, super::Sheet::Folded));
+        }
     }
 }
