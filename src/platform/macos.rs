@@ -3,6 +3,7 @@ mod canvas;
 mod control;
 mod font_list;
 mod layout;
+mod margins;
 mod motion;
 mod paper;
 mod prefs;
@@ -52,6 +53,7 @@ use crate::{
 use canvas::Canvas;
 use control::{Field, cancel_later, later};
 use layout::{fit, rect};
+use margins::Mode as MarginMode;
 use motion::Spring;
 use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
 use reveal::{Outgoing, REVEAL};
@@ -102,6 +104,8 @@ struct Reader {
     replacing: Option<(PathBuf, PathBuf)>,
     after_save: Option<Leave>,
     restore: Option<Restore>,
+    margin_fraction: Option<f64>,
+    defer_pdf_show: bool,
 }
 
 const PAGE_DELETION: bool = true;
@@ -234,6 +238,14 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(windowDidResize:))]
         fn windowDidResize(&self, _: &NSNotification) { self.arrange(); }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, _: &NSNotification) {
+            let narrowed = self.ivars().reader.borrow().margin_fraction.is_some_and(|f| f != 1.0);
+            if narrowed || self.parts().canvas.is_some_and(|canvas| canvas.margin_width_fraction() != 1.0) {
+                self.layout_page_margins();
+            }
+        }
 
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self, _: &NSWindow) -> bool { self.may_leave(|| Leave::Close) }
@@ -492,6 +504,23 @@ fn set_appearance(appearance: Appearance) {
     prefs::update(|prefs| prefs.appearance = appearance);
     with_app(|app| prefs::apply_appearance(app.mtm()));
 }
+fn set_page_margins(mode: MarginMode) {
+    mode.save();
+    with_app(|app| {
+        if let Some(canvas) = app.parts().canvas
+            && canvas.margin_mode(mode)
+        {
+            app.layout_page_margins();
+            app.pump();
+        }
+    });
+}
+fn pdf_margins_changed() {
+    with_app(|app| {
+        app.layout_page_margins();
+        app.pump();
+    });
+}
 fn set_reduce_motion(reduce: bool) {
     prefs::update(|prefs| prefs.reduce_motion = reduce);
     with_app(|app| {
@@ -597,6 +626,47 @@ fn schedule_flow_tail() {
 }
 
 impl App {
+    fn layout_page_margins(&self) {
+        let (canvas, window, scroll, inset) = {
+            let s = self.ivars().reader.borrow();
+            let (_, inset) = s.room.part(s.slide.at);
+            (s.canvas.clone(), s.window.clone(), s.scroll.clone(), inset)
+        };
+        let (Some(canvas), Some(window), Some(scroll)) = (canvas, window, scroll) else {
+            return;
+        };
+        let fraction = canvas.margin_width_fraction();
+        let previous = if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            None
+        } else {
+            self.ivars()
+                .reader
+                .borrow_mut()
+                .margin_fraction
+                .as_mut()
+                .map(|applied| std::mem::replace(applied, fraction))
+        };
+        if let Some(previous) = previous.filter(|&previous| previous != fraction) {
+            let frame = window.frame();
+            let visible = window
+                .screen()
+                .map_or(frame, |screen| screen.visibleFrame());
+            let width = (inset + (frame.size.width - inset) * fraction / previous)
+                .round()
+                .max(window.contentMinSize().width)
+                .min(visible.size.width);
+            let shift = ((frame.size.width - width) / 2.0).trunc();
+            let x = (frame.origin.x + shift).clamp(
+                visible.origin.x,
+                visible.origin.x + visible.size.width - width,
+            );
+            window.setFrame_display(rect(x, frame.origin.y, width, frame.size.height), false);
+            self.arrange();
+        }
+        canvas.layout_margins(scroll.bounds().size);
+        self.follow();
+    }
+
     fn parts(&self) -> Parts {
         let s = self.ivars().reader.borrow();
         Parts {
@@ -1286,6 +1356,24 @@ impl App {
         reveal.view.removeFromSuperview();
     }
 
+    fn reveal_ready_pdf(&self, canvas: &Canvas) {
+        if !canvas.ready() {
+            return;
+        }
+        let first_window = {
+            let mut s = self.ivars().reader.borrow_mut();
+            if std::mem::take(&mut s.defer_pdf_show) {
+                s.window.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(window) = first_window {
+            window.makeKeyAndOrderFront(None);
+        }
+        self.page_ready();
+    }
+
     fn recheck_problem(&self) {
         let reopen = {
             let mut s = self.ivars().reader.borrow_mut();
@@ -1353,6 +1441,11 @@ impl App {
     fn background(&self, s: &mut Reader) -> Option<Request> {
         s.thumbnail = false;
         let canvas = s.canvas.clone()?;
+        if !canvas.margins_ready()
+            && let Some(request) = canvas.margin_request(s.document)
+        {
+            return Some(request);
+        }
         if !s.slide.moving()
             && let Some(request) = canvas.next()
         {
@@ -1373,7 +1466,9 @@ impl App {
         if std::mem::take(&mut s.outline_wanted) {
             return Some(Request::Outline(s.document));
         }
-        canvas.find_request()
+        canvas
+            .margin_request(s.document)
+            .or_else(|| canvas.find_request())
     }
 
     fn receive(&self, response: Response) {
@@ -1449,9 +1544,7 @@ impl App {
                         canvas.mark_unreadable(key.page);
                         pages.mark_unreadable(key.page);
                     }
-                    if canvas.ready() {
-                        self.page_ready();
-                    }
+                    self.reveal_ready_pdf(&canvas);
                 }
             }
             Response::Text(page, glyphs) => {
@@ -1460,10 +1553,19 @@ impl App {
                 }
             }
             Response::Outline(document, _)
+            | Response::MeasuredMargins(document, _, _)
             | Response::Editability(document, _)
             | Response::SavedCopy(document, _)
             | Response::SavedInPlace(document, _)
                 if document != self.ivars().reader.borrow().document => {}
+            Response::MeasuredMargins(_, page, bounds) => {
+                if let Some(canvas) = self.parts().canvas {
+                    if canvas.received_margins(page, bounds) {
+                        self.layout_page_margins();
+                    }
+                    self.reveal_ready_pdf(&canvas);
+                }
+            }
             Response::Outline(_, entries) => {
                 let parts = self.parts();
                 if let (Some(canvas), Some(sidebar)) = (parts.canvas, parts.sidebar) {
@@ -1544,6 +1646,7 @@ impl App {
         let restore = self.ivars().reader.borrow_mut().restore.take();
         let restore = restore.filter(|_| !pages.is_empty());
         let existing = self.ivars().reader.borrow().window.clone();
+        let first_window = existing.is_none();
         let fullscreen_size = existing
             .as_ref()
             .filter(|window| window.styleMask().contains(NSWindowStyleMask::FullScreen))
@@ -1570,7 +1673,7 @@ impl App {
                         page,
                         NSSize::new(
                             available.size.width * 0.94,
-                            available.size.height * 0.94 - STRIP,
+                            880.0_f64.min(available.size.height * 0.94 - STRIP),
                         ),
                     )
                 },
@@ -1635,6 +1738,8 @@ impl App {
             scroll.setDocumentView(Some(&canvas));
             canvas
         });
+        let defer_pdf_show =
+            first_window && canvas.as_ref().is_some_and(|canvas| canvas.trims_margins());
         root.addSubview(&scroll);
         let strip = TitleStrip::new(mtm, rect(0.0, body.height, size.width, STRIP), self, fixed);
         strip.setClipsToBounds(true);
@@ -1687,6 +1792,8 @@ impl App {
                 latest: stamp(path),
             });
             s.outline_wanted = fixed;
+            s.margin_fraction = fixed.then_some(1.0);
+            s.defer_pdf_show = defer_pdf_show;
             s.check_wanted = fixed;
             s.editable = None;
             s.document += 1;
@@ -1708,6 +1815,9 @@ impl App {
         if let Some(canvas) = &canvas {
             canvas.resize(scroll.bounds().size);
             canvas.watch_clip(&scroll.contentView());
+            if fixed {
+                canvas.watch_margin_scroll(&scroll);
+            }
         }
         if let Some(flow) = &flow {
             flow.resize(scroll.contentSize());
@@ -1715,7 +1825,9 @@ impl App {
             flow.watch_scroll(scrolled);
         }
         calm(&window);
-        window.makeKeyAndOrderFront(None);
+        if !defer_pdf_show {
+            window.makeKeyAndOrderFront(None);
+        }
         if let Some(canvas) = canvas {
             window.makeFirstResponder(Some(&canvas));
             if let Some(restore) = restore {

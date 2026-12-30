@@ -1,6 +1,8 @@
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-use crate::document::Page;
+use crate::document::{Page, PageRect};
+
+use super::margins;
 
 pub(super) fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
@@ -19,22 +21,46 @@ pub(super) struct Layout {
     pub width: f64,
     pub height: f64,
     slots: Vec<Slot>,
+    raster_width: f64,
 }
 
 struct Slot {
     pub page: Page,
     pub top: f64,
     pub height: f64,
+    crop: PageRect,
+    scale: f64,
 }
 
 impl Layout {
     pub fn new(pages: &[Page], width: f64) -> Self {
+        Self::with_crops(pages, width, 1.0, margins::full)
+    }
+
+    pub fn with_crops(
+        pages: &[Page],
+        width: f64,
+        fraction: f64,
+        crop: impl Fn(Page) -> PageRect,
+    ) -> Self {
         let mut top = 0.0;
         let slots = pages
             .iter()
             .map(|&page| {
-                let height = width * page.height / page.width;
-                let slot = Slot { page, top, height };
+                let crop = crop(page);
+                let scale = if crop.width == page.width {
+                    width / page.width
+                } else {
+                    width / (page.width * fraction)
+                };
+                let height = scale * crop.height;
+                let slot = Slot {
+                    page,
+                    top,
+                    height,
+                    crop,
+                    scale,
+                };
                 top += height + 1.0;
                 slot
             })
@@ -43,6 +69,7 @@ impl Layout {
             width,
             height: (top - 1.0).max(0.0),
             slots,
+            raster_width: width / fraction,
         }
     }
 
@@ -75,8 +102,43 @@ impl Layout {
 
     pub fn page_point(&self, slot: usize, at: NSPoint) -> NSPoint {
         let slot = &self.slots[slot];
-        let scale = self.width / slot.page.width;
-        NSPoint::new(at.x / scale, (at.y - slot.top) / scale)
+        NSPoint::new(
+            slot.crop.x + at.x / slot.scale,
+            slot.crop.y + (at.y - slot.top) / slot.scale,
+        )
+    }
+
+    pub fn crop(&self, slot: usize) -> PageRect {
+        self.slots[slot].crop
+    }
+
+    pub fn image_frame(&self, slot: usize, safe: bool) -> NSRect {
+        let s = &self.slots[slot];
+        if !safe {
+            let scale = (self.width / s.page.width).min(s.height / s.page.height);
+            let wide = s.page.width * scale;
+            return rect(
+                (self.width - wide) / 2.0,
+                s.top,
+                wide,
+                s.page.height * scale,
+            );
+        }
+        rect(
+            -s.crop.x * s.scale,
+            s.top - s.crop.y * s.scale,
+            s.page.width * s.scale,
+            s.page.height * s.scale,
+        )
+    }
+
+    pub fn source_y(&self, slot: usize, y: f64) -> f64 {
+        let s = &self.slots[slot];
+        s.top + ((y - s.crop.y) * s.scale).clamp(0.0, s.height)
+    }
+
+    pub fn scale_width(&self) -> f64 {
+        self.raster_width
     }
 
     pub fn anchor(&self, y: f64) -> Option<(usize, f64)> {
@@ -102,6 +164,48 @@ mod tests {
         };
         assert_eq!(fit(page, NSSize::new(900., 600.)), NSSize::new(300., 600.));
         assert_eq!(fit(page, NSSize::new(150., 900.)), NSSize::new(150., 300.));
+    }
+
+    #[test]
+    fn trimmed_slots_keep_source_points_and_fit_wide_pages() {
+        let pages = [
+            Page {
+                index: 0,
+                width: 600.0,
+                height: 800.0,
+            },
+            Page {
+                index: 1,
+                width: 600.0,
+                height: 800.0,
+            },
+        ];
+        let crop = PageRect {
+            x: 50.0,
+            y: 100.0,
+            width: 480.0,
+            height: 600.0,
+        };
+        let layout = Layout::with_crops(&pages, 480.0, 0.8, |page| {
+            if page.index == 0 {
+                crop
+            } else {
+                margins::full(page)
+            }
+        });
+        assert_eq!(layout.scale_width(), 600.0);
+        assert_eq!(
+            layout.page_point(0, NSPoint::new(0.0, 0.0)),
+            NSPoint::new(50.0, 100.0)
+        );
+        assert_eq!(layout.source_y(0, 200.0), 100.0);
+        assert_eq!(
+            layout.image_frame(0, true),
+            rect(-50.0, -100.0, 600.0, 800.0)
+        );
+        assert_eq!(layout.image_frame(0, false), rect(15.0, 0.0, 450.0, 600.0));
+        assert_eq!(layout.frame(1), rect(0.0, 601.0, 480.0, 640.0));
+        assert_eq!(layout.image_frame(1, true), layout.frame(1));
     }
 
     #[test]

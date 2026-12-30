@@ -19,8 +19,8 @@ use objc2_app_kit::{
     NSDraggingInfo, NSEndFunctionKey, NSEvent, NSEventModifierFlags, NSHomeFunctionKey, NSImage,
     NSImageCacheMode, NSLeftArrowFunctionKey, NSMenuItem, NSMenuItemValidation,
     NSPageDownFunctionKey, NSPageUpFunctionKey, NSPasteboard, NSPasteboardTypeFileURL,
-    NSPasteboardTypeString, NSRectFill, NSRightArrowFunctionKey, NSUpArrowFunctionKey, NSView,
-    NSViewBoundsDidChangeNotification,
+    NSPasteboardTypeString, NSRectFill, NSRightArrowFunctionKey, NSScrollView,
+    NSUpArrowFunctionKey, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize, NSString,
@@ -35,6 +35,7 @@ use crate::{
 
 use super::{
     layout::{Layout, rect},
+    margins::{self, Margins, Mode},
     paper::{Notice, Weight, color, hairline, label, secondary, theme},
     prefs,
     worker::{RenderKey, Request},
@@ -50,6 +51,7 @@ struct Bitmap {
     image: Retained<NSImage>,
     bytes: usize,
     ci_fixture: bool,
+    crop_check: Option<(PageRect, bool)>,
 }
 
 struct Selection {
@@ -68,6 +70,10 @@ pub(super) struct CanvasState {
     selection: Option<Selection>,
     notice: Option<Notice>,
     find: Option<Find>,
+    margins: Margins,
+    live_scroll: bool,
+    refused_crops: HashSet<usize>,
+    deferred_layout: bool,
 }
 
 define_class!(
@@ -119,15 +125,37 @@ define_class!(
             }
         }
 
+        #[unsafe(method(marginScrollBegan:))]
+        fn margin_scroll_began(&self, _: &NSNotification) {
+            self.ivars().borrow_mut().live_scroll = true;
+        }
+
+        #[unsafe(method(marginScrollEnded:))]
+        fn margin_scroll_ended(&self, _: &NSNotification) {
+            let changed = {
+                let mut s = self.ivars().borrow_mut();
+                let CanvasState { pages, margins, live_scroll, .. } = &mut *s;
+                *live_scroll = false;
+                let changed = margins.finish_scroll(pages);
+                std::mem::take(&mut s.deferred_layout) || changed
+            };
+            if changed {
+                super::pdf_margins_changed();
+            } else {
+                super::pump();
+            }
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             if let Some(window) = self.window() {
                 window.makeFirstResponder(Some(self));
             }
             let at = self.convertPoint_fromView(event.locationInWindow(), None);
+            let (width, theme, _) = self.render_target();
             let mut s = self.ivars().borrow_mut();
             s.selection = s.layout.page_at(at.y).map(|slot| Selection {
-                slot, start: s.layout.page_point(slot, at), end: None,
+                slot, start: s.page_point(slot, width, theme, at), end: None,
             });
             drop(s);
             self.setNeedsDisplay(true);
@@ -137,9 +165,10 @@ define_class!(
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             let at = self.convertPoint_fromView(event.locationInWindow(), None);
+            let (width, theme, _) = self.render_target();
             let mut s = self.ivars().borrow_mut();
             if let Some(slot) = s.selection.as_ref().map(|selection| selection.slot) {
-                let end = s.layout.page_point(slot, at);
+                let end = s.page_point(slot, width, theme, at);
                 if let Some(selection) = &mut s.selection { selection.end = Some(end); }
             }
             drop(s);
@@ -189,6 +218,7 @@ impl Canvas {
     pub fn new(mtm: MainThreadMarker, size: NSSize, pages: Vec<Page>) -> Retained<Self> {
         let state = CanvasState {
             layout: Layout::new(&pages, size.width),
+            margins: Margins::new(&pages),
             pages,
             cache: VecDeque::new(),
             bytes: 0,
@@ -197,6 +227,9 @@ impl Canvas {
             selection: None,
             notice: None,
             find: None,
+            live_scroll: false,
+            refused_crops: HashSet::new(),
+            deferred_layout: false,
         };
         let this = mtm.alloc::<Self>().set_ivars(RefCell::new(state));
         let view: Retained<Self> = unsafe {
@@ -208,18 +241,27 @@ impl Canvas {
     }
 
     pub fn resize(&self, size: NSSize) {
+        self.relayout(size, false);
+    }
+
+    fn relayout(&self, size: NSSize, force: bool) {
         let origin = self.visibleRect().origin;
         let mut s = self.ivars().borrow_mut();
         let mut restore = None;
-        if s.layout.width != size.width {
+        if force || s.layout.width != size.width {
             let anchor = s.layout.anchor(origin.y);
             let x = origin.x * size.width / s.layout.width.max(1.0);
-            s.layout = Layout::new(&s.pages, size.width);
+            let source = anchor.map(|(slot, _)| s.layout.page_point(slot, origin).y);
+            s.layout = s.layout_pages(&s.pages, size.width);
             if let Some((slot, fraction)) = anchor {
                 let frame = s.layout.frame(slot);
                 restore = Some(NSPoint::new(
                     x,
-                    frame.origin.y + frame.size.height * fraction,
+                    if force || s.margins.mode != Mode::Original {
+                        s.layout.source_y(slot, source.unwrap())
+                    } else {
+                        frame.origin.y + frame.size.height * fraction
+                    },
                 ));
             }
         }
@@ -242,6 +284,79 @@ impl Canvas {
             );
         }
         clip.setPostsBoundsChangedNotifications(true);
+    }
+
+    pub fn watch_margin_scroll(&self, scroll: &NSScrollView) {
+        unsafe {
+            let center = NSNotificationCenter::defaultCenter();
+            center.addObserver_selector_name_object(
+                self,
+                sel!(marginScrollBegan:),
+                Some(objc2_app_kit::NSScrollViewWillStartLiveScrollNotification),
+                Some(scroll),
+            );
+            center.addObserver_selector_name_object(
+                self,
+                sel!(marginScrollEnded:),
+                Some(objc2_app_kit::NSScrollViewDidEndLiveScrollNotification),
+                Some(scroll),
+            );
+        }
+    }
+
+    pub fn margin_mode(&self, mode: Mode) -> bool {
+        let visible = self.visibleRect();
+        let mut s = self.ivars().borrow_mut();
+        let slots = s.layout.visible(visible);
+        let CanvasState { pages, margins, .. } = &mut *s;
+        if pages.is_empty() || margins.mode == mode {
+            return false;
+        }
+        margins.change(mode, pages, slots);
+        true
+    }
+
+    pub fn margin_width_fraction(&self) -> f64 {
+        self.ivars().borrow().margins.width_fraction()
+    }
+
+    pub fn trims_margins(&self) -> bool {
+        self.ivars().borrow().margins.mode != Mode::Original
+    }
+
+    pub fn layout_margins(&self, size: NSSize) {
+        self.relayout(size, true);
+    }
+
+    pub fn margin_request(&self, document: u64) -> Option<Request> {
+        let s = self.ivars().borrow();
+        if s.live_scroll {
+            return None;
+        }
+        s.margins
+            .next(&s.pages, s.layout.visible(self.visibleRect()))
+            .map(|page| Request::MeasureMargins(document, page))
+    }
+
+    pub fn received_margins(
+        &self,
+        page: usize,
+        bounds: Option<crate::document::PageContentBounds>,
+    ) -> bool {
+        let mut s = self.ivars().borrow_mut();
+        let CanvasState {
+            pages,
+            margins,
+            live_scroll,
+            ..
+        } = &mut *s;
+        margins.record(page, bounds, pages, *live_scroll)
+    }
+
+    pub fn margins_ready(&self) -> bool {
+        let s = self.ivars().borrow();
+        s.margins
+            .ready(&s.pages, s.layout.visible(self.visibleRect()))
     }
 
     #[allow(non_upper_case_globals)]
@@ -345,7 +460,7 @@ impl Canvas {
             .or_else(|| pages.iter().position(|page| page.index > here))
             .unwrap_or(pages.len().saturating_sub(1));
         let width = s.layout.width;
-        s.layout = Layout::new(&pages, width);
+        s.layout = s.layout_pages(&pages, width);
         s.pages = pages;
         s.selection = None;
         let height = s.layout.height;
@@ -359,6 +474,9 @@ impl Canvas {
     }
 
     pub fn ready(&self) -> bool {
+        if !self.margins_ready() {
+            return false;
+        }
         let (width, theme, _) = self.render_target();
         let s = self.ivars().borrow();
         s.layout.visible(self.visibleRect()).all(|slot| {
@@ -431,7 +549,8 @@ impl Canvas {
     }
 
     fn show_match(&self) {
-        let s = self.ivars().borrow();
+        let (width, theme, _) = self.render_target();
+        let mut s = self.ivars().borrow_mut();
         let Some(find) = &s.find else { return };
         let (Some((page, _)), Some(hit)) = (find.current, find.current_hit()) else {
             return;
@@ -442,7 +561,12 @@ impl Canvas {
         ) else {
             return;
         };
-        let at = view_rect(&s.layout, slot, first);
+        let first = *first;
+        let at = mapped_rect(
+            s.image_frame(slot, width, theme),
+            s.layout.page(slot),
+            &first,
+        );
         drop(s);
         let visible = self.visibleRect();
         let inside = at.origin.y >= visible.origin.y + 24.0
@@ -470,8 +594,8 @@ impl Canvas {
             .enclosingScrollView()
             .map_or(1.0, |scroll| scroll.magnification());
         let visible = self.visibleRect();
-        let width = (self.bounds().size.width * backing * magnification).ceil() as u32;
         let s = self.ivars().borrow();
+        let width = (s.layout.scale_width() * backing * magnification).ceil() as u32;
         let visible = s.layout.visible(visible);
         let (width, slots) = raster_plan(&s.layout, visible, width.max(1));
         (width, theme(self), slots)
@@ -546,6 +670,7 @@ impl Canvas {
             image,
             bytes,
             ci_fixture,
+            crop_check: None,
         });
         drop(s);
         self.setNeedsDisplay(true);
@@ -572,25 +697,30 @@ impl Canvas {
             notice.paint(size.width, size.height, theme);
         }
         let marks = prefs::marks(theme);
+        let mut refused = false;
         for slot in s.layout.visible(dirty) {
             let page = s.layout.page(slot).index;
             let frame = s.layout.frame(slot);
-            let key = RenderKey { page, width, theme };
-            let index = s
-                .cache
-                .iter()
-                .position(|bitmap| bitmap.key == key)
-                .or_else(|| {
-                    s.cache
-                        .iter()
-                        .rposition(|bitmap| bitmap.key.page == page && bitmap.key.theme == theme)
-                });
-            if let Some(bitmap) = index.and_then(|i| s.cache.remove(i)) {
-                draw_image(&bitmap.image, frame);
+            let index = s.bitmap_index(RenderKey { page, width, theme });
+            if let Some(mut bitmap) = index.and_then(|i| s.cache.remove(i)) {
+                let page_geometry = s.layout.page(slot);
+                let crop = s.layout.crop(slot);
+                let trimmed = crop != margins::full(page_geometry);
+                let safe = !trimmed || bitmap.check_crop(page_geometry, crop);
+                if !safe {
+                    refused |= s.refused_crops.insert(page);
+                }
+                let image_frame = s.layout.image_frame(slot, safe);
+                let clip = safe && trimmed;
+                if clip {
+                    objc2_app_kit::NSGraphicsContext::saveGraphicsState_class();
+                    NSBezierPath::clipRect(frame);
+                }
+                draw_image(&bitmap.image, image_frame);
                 let recolour = |rects: &[PageRect], back: Rgb, fore: Rgb, outline: bool| {
                     for rect in rects {
-                        let at = view_rect(&s.layout, slot, rect);
-                        repaint(&bitmap.rep, frame, at, theme, back, fore);
+                        let at = mapped_rect(image_frame, page_geometry, rect);
+                        repaint(&bitmap.rep, image_frame, at, theme, back, fore);
                         if outline {
                             color(ink(theme)).set();
                             let edge = NSBezierPath::bezierPathWithRect(at);
@@ -635,6 +765,9 @@ impl Canvas {
                         );
                     }
                 }
+                if clip {
+                    objc2_app_kit::NSGraphicsContext::restoreGraphicsState_class();
+                }
                 if bitmap.ci_fixture {
                     CI_DRAW_REPORTED.call_once(|| {
                         if let Some(path) = CI_DRAW_MARKER.get().and_then(Option::as_ref)
@@ -665,6 +798,13 @@ impl Canvas {
                     frame.size.width,
                     1.0,
                 ));
+            }
+        }
+        if refused {
+            if s.live_scroll {
+                s.deferred_layout = true;
+            } else {
+                dispatch2::DispatchQueue::main().exec_async(super::pdf_margins_changed);
             }
         }
     }
@@ -746,15 +886,88 @@ fn nearest(glyphs: &[Glyph], point: NSPoint) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-fn view_rect(layout: &Layout, slot: usize, at: &PageRect) -> NSRect {
-    let frame = layout.frame(slot);
-    let scale = frame.size.width / layout.page(slot).width;
+impl CanvasState {
+    fn layout_pages(&self, pages: &[Page], width: f64) -> Layout {
+        if self.margins.mode == Mode::Original {
+            return Layout::new(pages, width);
+        }
+        Layout::with_crops(pages, width, self.margins.width_fraction(), |page| {
+            if self.refused_crops.contains(&page.index) || self.unreadable.contains(&page.index) {
+                margins::full(page)
+            } else {
+                self.margins.crop(page)
+            }
+        })
+    }
+
+    fn bitmap_index(&self, key: RenderKey) -> Option<usize> {
+        self.cache
+            .iter()
+            .position(|bitmap| bitmap.key == key)
+            .or_else(|| {
+                self.cache.iter().rposition(|bitmap| {
+                    bitmap.key.page == key.page && bitmap.key.theme == key.theme
+                })
+            })
+    }
+
+    fn image_frame(&mut self, slot: usize, width: u32, theme: Theme) -> NSRect {
+        let page = self.layout.page(slot);
+        let crop = self.layout.crop(slot);
+        let safe = crop == margins::full(page)
+            || self
+                .bitmap_index(RenderKey {
+                    page: page.index,
+                    width,
+                    theme,
+                })
+                .is_none_or(|i| self.cache[i].check_crop(page, crop));
+        self.layout.image_frame(slot, safe)
+    }
+
+    fn page_point(&mut self, slot: usize, width: u32, theme: Theme, at: NSPoint) -> NSPoint {
+        let frame = self.image_frame(slot, width, theme);
+        let scale = self.layout.page(slot).width / frame.size.width;
+        NSPoint::new(
+            (at.x - frame.origin.x) * scale,
+            (at.y - frame.origin.y) * scale,
+        )
+    }
+}
+
+fn mapped_rect(frame: NSRect, page: Page, at: &PageRect) -> NSRect {
+    let scale = frame.size.width / page.width;
     rect(
-        at.x * scale - 1.0,
+        frame.origin.x + at.x * scale - 1.0,
         frame.origin.y + at.y * scale - 1.0,
         at.width * scale + 2.0,
         at.height * scale + 2.0,
     )
+}
+
+impl Bitmap {
+    fn check_crop(&mut self, page: Page, crop: PageRect) -> bool {
+        if let Some((previous, result)) = self.crop_check
+            && previous == crop
+        {
+            return result;
+        }
+        let (wide, high) = (
+            self.rep.pixelsWide() as usize,
+            self.rep.pixelsHigh() as usize,
+        );
+        let data = self.rep.bitmapData();
+        let ok = !data.is_null()
+            && self.rep.bytesPerRow() as usize == wide * 4
+            && page.crop_is_clear(
+                crop,
+                (wide, high),
+                unsafe { std::slice::from_raw_parts(data, wide * high * 4) },
+                self.key.theme,
+            );
+        self.crop_check = Some((crop, ok));
+        ok
+    }
 }
 
 fn line_rects(rects: impl IntoIterator<Item = PageRect>) -> Vec<PageRect> {
