@@ -192,6 +192,7 @@ pub(super) struct StripState {
     pub field: RefCell<Option<Retained<Field>>>,
     name: RefCell<String>,
     edited: Cell<bool>,
+    saving: Cell<bool>,
     status: RefCell<String>,
     finding: Cell<bool>,
     inset: Cell<f64>,
@@ -244,6 +245,7 @@ impl TitleStrip {
             field: RefCell::default(),
             name: RefCell::default(),
             edited: Cell::new(false),
+            saving: Cell::new(false),
             status: RefCell::default(),
             finding: Cell::new(false),
             inset: Cell::new(0.0),
@@ -308,6 +310,11 @@ impl TitleStrip {
     pub fn set_title(&self, name: &str, edited: bool) {
         *self.ivars().name.borrow_mut() = name.into();
         self.ivars().edited.set(edited);
+        self.setNeedsDisplay(true);
+    }
+
+    pub fn set_saving(&self, saving: bool) {
+        self.ivars().saving.set(saving);
         self.setNeedsDisplay(true);
     }
 
@@ -376,7 +383,12 @@ impl TitleStrip {
             NSRectFill(rect(s.inset.get() - 1.0, 0.0, 1.0, bounds.size.height));
         }
         let finding = s.finding.get();
-        let alpha = if finding { 1.0 } else { s.alpha.get() };
+        let saving = s.saving.get();
+        let alpha = if finding || saving {
+            1.0
+        } else {
+            s.alpha.get()
+        };
         if alpha == 0.0 {
             return;
         }
@@ -388,7 +400,13 @@ impl TitleStrip {
         if finding {
             return;
         }
-        let edited = if s.edited.get() { " — Edited" } else { "" };
+        let edited = if saving {
+            " — Saving…"
+        } else if s.edited.get() {
+            " — Edited"
+        } else {
+            ""
+        };
         let frame = self.title_frame();
         let edited = label(edited, 13.0, Weight::Regular, fade(secondary(theme)));
         let edited_width = edited.width().ceil();

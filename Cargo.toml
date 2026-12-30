@@ -2,6 +2,7 @@
 name = "griffo"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 publish = false
 
 [dependencies]
@@ -11,9 +12,10 @@ zip = { version = "=9.0.5", default-features = false, features = ["deflate-flate
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
+flate2 = "=1.2.0"
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "NSAccessibilityConstants", "NSAccessibilityElement", "NSAlert", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSBitmapImageRep", "NSButton",
+    "std", "NSAccessibilityConstants", "NSAccessibilityCustomAction", "NSAccessibilityElement", "NSAlert", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSBitmapImageRep", "NSButton",
     "NSCell", "NSClipView", "NSColor", "NSColorPanel", "NSColorSpace", "NSControl", "NSDragging", "NSEvent", "NSFont", "NSFontDescriptor", "NSFontManager", "NSGraphics", "NSGraphicsContext",
     "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSParagraphStyle", "NSPasteboard",
     "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScrollView", "NSScroller",
@@ -25,6 +27,9 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "NSArray", "NSAttributedString", "NSBundle", "NSCharacterSet", "NSData", "NSDictionary",
     "NSGeometry", "NSNotification", "NSObjCRuntime", "NSRange", "NSRunLoop", "NSString", "NSURL", "NSUserDefaults", "NSValue",
 ] }
+
+[patch.crates-io]
+hayro-syntax = { path = "vendor/hayro-syntax" }
 
 [profile.release]
 strip = "symbols"
