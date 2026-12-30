@@ -15,7 +15,6 @@
 <p align="center">
   <a href="#get-griffo"><img src="https://img.shields.io/badge/macOS-14%2B-1f242e?logo=apple&amp;logoColor=white" alt="macOS 14 or later"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Felevatesoft%2Fgriffo%2Fmain%2Frust-toolchain.toml&amp;query=%24.toolchain.channel&amp;label=Rust&amp;logo=rust&amp;logoColor=white&amp;color=d25d47" alt="Rust version"></a>
-  <a href="https://github.com/elevatesoft/griffo/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/elevatesoft/griffo/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
 </p>
 
 <p align="center">
@@ -72,25 +71,21 @@ Griffo has no analytics and no update checks, and it contains no code for sendin
 
 ## Get Griffo
 
-There's no ready-made download yet, so you build the app on your own Mac. It takes a few commands in Terminal.
+Griffo requires a Mac with Apple silicon and macOS 14 Sonoma or later.
 
-You need:
+Download [`Griffo-1.0.0-macos-arm64.zip`](https://github.com/elevatesoft/griffo/releases/download/v1.0.0/Griffo-1.0.0-macos-arm64.zip). Unzip it and move `Griffo.app` to Applications.
 
-- A Mac with Apple silicon and macOS 14 Sonoma or later
-- Apple's command line tools, which `xcode-select --install` adds
-- Rust, from [rustup.rs](https://rustup.rs)
-- Python 3, to assemble the app and its license notices
+### First open
 
-Then paste this into Terminal:
+Griffo isn't notarized by Apple, so macOS blocks the first launch of the downloaded app. Only proceed if you downloaded Griffo from the official GitHub release.
 
-```sh
-git clone https://github.com/elevatesoft/griffo.git
-cd griffo
-sh scripts/bundle-macos.sh
-open target/bundle/Griffo.app
-```
+1. Try opening Griffo from Applications.
+2. In **System Settings > Privacy & Security**, scroll down to **Security** and click **Open Anyway** for Griffo.
+3. Click **Open** in the confirmation dialog. After that, you can open Griffo normally.
 
-To keep Griffo, move it from `target/bundle` to your Applications folder. After that, Control-click a file in Finder and choose **Open With > Griffo**, or drag the file onto the window.
+See [Apple's first-open instructions](https://support.apple.com/en-us/102445) or [build Griffo from source](CONTRIBUTING.md#package-a-macos-build).
+
+To open a document, Control-click it in Finder and choose **Open With > Griffo**, or drag it onto the window.
 
 | Shortcut | Action |
 | --- | --- |
