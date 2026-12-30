@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "griffo"
-version = "1.0.0-beta.1"
+version = "1.0.0"
 dependencies = [
  "dispatch2",
  "flate2",

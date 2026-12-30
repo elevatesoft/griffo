@@ -10,7 +10,6 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod apple;
-#[allow(dead_code, reason = "the screen-only trim interface lands separately")]
 mod content_bounds;
 #[cfg(target_os = "macos")]
 mod file_save;
@@ -438,6 +437,21 @@ impl FixedPdf {
     }
 }
 
+fn split_ligatures(text: String) -> String {
+    const LETTERS: [&str; 7] = ["ff", "fi", "fl", "ffi", "ffl", "st", "st"];
+    if !text.contains(|c| ('\u{fb00}'..='\u{fb06}').contains(&c)) {
+        return text;
+    }
+    let mut split = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{fb00}'..='\u{fb06}' => split.push_str(LETTERS[c as usize - 0xfb00]),
+            _ => split.push(c),
+        }
+    }
+    split
+}
+
 fn readable_contents(page: &SourcePage<'_>) -> bool {
     let raw = page.raw();
     match raw.get::<Object<'_>>(b"Contents") {
@@ -527,6 +541,7 @@ impl Device<'_> for PageText {
                         BfString::Char(ch) => ch.to_string(),
                         BfString::String(text) => text,
                     };
+                    let text = split_ligatures(text);
                     let (advance, outline) = match kind {
                         PdfGlyph::Outline(g) => {
                             (g.advance_width(), Some(g.outline().bounding_box()))
@@ -689,6 +704,13 @@ mod tests {
         assert!(dark.rgba.as_chunks::<4>().0.contains(&[230, 230, 230, 255]));
 
         assert_eq!(dark_paint([180, 120, 60, 255]), [194, 134, 74, 255]);
+    }
+
+    #[test]
+    fn ligatures_are_found_and_copied_as_letters() {
+        assert_eq!(split_ligatures("\u{fb01}rst".into()), "first");
+        assert_eq!(split_ligatures("o\u{fb03}ce".into()), "office");
+        assert_eq!(split_ligatures("\u{fb06}\u{e9}".into()), "st\u{e9}");
     }
 
     #[test]

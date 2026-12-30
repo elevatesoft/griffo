@@ -13,9 +13,8 @@ use objc2::{
 use objc2_app_kit::{
     NSBezierPath, NSCompositingOperation, NSDeleteFunctionKey, NSDownArrowFunctionKey, NSEvent,
     NSEventModifierFlags, NSImage, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSMenu,
-    NSMenuItem, NSRectFill, NSResponder, NSScrollView, NSScrollerStyle, NSTextAlignment,
-    NSTrackingArea, NSTrackingAreaOptions, NSUpArrowFunctionKey, NSView,
-    NSViewBoundsDidChangeNotification,
+    NSMenuItem, NSRectFill, NSResponder, NSScrollView, NSTextAlignment, NSTrackingArea,
+    NSTrackingAreaOptions, NSUpArrowFunctionKey, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, ns_string,
@@ -32,7 +31,7 @@ use super::{
     canvas::bitmap_image,
     control::{
         Control, Entry, FADE, Item, Items, arrived_by_keyboard, describe, focus_ring, is_focused,
-        later, list_items, track,
+        later, list_items, scroll_view, track,
     },
     layout::rect,
     motion::{self, Spring},
@@ -1240,11 +1239,8 @@ impl Sidebar {
         let list = Pages::new(mtm);
         let contents = Contents::new(mtm);
         let scroll = |view: &NSView| {
-            let scroll =
-                NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, SIDEBAR - 1.0, height));
-            scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+            let scroll = scroll_view(mtm, rect(0.0, 0.0, SIDEBAR - 1.0, height));
             scroll.setHasVerticalScroller(true);
-            scroll.setAutohidesScrollers(true);
             scroll.setDrawsBackground(false);
             scroll.setDocumentView(Some(view));
             scroll

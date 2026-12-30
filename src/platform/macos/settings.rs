@@ -8,32 +8,40 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSBackingStoreType, NSColorPanel, NSColorSpace, NSControl, NSControlTextEditingDelegate,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSRectFill, NSScrollView, NSScrollerStyle,
-    NSTextField, NSTextFieldDelegate, NSTextView, NSView, NSViewBoundsDidChangeNotification,
-    NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSRectFill, NSScrollView, NSTextField,
+    NSTextFieldDelegate, NSTextView, NSView, NSViewBoundsDidChangeNotification, NSWindow,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     NSMutableAttributedString, NSNotification, NSNotificationCenter, NSPoint, NSRange, NSRect,
-    NSString, ns_string,
+    NSSize, NSString, ns_string,
 };
 
 use crate::colors::{ACCENTS, Appearance, Choice, Pick, Prefs, Rgb, SELECTS, by_theme, ink, paper};
+use crate::document::Theme;
 
 use super::{
-    control::{Control, Field, Kind, cancel_later, later},
+    control::{Control, Field, Kind, cancel_later, describe, later, scroll_view},
     font_list::FontList,
     layout::rect,
+    margins::Mode,
     motion::{self, Spring},
-    paper::{Weight, color, hairline, label, secondary, theme},
+    paper::{Weight, color, hairline, label, secondary, text_width, theme},
     prefs, typeface,
 };
 
 const MOTION: f64 = 100.0;
-const ROWS: [f64; 2] = [140.0, 180.0];
-const FONT: f64 = 220.0;
+const MARGINS: f64 = MOTION + 40.0;
+const ROWS: [f64; 2] = [MARGINS + 40.0, MARGINS + 80.0];
+const FONT: f64 = MARGINS + 120.0;
 const FONT_TAG: isize = 2;
-const CLOSED: f64 = 264.0;
-const OPEN: f64 = 480.0;
+const CLOSED: f64 = FONT + 44.0;
+const OPEN: f64 = CLOSED + 216.0;
+const MARGIN_CHOICES: [(&str, Mode); 3] = [
+    ("Original", Mode::Original),
+    ("Top and bottom", Mode::Vertical),
+    ("All sides", Mode::All),
+];
 
 struct Row {
     dots: Vec<Retained<Control>>,
@@ -57,7 +65,9 @@ pub(super) struct SettingsState {
     open: Cell<bool>,
     height: Cell<Spring>,
     words: RefCell<Vec<Retained<Control>>>,
+    margin_words: RefCell<Vec<Retained<Control>>>,
     motion: RefCell<Vec<Retained<Control>>>,
+    corner: RefCell<Option<Retained<Control>>>,
     rows: RefCell<Vec<Row>>,
     editing: Cell<Option<usize>>,
     invalid: Cell<Option<usize>>,
@@ -92,6 +102,9 @@ define_class!(
             if let Some(window) = self.window() { window.performClose(None); }
         }
 
+        #[unsafe(method(showAbout:))]
+        fn show_about(&self, _: Option<&AnyObject>) { super::show_panel(true); }
+
         #[unsafe(method(pickAppearance:))]
         fn pick_appearance(&self, sender: &NSControl) {
             let appearance = match sender.tag() {
@@ -101,6 +114,14 @@ define_class!(
             };
             super::set_appearance(appearance);
             self.refresh();
+        }
+
+        #[unsafe(method(pickPageMargins:))]
+        fn pick_page_margins(&self, sender: &NSControl) {
+            if let Some((_, mode)) = MARGIN_CHOICES.get(sender.tag() as usize) {
+                super::set_page_margins(*mode);
+                self.refresh();
+            }
         }
 
         #[unsafe(method(pickMotion:))]
@@ -227,7 +248,7 @@ fn pick(prefs: &mut Prefs, row: usize) -> &mut Pick {
     }
 }
 
-pub(super) fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
+pub(super) fn window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<Settings>) {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -247,7 +268,28 @@ pub(super) fn window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     window.setContentView(Some(&view));
     window.setInitialFirstResponder(Some(&view));
     window.center();
-    window
+    (window, view)
+}
+
+pub(super) fn set_height(view: &NSView, height: f64) {
+    let Some(window) = view.window() else { return };
+    let mut frame = window.frame();
+    frame.origin.y += frame.size.height - height;
+    frame.size.height = height;
+    if let Some(screen) = window.screen() {
+        frame.origin.y = frame.origin.y.max(screen.visibleFrame().origin.y);
+    }
+    window.setFrame_display(frame, true);
+}
+
+pub(super) fn paint_title(text: &str, theme: Theme) {
+    let title = label(text, 13.0, Weight::Semibold, ink(theme));
+    title.draw(((492.0 - title.width()) / 2.0).round(), 8.0);
+}
+
+pub(super) fn place_corner(word: &Control, text: &str) {
+    let width = text_width(text, 13.0, Weight::Regular);
+    word.setFrameOrigin(NSPoint::new((468.0 - width).round(), 2.0));
 }
 
 fn field_text(text: &str, tint: Rgb) -> Retained<NSMutableAttributedString> {
@@ -321,6 +363,11 @@ impl Settings {
         *view.ivars().words.borrow_mut() =
             words(&["System", "Light", "Dark"], 60.0, sel!(pickAppearance:));
         *view.ivars().motion.borrow_mut() = words(&["Off", "On"], MOTION, sel!(pickMotion:));
+        *view.ivars().margin_words.borrow_mut() = words(
+            &MARGIN_CHOICES.map(|(name, _)| name),
+            MARGINS,
+            sel!(pickPageMargins:),
+        );
         let names = [
             ["Black or white", "Red", "Orange", "Green", "Blue", "Violet"],
             ["Gray", "Yellow", "Orange", "Green", "Blue", "Pink"],
@@ -368,6 +415,10 @@ impl Settings {
             });
         }
         view.add_fonts();
+        let corner = Control::corner(mtm, "About", Some(&view), sel!(showAbout:));
+        describe(&corner, ns_string!("About Griffo"));
+        view.addSubview(&corner);
+        *view.ivars().corner.borrow_mut() = Some(corner);
         view.refresh();
         view
     }
@@ -381,10 +432,8 @@ impl Settings {
         let pinned = FontList::new(mtm);
         pinned.setFrameOrigin(NSPoint::new(0.0, FONT + 26.0));
         let list = FontList::new(mtm);
-        let scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 492.0, 10.0));
-        scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+        let scroll = scroll_view(mtm, rect(0.0, 0.0, 492.0, 10.0));
         scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
         scroll.setDrawsBackground(false);
         scroll.setAutomaticallyAdjustsContentInsets(false);
         scroll.setDocumentView(Some(&list));
@@ -435,6 +484,18 @@ impl Settings {
         self.refresh();
     }
 
+    pub fn leave(&self) {
+        self.stop_editing();
+        self.ivars().height.set(Spring::resting(CLOSED));
+        self.grow(f64::INFINITY);
+    }
+
+    pub fn arrive(&self) {
+        set_height(self, CLOSED);
+        self.refresh();
+        self.stop_editing();
+    }
+
     fn head_for(&self, height: f64) {
         let mut spring = self.ivars().height.get();
         spring.goal = height;
@@ -447,7 +508,7 @@ impl Settings {
         let mut height = s.height.get();
         let moving = height.advance(seconds);
         s.height.set(height);
-        self.resize(height.at.clamp(CLOSED, OPEN).round());
+        set_height(self, height.at.clamp(CLOSED, OPEN).round());
         if !moving
             && !s.open.get()
             && let Some(fonts) = s.fonts.borrow().as_ref()
@@ -456,17 +517,6 @@ impl Settings {
             fonts.scroll.setHidden(true);
         }
         moving
-    }
-
-    fn resize(&self, height: f64) {
-        let Some(window) = self.window() else { return };
-        let mut frame = window.frame();
-        frame.origin.y += frame.size.height - height;
-        frame.size.height = height;
-        if let Some(screen) = window.screen() {
-            frame.origin.y = frame.origin.y.max(screen.visibleFrame().origin.y);
-        }
-        window.setFrame_display(frame, true);
     }
 
     fn filter(&self) {
@@ -548,6 +598,7 @@ impl Settings {
     pub fn refresh(&self) {
         let theme = theme(self);
         let mut prefs = prefs::get();
+        let margins = Mode::get();
         for (words, chosen, top) in [
             (&self.ivars().words, prefs.appearance as usize, 60.0),
             (
@@ -562,6 +613,29 @@ impl Settings {
                 word.setFrameOrigin(NSPoint::new(x, top - 6.0));
                 x += word.frame().size.width + 4.0;
             }
+        }
+        if let Some(corner) = self.ivars().corner.borrow().as_ref() {
+            place_corner(corner, "About");
+        }
+        let mut x = 144.0;
+        for (word, (name, mode)) in self
+            .ivars()
+            .margin_words
+            .borrow()
+            .iter()
+            .zip(MARGIN_CHOICES)
+        {
+            let current = mode == margins;
+            let weight = if current {
+                Weight::Medium
+            } else {
+                Weight::Regular
+            };
+            let width = text_width(name, 13.0, weight);
+            word.set_current(current);
+            word.setFrameOrigin(NSPoint::new(x, MARGINS - 6.0));
+            word.setFrameSize(NSSize::new(width.ceil() + 16.0, 28.0));
+            x += width + 20.0;
         }
         self.name_font();
         for (index, row) in self.ivars().rows.borrow().iter().enumerate() {
@@ -677,11 +751,10 @@ impl Settings {
         let text = |text: &str, size: f64, tint: Rgb, x: f64, y: f64| {
             label(text, size, Weight::Regular, tint).draw(x, y);
         };
-        let title = label("Settings", 13.0, Weight::Semibold, ink(theme));
-        let x = ((self.bounds().size.width - title.width()) / 2.0).round();
-        title.draw(x, 8.0);
+        paint_title("Settings", theme);
         text("Appearance", 13.0, ink(theme), 24.0, 60.0);
         text("Reduce motion", 13.0, ink(theme), 24.0, MOTION);
+        text("Page margins", 13.0, ink(theme), 24.0, MARGINS);
         text("Accent color", 13.0, ink(theme), 24.0, ROWS[0]);
         text("Select color", 13.0, ink(theme), 24.0, ROWS[1]);
         text("Interface font", 13.0, ink(theme), 24.0, FONT);
