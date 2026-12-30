@@ -10,6 +10,8 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod apple;
+#[allow(dead_code, reason = "the screen-only trim interface lands separately")]
+mod content_bounds;
 #[cfg(target_os = "macos")]
 mod file_save;
 mod search;
