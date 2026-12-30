@@ -24,11 +24,13 @@ use super::{
     font_list::FontList,
     layout::rect,
     margins::Mode,
+    motion::{self, Spring},
     paper::{Weight, color, hairline, label, secondary, theme},
     prefs, typeface,
 };
 
-const MARGINS: f64 = 100.0;
+const MOTION: f64 = 100.0;
+const MARGINS: f64 = MOTION + 40.0;
 const ROWS: [f64; 2] = [MARGINS + 40.0, MARGINS + 80.0];
 const FONT: f64 = MARGINS + 120.0;
 const FONT_TAG: isize = 2;
@@ -60,8 +62,10 @@ pub(super) struct SettingsState {
     families: RefCell<Vec<Option<String>>>,
     active: Cell<usize>,
     open: Cell<bool>,
+    height: Cell<Spring>,
     words: RefCell<Vec<Retained<Control>>>,
     margin_words: RefCell<Vec<Retained<Control>>>,
+    motion: RefCell<Vec<Retained<Control>>>,
     rows: RefCell<Vec<Row>>,
     editing: Cell<Option<usize>>,
     invalid: Cell<Option<usize>>,
@@ -114,6 +118,15 @@ define_class!(
                 self.refresh();
             }
         }
+
+        #[unsafe(method(pickMotion:))]
+        fn pick_motion(&self, sender: &NSControl) {
+            super::set_reduce_motion(sender.tag() == 1);
+            self.refresh();
+        }
+
+        #[unsafe(method(advanceMotion:))]
+        fn advance_motion(&self, seconds: f64) -> bool { self.grow(seconds) }
 
         #[unsafe(method(pickPreset:))]
         fn pick_preset(&self, sender: &NSControl) {
@@ -308,27 +321,27 @@ impl Settings {
                 initWithFrame: rect(0.0, 0.0, 492.0, CLOSED)
             ]
         };
-        let mut x = 152.0;
-        for (tag, name) in ["System", "Light", "Dark"].into_iter().enumerate() {
-            let word = Control::word(mtm, name, x, 60.0, Some(&view), sel!(pickAppearance:));
-            word.setTag(tag as isize);
-            x += word.frame().size.width - 16.0 + 20.0;
-            view.addSubview(&word);
-            view.ivars().words.borrow_mut().push(word);
-        }
-        for (tag, (name, _)) in MARGIN_CHOICES.into_iter().enumerate() {
-            let word = Control::word(
-                mtm,
-                name,
-                152.0,
-                MARGINS,
-                Some(&view),
-                sel!(pickPageMargins:),
-            );
-            word.setTag(tag as isize);
-            view.addSubview(&word);
-            view.ivars().margin_words.borrow_mut().push(word);
-        }
+        view.ivars().height.set(Spring::resting(CLOSED));
+        let words = |names: &[&str], top: f64, action| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(tag, name)| {
+                    let word = Control::word(mtm, name, 152.0, top, Some(&view), action);
+                    word.setTag(tag as isize);
+                    view.addSubview(&word);
+                    word
+                })
+                .collect()
+        };
+        *view.ivars().words.borrow_mut() =
+            words(&["System", "Light", "Dark"], 60.0, sel!(pickAppearance:));
+        *view.ivars().motion.borrow_mut() = words(&["Off", "On"], MOTION, sel!(pickMotion:));
+        *view.ivars().margin_words.borrow_mut() = words(
+            &MARGIN_CHOICES.map(|(name, _)| name),
+            MARGINS,
+            sel!(pickPageMargins:),
+        );
         let names = [
             ["Black or white", "Red", "Orange", "Green", "Blue", "Violet"],
             ["Gray", "Yellow", "Orange", "Green", "Blue", "Pink"],
@@ -427,7 +440,7 @@ impl Settings {
         if let Some(fonts) = s.fonts.borrow().as_ref() {
             fonts.field.setStringValue(ns_string!(""));
         }
-        self.resize(OPEN);
+        self.head_for(OPEN);
         self.filter();
         if let Some(fonts) = s.fonts.borrow().as_ref() {
             fonts.scroll.flashScrollers();
@@ -439,12 +452,31 @@ impl Settings {
         if !s.open.replace(false) {
             return;
         }
-        if let Some(fonts) = s.fonts.borrow().as_ref() {
+        self.head_for(CLOSED);
+        self.refresh();
+    }
+
+    fn head_for(&self, height: f64) {
+        let mut spring = self.ivars().height.get();
+        spring.goal = height;
+        self.ivars().height.set(spring);
+        motion::start(self);
+    }
+
+    fn grow(&self, seconds: f64) -> bool {
+        let s = self.ivars();
+        let mut height = s.height.get();
+        let moving = height.advance(seconds);
+        s.height.set(height);
+        self.resize(height.at.clamp(CLOSED, OPEN).round());
+        if !moving
+            && !s.open.get()
+            && let Some(fonts) = s.fonts.borrow().as_ref()
+        {
             fonts.pinned.setHidden(true);
             fonts.scroll.setHidden(true);
         }
-        self.resize(CLOSED);
-        self.refresh();
+        moving
     }
 
     fn resize(&self, height: f64) {
@@ -537,25 +569,29 @@ impl Settings {
     pub fn refresh(&self) {
         let theme = theme(self);
         let mut prefs = prefs::get();
-        let chosen = prefs.appearance as usize;
-        let mut x = 144.0;
-        for (index, word) in self.ivars().words.borrow().iter().enumerate() {
-            word.set_current(index == chosen);
-            word.setFrameOrigin(NSPoint::new(x, 54.0));
-            x += word.frame().size.width + 4.0;
-        }
         let margins = Mode::get();
-        let mut x = 144.0;
-        for (word, (_, mode)) in self
-            .ivars()
-            .margin_words
-            .borrow()
-            .iter()
-            .zip(MARGIN_CHOICES)
-        {
-            word.set_current(mode == margins);
-            word.setFrameOrigin(NSPoint::new(x, MARGINS - 6.0));
-            x += word.frame().size.width + 4.0;
+        for (words, chosen, top) in [
+            (&self.ivars().words, prefs.appearance as usize, 60.0),
+            (
+                &self.ivars().motion,
+                usize::from(prefs.reduce_motion),
+                MOTION,
+            ),
+            (
+                &self.ivars().margin_words,
+                MARGIN_CHOICES
+                    .iter()
+                    .position(|&(_, mode)| mode == margins)
+                    .unwrap_or_default(),
+                MARGINS,
+            ),
+        ] {
+            let mut x = 144.0;
+            for (index, word) in words.borrow().iter().enumerate() {
+                word.set_current(index == chosen);
+                word.setFrameOrigin(NSPoint::new(x, top - 6.0));
+                x += word.frame().size.width + 4.0;
+            }
         }
         self.name_font();
         for (index, row) in self.ivars().rows.borrow().iter().enumerate() {
@@ -675,6 +711,7 @@ impl Settings {
         let x = ((self.bounds().size.width - title.width()) / 2.0).round();
         title.draw(x, 8.0);
         text("Appearance", 13.0, ink(theme), 24.0, 60.0);
+        text("Reduce motion", 13.0, ink(theme), 24.0, MOTION);
         text("Page margins", 13.0, ink(theme), 24.0, MARGINS);
         text("Accent color", 13.0, ink(theme), 24.0, ROWS[0]);
         text("Select color", 13.0, ink(theme), 24.0, ROWS[1]);

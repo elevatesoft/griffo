@@ -3,6 +3,7 @@ mod control;
 mod font_list;
 mod layout;
 mod margins;
+mod motion;
 mod paper;
 mod prefs;
 mod reveal;
@@ -18,7 +19,7 @@ use std::{
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::mpsc::Sender,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use objc2::{
@@ -34,10 +35,12 @@ use objc2_app_kit::{
     NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem,
     NSMenuItemValidation, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen, NSScrollView,
     NSScrollerStyle, NSSecureTextField, NSTextAlignment, NSTextField, NSTextFieldDelegate,
-    NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior,
+    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSNotification, NSRect, NSSize, NSString, NSURL, ns_string};
+use objc2_foundation::{
+    NSArray, NSNotification, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
+};
 
 use crate::{
     colors::Appearance,
@@ -50,8 +53,9 @@ use canvas::Canvas;
 use control::{Field, cancel_later, later};
 use layout::{fit, rect};
 use margins::Mode as MarginMode;
+use motion::Spring;
 use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
-use reveal::Outgoing;
+use reveal::{Outgoing, REVEAL};
 use sidebar::Sidebar;
 use worker::{Opened as OpenedDocument, Request, Response};
 
@@ -72,7 +76,10 @@ struct Reader {
     sidebar: Option<Retained<Sidebar>>,
     opened: Option<Opened>,
     settings: Option<Retained<NSWindow>>,
-    outgoing: Option<(Retained<Outgoing>, bool)>,
+    room: Opened,
+    slide: Spring,
+    shifted: Opened,
+    outgoing: Option<Reveal>,
     flow: Option<FlowView>,
     flow_tail: Option<std::vec::IntoIter<Block>>,
     flow_tail_scheduled: bool,
@@ -113,10 +120,36 @@ enum Leave {
     Open(PathBuf),
 }
 
+struct Reveal {
+    view: Retained<Outgoing>,
+    from: Appearance,
+    stage: Stage,
+}
+
 #[derive(Clone, Copy)]
+enum Stage {
+    Waiting,
+    Opening(Instant),
+    Closing(Instant),
+    Settling,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Opened {
     moved: f64,
     grown: f64,
+}
+
+impl Opened {
+    fn part(self, slide: f64) -> (Self, f64) {
+        let part = slide.clamp(0.0, SIDEBAR) / SIDEBAR;
+        let moved = (self.moved * part).round();
+        let shown = Self {
+            moved,
+            grown: moved + ((self.grown - self.moved) * part).round(),
+        };
+        (shown, moved + ((SIDEBAR - self.moved) * part).round())
+    }
 }
 
 struct Restore {
@@ -317,20 +350,26 @@ define_class!(
         #[unsafe(method(toggleSidebar:))]
         fn toggle_sidebar(&self, _: Option<&AnyObject>) {
             let open = self.ivars().reader.borrow().opened.is_none();
-            self.set_sidebar(open);
+            self.set_sidebar(open, true);
         }
+
+        #[unsafe(method(motionFrame:))]
+        fn motion_frame(&self, link: &AnyObject) { motion::frame(link); }
+
+        #[unsafe(method(checkMotion:))]
+        fn check_motion(&self, _: Option<&AnyObject>) { motion::check(); }
+
+        #[unsafe(method(advanceMotion:))]
+        fn advance_motion(&self, seconds: f64) -> bool { self.slide(seconds) }
 
         #[unsafe(method(toggleTheme:))]
         fn toggle_theme(&self, _: Option<&AnyObject>) { self.switch_theme(); }
 
         #[unsafe(method(openReveal:))]
-        fn open_reveal(&self, _: Option<&AnyObject>) { self.start_reveal(); }
+        fn open_reveal(&self, _: Option<&AnyObject>) { self.page_ready(); }
 
         #[unsafe(method(endReveal:))]
-        fn end_reveal(&self, _: Option<&AnyObject>) {
-            let outgoing = self.ivars().reader.borrow_mut().outgoing.take();
-            if let Some((view, _)) = outgoing { view.removeFromSuperview(); }
-        }
+        fn end_reveal(&self, _: Option<&AnyObject>) { self.finish_reveal(); }
 
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _: Option<&AnyObject>) {
@@ -340,6 +379,7 @@ define_class!(
                 self.ivars().reader.borrow_mut().settings = Some(window.clone());
                 window
             });
+            calm(&window);
             window.makeKeyAndOrderFront(None);
         }
 
@@ -485,6 +525,31 @@ fn pdf_margins_changed() {
         app.pump();
     });
 }
+fn set_reduce_motion(reduce: bool) {
+    prefs::update(|prefs| prefs.reduce_motion = reduce);
+    with_app(|app| {
+        let windows = {
+            let s = app.ivars().reader.borrow();
+            [s.window.clone(), s.settings.clone()]
+        };
+        for window in windows.iter().flatten() {
+            calm(window);
+        }
+        if reduce {
+            app.finish_reveal();
+        }
+    });
+    if reduce {
+        motion::settle();
+    }
+}
+fn calm(window: &NSWindow) {
+    window.setAnimationBehavior(if prefs::reduce_motion() {
+        NSWindowAnimationBehavior::None
+    } else {
+        NSWindowAnimationBehavior::Default
+    });
+}
 fn prefs_changed() {
     with_app(|app| {
         if let Some(flow) = app.parts().flow {
@@ -556,7 +621,7 @@ impl App {
     fn layout_page_margins(&self) {
         let (canvas, window, scroll, inset) = {
             let s = self.ivars().reader.borrow();
-            let inset = if s.opened.is_some() { SIDEBAR } else { 0.0 };
+            let (_, inset) = s.room.part(s.slide.at);
             (s.canvas.clone(), s.window.clone(), s.scroll.clone(), inset)
         };
         let (Some(canvas), Some(window), Some(scroll)) = (canvas, window, scroll) else {
@@ -580,7 +645,7 @@ impl App {
                 .map_or(frame, |screen| screen.visibleFrame());
             let width = (inset + (frame.size.width - inset) * fraction / previous)
                 .round()
-                .max(inset + 220.0)
+                .max(window.contentMinSize().width)
                 .min(visible.size.width);
             let x = (frame.origin.x + (frame.size.width - width) / 2.0).clamp(
                 visible.origin.x,
@@ -610,9 +675,10 @@ impl App {
     }
 
     fn arrange(&self) {
-        let (root, scroll, open) = {
+        let (root, scroll, inset) = {
             let s = self.ivars().reader.borrow();
-            (s.root.clone(), s.scroll.clone(), s.opened.is_some())
+            let (_, inset) = s.room.part(s.slide.at);
+            (s.root.clone(), s.scroll.clone(), inset)
         };
         let (Some(root), Some(scroll)) = (root, scroll) else {
             return;
@@ -620,67 +686,107 @@ impl App {
         let parts = self.parts();
         let size = root.bounds().size;
         let body = (size.height - STRIP).max(0.0);
-        let inset = if open { SIDEBAR } else { 0.0 };
+        let before = scroll.frame().size;
         scroll.setFrame(rect(inset, 0.0, (size.width - inset).max(1.0), body));
         if let Some(strip) = parts.strip {
             strip.setFrame(rect(0.0, body, size.width, STRIP));
             strip.set_inset(inset);
         }
         if let Some(sidebar) = parts.sidebar {
-            sidebar.setHidden(!open);
-            sidebar.setFrame(rect(0.0, 0.0, SIDEBAR, body));
-            sidebar.arrange();
+            let taller = sidebar.frame().size.height != body;
+            sidebar.setHidden(inset == 0.0);
+            sidebar.setFrame(rect(inset - SIDEBAR, 0.0, SIDEBAR, body));
+            if taller {
+                sidebar.arrange();
+            }
         }
-        if let Some(canvas) = parts.canvas {
+        if let Some(canvas) = parts.canvas
+            && scroll.frame().size != before
+        {
             canvas.resize(scroll.bounds().size);
         }
-        if let Some(flow) = parts.flow {
+        if let Some(flow) = parts.flow
+            && scroll.frame().size != before
+        {
             flow.resize(scroll.contentSize());
         }
         self.follow();
     }
 
-    fn set_sidebar(&self, open: bool) {
-        let (window, opened, sidebar) = {
+    fn set_sidebar(&self, open: bool, animated: bool) {
+        self.finish_reveal();
+        let (window, sidebar, was_open, closed) = {
             let s = self.ivars().reader.borrow();
-            (s.window.clone(), s.opened, s.sidebar.clone())
+            let closed = s.slide.at == 0.0;
+            (
+                s.window.clone(),
+                s.sidebar.clone(),
+                s.opened.is_some(),
+                closed,
+            )
         };
         let (Some(window), Some(sidebar)) = (window, sidebar) else {
             return;
         };
-        if opened.is_some() == open {
+        if was_open == open {
             return;
         }
         let frame = window.frame();
+        let visible = window
+            .screen()
+            .map_or(frame, |screen| screen.visibleFrame());
         let full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
-        let (frame, state) = match opened {
-            Some(Opened { moved, grown }) => (widened(frame, -moved, -grown), None),
-            None => {
-                let visible = window
-                    .screen()
-                    .map_or(frame, |screen| screen.visibleFrame());
-                let opened = if full {
-                    Opened {
-                        moved: 0.0,
-                        grown: 0.0,
-                    }
+        {
+            let mut s = self.ivars().reader.borrow_mut();
+            if open && closed {
+                s.room = if full {
+                    Opened::default()
                 } else {
                     room_for_sidebar(frame, visible)
                 };
-                (widened(frame, opened.moved, opened.grown), Some(opened))
             }
-        };
-        self.ivars().reader.borrow_mut().opened = state;
+            s.opened = open.then_some(s.room);
+            s.slide.goal = if open { SIDEBAR } else { 0.0 };
+        }
         let minimum = if open { SIDEBAR + 220.0 } else { 220.0 };
         window.setContentMinSize(NSSize::new(minimum, 96.0));
-        if !full {
-            window.setFrame_display(frame, false);
-        }
-        self.arrange();
-        if open {
+        if open && closed {
+            sidebar.setHidden(false);
+            sidebar.setFrameOrigin(NSPoint::new(0.0, 0.0));
             sidebar.opened();
+            self.arrange();
+        }
+        if animated {
+            motion::start(self);
+        } else {
+            self.slide(f64::INFINITY);
         }
         self.pump();
+    }
+
+    fn slide(&self, seconds: f64) -> bool {
+        let (window, moving, by) = {
+            let mut s = self.ivars().reader.borrow_mut();
+            let moving = s.slide.advance(seconds);
+            let (shifted, _) = s.room.part(s.slide.at);
+            let before = std::mem::replace(&mut s.shifted, shifted);
+            let by = Opened {
+                moved: shifted.moved - before.moved,
+                grown: shifted.grown - before.grown,
+            };
+            (s.window.clone(), moving, by)
+        };
+        if let Some(window) = window
+            && by != Opened::default()
+            && !window.styleMask().contains(NSWindowStyleMask::FullScreen)
+        {
+            window.setFrame_display(widened(window.frame(), by.moved, by.grown), false);
+        }
+        self.arrange();
+        if !moving {
+            self.pump();
+        }
+        moving
     }
 
     fn follow(&self) {
@@ -935,6 +1041,9 @@ impl App {
             }
             (Some(Leave::Open(path)), _) => self.queue_open(path, None),
             (None, Some(path)) => {
+                if self.ivars().reader.borrow().slide.moving() {
+                    self.slide(f64::INFINITY);
+                }
                 let mut s = self.ivars().reader.borrow_mut();
                 let zoom = s
                     .scroll
@@ -1080,48 +1189,126 @@ impl App {
     }
 
     fn switch_theme(&self) {
-        let (root, busy) = {
-            let s = self.ivars().reader.borrow();
-            (s.root.clone(), s.outgoing.is_some())
-        };
-        let Some(root) = root.filter(|_| !busy) else {
+        if self.turn_back() {
+            return;
+        }
+        let Some(root) = self.ivars().reader.borrow().root.clone() else {
             return;
         };
         let next = match theme(&root) {
             Theme::Light => Appearance::Dark,
             Theme::Dark => Appearance::Light,
         };
+        let from = prefs::get().appearance;
         let outgoing = Outgoing::cover(self.mtm(), &root);
-        set_appearance(next);
-        let settings = self.ivars().reader.borrow().settings.clone();
-        if let Some(settings) = settings.and_then(|window| window.contentView())
-            && let Ok(settings) = settings.downcast::<settings::Settings>()
-        {
-            settings.refresh();
-        }
-        if let Some(outgoing) = outgoing {
-            self.ivars().reader.borrow_mut().outgoing = Some((outgoing, false));
-            later(self, sel!(openReveal:), 0.15);
+        self.apply_theme(next);
+        if let Some(view) = outgoing {
+            self.ivars().reader.borrow_mut().outgoing = Some(Reveal {
+                view,
+                from,
+                stage: Stage::Waiting,
+            });
+            let drawn = self.drawn();
+            if drawn && prefs::reduce_motion() {
+                self.finish_reveal();
+            } else {
+                later(self, sel!(openReveal:), if drawn { 0.0 } else { 0.15 });
+            }
         }
         self.pump();
     }
 
-    fn start_reveal(&self) {
-        let outgoing = {
-            let mut s = self.ivars().reader.borrow_mut();
-            match &mut s.outgoing {
-                Some((view, started)) if !*started => {
-                    *started = true;
-                    Some(view.clone())
-                }
-                _ => None,
-            }
+    fn apply_theme(&self, appearance: Appearance) {
+        set_appearance(appearance);
+        with_settings(settings::Settings::refresh);
+    }
+
+    fn drawn(&self) -> bool {
+        self.parts().canvas.is_none_or(|canvas| canvas.ready())
+    }
+
+    fn turn_back(&self) -> bool {
+        let stage = {
+            let s = self.ivars().reader.borrow();
+            s.outgoing.as_ref().map(|reveal| reveal.stage)
         };
-        if let (Some(view), Some(strip)) = (outgoing, self.parts().strip) {
-            cancel_later(self, sel!(openReveal:));
-            let seconds = view.open(strip.switch_centre());
-            later(self, sel!(endReveal:), seconds);
+        let (opening, elapsed) = match stage {
+            None => return false,
+            Some(Stage::Waiting | Stage::Settling) => {
+                self.finish_reveal();
+                return false;
+            }
+            Some(Stage::Opening(since)) => (false, since.elapsed()),
+            Some(Stage::Closing(since)) => (true, since.elapsed()),
+        };
+        let elapsed = REVEAL - elapsed.as_secs_f64().min(REVEAL);
+        self.run_reveal(opening, elapsed);
+        if let (Some(strip), Some(root)) = (
+            self.parts().strip,
+            self.ivars().reader.borrow().root.clone(),
+        ) {
+            strip.turn_switch((theme(&root) == Theme::Dark) == opening);
         }
+        true
+    }
+
+    fn run_reveal(&self, opening: bool, elapsed: f64) {
+        let Some(strip) = self.parts().strip else {
+            return;
+        };
+        let now = Instant::now();
+        let since = now
+            .checked_sub(Duration::from_secs_f64(elapsed))
+            .unwrap_or(now);
+        let view = {
+            let mut s = self.ivars().reader.borrow_mut();
+            let Some(reveal) = &mut s.outgoing else {
+                return;
+            };
+            reveal.stage = if opening {
+                Stage::Opening(since)
+            } else {
+                Stage::Closing(since)
+            };
+            reveal.view.clone()
+        };
+        view.run(strip.switch_centre(), opening, elapsed);
+        cancel_later(self, sel!(openReveal:));
+        cancel_later(self, sel!(endReveal:));
+        later(self, sel!(endReveal:), REVEAL - elapsed);
+    }
+
+    fn page_ready(&self) {
+        let stage = {
+            let s = self.ivars().reader.borrow();
+            s.outgoing.as_ref().map(|reveal| reveal.stage)
+        };
+        match stage {
+            Some(Stage::Waiting) if !prefs::reduce_motion() => self.run_reveal(true, 0.0),
+            Some(Stage::Waiting | Stage::Settling) => self.finish_reveal(),
+            _ => {}
+        }
+    }
+
+    fn finish_reveal(&self) {
+        let Some(reveal) = self.ivars().reader.borrow_mut().outgoing.take() else {
+            return;
+        };
+        cancel_later(self, sel!(openReveal:));
+        cancel_later(self, sel!(endReveal:));
+        if matches!(reveal.stage, Stage::Closing(_)) {
+            self.apply_theme(reveal.from);
+            if !self.drawn() {
+                self.ivars().reader.borrow_mut().outgoing = Some(Reveal {
+                    stage: Stage::Settling,
+                    ..reveal
+                });
+                later(self, sel!(endReveal:), 0.15);
+                self.pump();
+                return;
+            }
+        }
+        reveal.view.removeFromSuperview();
     }
 
     fn reveal_ready_pdf(&self, canvas: &Canvas) {
@@ -1139,7 +1326,7 @@ impl App {
         if let Some(window) = first_window {
             window.makeKeyAndOrderFront(None);
         }
-        self.start_reveal();
+        self.page_ready();
     }
 
     fn recheck_problem(&self) {
@@ -1214,7 +1401,9 @@ impl App {
         {
             return Some(request);
         }
-        if let Some(request) = canvas.next() {
+        if !s.slide.moving()
+            && let Some(request) = canvas.next()
+        {
             return Some(request);
         }
         if std::mem::take(&mut s.check_wanted) {
@@ -1535,6 +1724,7 @@ impl App {
         }
         cancel_later(self, sel!(checkProblem:));
         cancel_later(self, sel!(openReveal:));
+        cancel_later(self, sel!(endReveal:));
         {
             let mut s = self.ivars().reader.borrow_mut();
             s.window = Some(window.clone());
@@ -1546,6 +1736,8 @@ impl App {
             s.strip = Some(strip);
             s.sidebar = sidebar;
             s.opened = None;
+            s.slide = Spring::default();
+            s.shifted = Opened::default();
             s.outgoing = None;
             s.path = path.map(Path::to_owned);
             s.problem = error.and(path).map(|path| Problem {
@@ -1587,14 +1779,21 @@ impl App {
             self.enable_flow_sidebar(flow);
             flow.watch_scroll(scrolled);
         }
+        calm(&window);
         if !defer_pdf_show {
             window.makeKeyAndOrderFront(None);
         }
         if let Some(canvas) = canvas {
             window.makeFirstResponder(Some(&canvas));
             if let Some(restore) = restore {
-                if restore.opened.is_some() {
-                    self.ivars().reader.borrow_mut().opened = restore.opened;
+                if let Some(opened) = restore.opened {
+                    {
+                        let mut s = self.ivars().reader.borrow_mut();
+                        s.opened = Some(opened);
+                        s.room = opened;
+                        s.shifted = opened;
+                        s.slide = Spring::resting(SIDEBAR);
+                    }
                     window.setContentMinSize(NSSize::new(SIDEBAR + 220.0, 96.0));
                     self.arrange();
                     if let Some(sidebar) = self.parts().sidebar {
@@ -1929,6 +2128,15 @@ mod tests {
         assert_eq!((open.moved, open.grown), (100., 150.));
         let open = room_for_sidebar(screen, screen);
         assert_eq!((open.moved, open.grown), (0., 0.));
+        let room = room_for_sidebar(rect(60., 50., 680., 912.), rect(0., 0., 1600., 1000.));
+        let mut right = 0.0;
+        for step in 0..=2400 {
+            let (shown, inset) = room.part(f64::from(step) / 10.0);
+            assert_eq!(shown.grown, inset);
+            assert!(shown.grown - shown.moved >= right);
+            right = shown.grown - shown.moved;
+        }
+        assert_eq!(room.part(SIDEBAR), (room, SIDEBAR));
         let frame = rect(100., 50., 680., 912.);
         assert_eq!(widened(widened(frame, 100., 240.), -100., -240.), frame);
     }

@@ -31,10 +31,11 @@ use super::{
     App,
     canvas::bitmap_image,
     control::{
-        Control, Entry, FRAME, Item, Items, arrived_by_keyboard, describe, focus_ring, is_focused,
+        Control, Entry, FADE, Item, Items, arrived_by_keyboard, describe, focus_ring, is_focused,
         later, list_items, track,
     },
     layout::rect,
+    motion::{self, Spring},
     paper::{
         SIDEBAR, STRIP, Text, Weight, color, grey, hairline, icon, label, secondary, styled,
         text_width, theme,
@@ -69,7 +70,6 @@ pub(super) struct PagesState {
     hovered: Option<usize>,
     shown: f64,
     leaving: Option<(usize, f64)>,
-    ticking: bool,
     over: bool,
     pressed: Option<bool>,
     settled: bool,
@@ -182,8 +182,8 @@ define_class!(
             if let Some(targets) = targets { super::delete_pages(&targets); }
         }
 
-        #[unsafe(method(tick:))]
-        fn tick(&self, _: Option<&AnyObject>) { self.advance(); }
+        #[unsafe(method(advanceMotion:))]
+        fn advance_motion(&self, seconds: f64) -> bool { self.advance(seconds) }
 
         #[unsafe(method(didCloseMenu:withEvent:))]
         fn menu_closed(&self, _: &NSMenu, _: Option<&NSEvent>) {
@@ -249,7 +249,6 @@ impl Pages {
             hovered: None,
             shown: 0.0,
             leaving: None,
-            ticking: false,
             over: false,
             pressed: None,
             settled: true,
@@ -363,30 +362,23 @@ impl Pages {
             s.hovered = slot;
             s.shown = 0.0;
         }
-        if prefs::reduce_motion() {
-            s.shown = 1.0;
-            s.leaving = None;
-        } else if !std::mem::replace(&mut s.ticking, true) {
-            later(self, sel!(tick:), FRAME);
-        }
         drop(s);
         self.setNeedsDisplay(true);
+        motion::start(self);
     }
 
-    fn advance(&self) {
+    fn advance(&self, seconds: f64) -> bool {
         let mut s = self.ivars().borrow_mut();
-        let step = FRAME / 0.1;
+        let step = seconds / FADE;
         s.shown = (s.shown + step).min(1.0);
         s.leaving = s
             .leaving
             .map(|(slot, shown)| (slot, shown - step))
             .filter(|(_, shown)| *shown > 0.0);
-        s.ticking = s.leaving.is_some() || (s.hovered.is_some() && s.shown < 1.0);
-        if s.ticking {
-            later(self, sel!(tick:), FRAME);
-        }
+        let moving = s.leaving.is_some() || (s.hovered.is_some() && s.shown < 1.0);
         drop(s);
         self.setNeedsDisplay(true);
+        moving
     }
 
     fn follow_pointer(&self) {
@@ -761,7 +753,6 @@ pub(super) struct ContentsState {
     leave: f64,
     top: f64,
     limit_title: bool,
-    ticking: bool,
 }
 
 pub(super) struct ContentsIvars {
@@ -864,17 +855,14 @@ define_class!(
             unsafe { objc2::msg_send![super(self), resignFirstResponder] }
         }
 
-        #[unsafe(method(tick:))]
-        fn tick(&self, _: Option<&AnyObject>) {
+        #[unsafe(method(advanceMotion:))]
+        fn advance_motion(&self, seconds: f64) -> bool {
             let mut s = self.ivars().state.borrow_mut();
-            let step = if prefs::reduce_motion() { 1.0 } else { FRAME / 0.1 };
+            let step = seconds / FADE;
             s.hover = (s.hover + step).min(1.0);
             s.leave = (s.leave - step).max(0.0);
-            s.ticking = s.hover < 1.0 || s.leave > 0.0;
-            let again = s.ticking;
-            drop(s);
             self.setNeedsDisplay(true);
-            if again { later(self, sel!(tick:), FRAME); }
+            s.hover < 1.0 || s.leave > 0.0
         }
     }
 );
@@ -894,7 +882,6 @@ impl Contents {
             leave: 0.0,
             top: 8.0,
             limit_title: false,
-            ticking: false,
         };
         let this = mtm.alloc::<Self>().set_ivars(ContentsIvars {
             state: RefCell::new(state),
@@ -1030,10 +1017,8 @@ impl Contents {
         s.leave = s.hover;
         s.hovered = row;
         s.hover = 0.0;
-        if !std::mem::replace(&mut s.ticking, true) {
-            drop(s);
-            later(self, sel!(tick:), 0.0);
-        }
+        drop(s);
+        motion::start(self);
     }
 
     fn choose(&self, index: usize) {
@@ -1182,6 +1167,7 @@ pub(super) struct SidebarState {
     flowing: bool,
     outlined: Cell<bool>,
     footer: Cell<usize>,
+    rise: Cell<Spring>,
 }
 
 define_class!(
@@ -1204,10 +1190,11 @@ define_class!(
             color(hairline(theme)).set();
             NSRectFill(rect(SIDEBAR - 1.0, 0.0, 1.0, bounds.size.height));
             let count = self.ivars().footer.get();
-            if count > 0 {
+            let rise = self.ivars().rise.get().at.round();
+            if rise > 0.0 {
                 let text = if count == 1 { "1 page deleted".into() } else { format!("{count} pages deleted") };
                 label(&text, 13.0, Weight::Regular, secondary(theme))
-                    .draw(20.0, bounds.size.height - 56.0);
+                    .draw(20.0, bounds.size.height - rise + 16.0);
             }
         }
 
@@ -1222,6 +1209,15 @@ define_class!(
 
         #[unsafe(method(showContents:))]
         fn show_contents(&self, _: Option<&AnyObject>) { self.choose(true); }
+
+        #[unsafe(method(advanceMotion:))]
+        fn advance_motion(&self, seconds: f64) -> bool {
+            let mut rise = self.ivars().rise.get();
+            let moving = rise.advance(seconds);
+            self.ivars().rise.set(rise);
+            self.arrange();
+            moving
+        }
 
         #[unsafe(method(hideFooter:))]
         fn hide_footer(&self, _: Option<&AnyObject>) { self.set_footer(0); }
@@ -1282,6 +1278,7 @@ impl Sidebar {
             flowing,
             outlined: Cell::new(false),
             footer: Cell::new(0),
+            rise: Cell::default(),
         };
         let view: Retained<Self> = unsafe {
             objc2::msg_send![
@@ -1357,11 +1354,14 @@ impl Sidebar {
 
     pub fn set_footer(&self, count: usize) {
         super::control::cancel_later(self, sel!(hideFooter:));
-        self.ivars().footer.set(count);
+        let mut rise = self.ivars().rise.get();
+        rise.goal = if count > 0 { FOOTER } else { 0.0 };
+        self.ivars().rise.set(rise);
         if count > 0 {
+            self.ivars().footer.set(count);
             later(self, sel!(hideFooter:), 8.0);
         }
-        self.arrange();
+        motion::start(self);
     }
 
     fn choose(&self, contents: bool) {
@@ -1387,7 +1387,7 @@ impl Sidebar {
         let outlined = s.outlined.get();
         let contents = s.flowing || (outlined && prefs::shows_contents());
         let top = if outlined { 64.0 - STRIP } else { 0.0 };
-        let footer = if s.footer.get() > 0 { FOOTER } else { 0.0 };
+        let footer = s.rise.get().at.round();
         let frame = rect(0.0, top, SIDEBAR - 1.0, (height - top - footer).max(0.0));
         s.pages_scroll.setFrame(frame);
         s.contents_scroll.setFrame(frame);
@@ -1398,7 +1398,8 @@ impl Sidebar {
         s.pages_word.set_current(!contents);
         s.contents_word.set_current(contents);
         s.undo.setHidden(footer == 0.0);
-        s.undo.setFrameOrigin(NSPoint::new(12.0, height - 42.0));
+        s.undo
+            .setFrameOrigin(NSPoint::new(12.0, height - footer + 30.0));
         self.setNeedsDisplay(true);
     }
 }

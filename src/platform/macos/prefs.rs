@@ -35,6 +35,10 @@ pub(super) fn update(change: impl FnOnce(&mut Prefs)) {
     write("Appearance", appearance);
     save_pick("Accent", prefs.accent);
     save_pick("Select", prefs.select);
+    write(
+        "ReduceMotion",
+        if prefs.reduce_motion { "on" } else { "off" },
+    );
 }
 
 pub(super) fn apply_appearance(mtm: MainThreadMarker) {
@@ -64,6 +68,7 @@ fn load() -> Prefs {
         },
         accent: load_pick("Accent"),
         select: load_pick("Select"),
+        reduce_motion: read("ReduceMotion").as_deref() == Some("on"),
     }
 }
 
@@ -103,5 +108,6 @@ pub(super) fn write(key: &str, value: &str) {
 
 pub(super) fn reduce_motion() -> bool {
     let workspace = NSWorkspace::sharedWorkspace();
-    unsafe { objc2::msg_send![&*workspace, accessibilityDisplayShouldReduceMotion] }
+    get().reduce_motion
+        || unsafe { objc2::msg_send![&*workspace, accessibilityDisplayShouldReduceMotion] }
 }
