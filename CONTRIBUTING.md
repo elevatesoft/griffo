@@ -27,3 +27,64 @@ They need an Apple silicon Mac in a logged-in desktop session, with the Xcode Co
 ## Hayro
 
 Griffo carries a lightly patched copy of the hayro PDF renderer. [`GRIFFO-PATCH.md`](vendor/hayro/GRIFFO-PATCH.md) says what changed and how to update it. The dependency audit uses the vendored crate's licensed manifest and matches advisories against its upstream crates.io identity and locked version.
+
+## Package a macOS build
+
+Set `package.version` in `Cargo.toml` and update Griffo’s entry in `Cargo.lock`.
+Use `1.0.0-beta.1`, `1.0.0-beta.2`, … for previews and `1.0.0` for the
+final. Increase `package.metadata.griffo.build` before distributing each new
+build, including the final. Rebuilds of the same revision keep the same number.
+
+The bundle uses the numeric `1.0.0` in `CFBundleShortVersionString` and the
+increasing number in `CFBundleVersion`. The About screen should read
+`GriffoDisplayVersion` from the main bundle for **1.0.0 beta 1**, and
+`Licenses/Index.plist` from its resources. That index lists `Name`, `License`,
+`File` (a UTF-8 text file alongside the index), and, when applicable, `Version`.
+The notices are generated from the locked arm64 runtime graph, embedded assets
+and the active Rust toolchain. See [source files](macos/notices/) for crates
+whose archives omit their license text.
+
+The approved `macos/Assets.car` and `macos/Griffo.icns` are copied before
+signing. Keep both: the catalog carries appearance variants, while the ICNS
+includes the hand-drawn small sizes. The Icon Composer master is
+`macos/Griffo.icon`.
+
+```sh
+sh scripts/release-macos.sh --dry-run  # Assemble and check; stop before signing
+sh scripts/release-macos.sh --adhoc    # Local ad-hoc ZIP; not for distribution
+```
+
+The script prints the result path under `target/dist`. For a public build use a
+ZIP: Griffo is a single app and doesn't need a disk image, installer or extra
+drag window. Apple notarizes the submission ZIP; the script staples the ticket
+to the `.app` and makes a fresh ZIP of that stapled app.
+
+### Set up public signing
+
+1. On the signing Mac, the Apple Developer team’s Account Holder creates a
+   [Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)
+   using a CSR from Keychain Access (**Certificate Assistant → Request a
+   Certificate From a Certificate Authority**). Download and install the
+   certificate into the keychain containing the CSR’s private key. Apple
+   Development and Developer ID Installer certificates won't work.
+2. Create a dedicated Apple Account
+   [app-specific password](https://support.apple.com/en-us/102654), then store
+   it under a new Griffo profile. Enter the password only at the secure prompt:
+
+   ```sh
+   xcrun notarytool store-credentials Griffo --apple-id YOUR_APPLE_ID --team-id YOUR_TEAM_ID
+   ```
+
+3. Set the full identity name from `security find-identity -v -p codesigning`
+   and the profile name in your environment, then run the release script.
+   If you stored the profile in a non-default keychain, also set
+   `GRIFFO_NOTARY_KEYCHAIN` to its path.
+
+   ```sh
+   export GRIFFO_SIGN_IDENTITY='Developer ID Application: YOUR_NAME (YOUR_TEAM_ID)'
+   export GRIFFO_NOTARY_PROFILE=Griffo
+   sh scripts/release-macos.sh --release
+   ```
+
+`--release` submits to Apple but doesn't publish anything. No certificate
+private key or notary credential belongs in this repo.
