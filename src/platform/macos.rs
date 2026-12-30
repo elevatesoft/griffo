@@ -1561,16 +1561,35 @@ fn stamp(path: &Path) -> Stamp {
 }
 
 fn explain(path: &Path, error: &OpenError) -> Message {
+    let (detail, sheet) = error_detail(path, error);
+    let app = (sheet == Sheet::Folded).then(|| other_app(path)).flatten();
+    Message {
+        name: file_name(path),
+        detail,
+        action: app.map_or_else(|| FINDER.into(), |app| format!("Open in {app}")),
+        sheet,
+    }
+}
+
+fn error_detail(path: &Path, error: &OpenError) -> (String, Sheet) {
     let extension = path
         .extension()
         .map(|extension| extension.to_string_lossy().to_lowercase());
     let pdf = extension.as_deref() == Some("pdf");
-    let (detail, sheet) = match error {
-        OpenError::Damaged if ends_early(path) => (
+    let kind = match Format::for_path(path) {
+        Some(Format::Docx) => "DOCX file",
+        Some(Format::Rtf) => "RTF file",
+        Some(Format::Markdown) => "Markdown file",
+        Some(Format::Text) => "text file",
+        None if pdf => "PDF",
+        None => "file",
+    };
+    match error {
+        OpenError::Damaged if pdf && ends_early(path) => (
             "This PDF can’t be read. The end of the file is missing, which usually means a download stopped early.".into(),
             Sheet::Torn,
         ),
-        OpenError::Damaged => ("This PDF can’t be read. The file is damaged.".into(), Sheet::Torn),
+        OpenError::Damaged => (format!("This {kind} can’t be read. The file is damaged."), Sheet::Torn),
         OpenError::Unsupported if pdf => {
             ("This PDF uses features Griffo can’t open.".into(), Sheet::Folded)
         }
@@ -1583,19 +1602,12 @@ fn explain(path: &Path, error: &OpenError) -> Message {
             Sheet::Folded,
         ),
         OpenError::TooLarge => {
-            ("This PDF is larger than Griffo can open.".into(), Sheet::Folded)
+            (format!("This {kind} is larger than Griffo can open."), Sheet::Folded)
         }
         OpenError::Io(error) if error.kind() == ErrorKind::NotFound => {
             ("This file is no longer here.".into(), Sheet::Blank)
         }
         error => (error.to_string(), Sheet::Blank),
-    };
-    let app = (sheet == Sheet::Folded).then(|| other_app(path)).flatten();
-    Message {
-        name: file_name(path),
-        detail,
-        action: app.map_or_else(|| FINDER.into(), |app| format!("Open in {app}")),
-        sheet,
     }
 }
 
@@ -1808,5 +1820,32 @@ mod tests {
         assert_eq!((open.moved, open.grown), (0., 0.));
         let frame = rect(100., 50., 680., 912.);
         assert_eq!(widened(widened(frame, 100., 240.), -100., -240.), frame);
+    }
+
+    #[test]
+    fn open_errors_name_the_file_format() {
+        for (name, kind) in [
+            ("sample.PDF", "PDF"),
+            ("sample.DOCX", "DOCX file"),
+            ("sample.rtf", "RTF file"),
+            ("sample.md", "Markdown file"),
+            ("sample.MARKDOWN", "Markdown file"),
+            ("sample.txt", "text file"),
+            ("sample", "file"),
+        ] {
+            let path = std::path::Path::new(name);
+            let (damaged, sheet) = super::error_detail(path, &super::OpenError::Damaged);
+            assert_eq!(
+                damaged,
+                format!("This {kind} can’t be read. The file is damaged.")
+            );
+            assert!(matches!(sheet, super::Sheet::Torn));
+            let (large, sheet) = super::error_detail(path, &super::OpenError::TooLarge);
+            assert_eq!(
+                large,
+                format!("This {kind} is larger than Griffo can open.")
+            );
+            assert!(matches!(sheet, super::Sheet::Folded));
+        }
     }
 }
