@@ -256,6 +256,7 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         gtk::gtk_widget_set_margin_top(body, 56);
         let open = gtk::gtk_button_new_with_label(c"Open a document".as_ptr());
         css(open, c"open");
+        gtk::gtk_widget_set_focus_on_click(open, 0);
         gtk::gtk_actionable_set_action_name(open.cast(), c"win.open".as_ptr());
         let hint = gtk::gtk_label_new(c"Ctrl+O".as_ptr());
         css(hint, c"reader-message");
