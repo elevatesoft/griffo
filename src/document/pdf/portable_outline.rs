@@ -159,14 +159,14 @@ impl<'a> Destinations<'a> {
     }
 
     pub(super) fn local(&mut self, item: &Dict<'_>) -> Result<Option<Target>, ()> {
-        if item.contains_key(b"A") && item.contains_key(b"Dest") {
+        if self.strict && item.contains_key(b"A") && item.contains_key(b"Dest") {
             return Err(());
         }
         let dest = if item.contains_key(b"Dest") {
             item.get::<Object<'_>>(b"Dest").ok_or(())?
         } else if item.contains_key(b"A") {
             let action = item.get::<Dict<'_>>(b"A").ok_or(())?;
-            if action.contains_key(b"Next")
+            if self.strict && action.contains_key(b"Next")
                 || action.get::<Name<'_>>(b"S").as_deref() != Some(b"GoTo")
             {
                 return Err(());
@@ -486,6 +486,20 @@ pub(super) mod tests {
         assert_eq!(
             read(&pdf).iter().map(|row| row.page).collect::<Vec<_>>(),
             [Some(0), Some(1)]
+        );
+    }
+
+    #[test]
+    fn reading_follows_the_first_destination_that_a_strict_check_calls_ambiguous() {
+        let next = "null /A << /S /GoTo /D [4 0 R /Fit] /Next << /S /Named /N /NextPage >> >>";
+        let both = "[4 0 R /Fit] /A << /S /GoTo /D [3 0 R /Fit] >>";
+        let pdf = destination_fixture(&[("Next", next), ("Both", both)], "<< >>");
+        let bytes = String::from_utf8(pdf.data().as_ref().to_vec()).unwrap();
+        let pdf = Pdf::new(bytes.replace("/Dest null", "/Skip null").into_bytes()).unwrap();
+        assert!(!inspect(&pdf).1);
+        assert_eq!(
+            read(&pdf).iter().map(|row| row.page).collect::<Vec<_>>(),
+            [Some(1), Some(1)]
         );
     }
 

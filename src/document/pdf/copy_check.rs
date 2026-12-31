@@ -102,7 +102,7 @@ pub(super) fn validate(original: &FixedPdf, copy: &FixedPdf, keep: &[usize]) -> 
                     }
                     audit.dict_entries(&old_items[index], &new_items[index], 1, true, true)?;
                 } else {
-                    audit.equal(old, new, 1)?;
+                    audit.compare(old, new, 1, true)?;
                 }
             }
         }
@@ -503,12 +503,17 @@ mod tests {
         } else {
             ("3 0 R 4 0 R 5 0 R", 3)
         };
+        let annotations = if annotation.starts_with('[') {
+            annotation
+        } else {
+            "[8 0 R]"
+        };
         let objects = [
             format!(
                 "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /PageLabels << /Nums [{label}] >> /Names << /Dests << /Names [(last) {destination}] >> >> >>"
             ),
             format!("<< /Type /Pages /Kids [{kids}] /Count {count} /MediaBox [0 0 200 300] >>"),
-            "<< /Type /Page /Parent 2 0 R /Annots [8 0 R] >>".into(),
+            format!("<< /Type /Page /Parent 2 0 R /Annots {annotations} >>"),
             "<< /Type /Page /Parent 2 0 R >>".into(),
             "<< /Type /Page /Parent 2 0 R >>".into(),
             "<< /Type /Outlines /First 7 0 R >>".into(),
@@ -595,6 +600,25 @@ mod tests {
             "<< /Type /Annot /Subtype /Link /Rect [0 0 20 20] /Dest [4 0 R /Fit] >>",
         );
         assert!(direct.verified_copy(keep).is_ok());
+        let deleted = "<< /Type /Annot /Subtype /Link /Rect [0 0 20 20] /Dest [4 0 R /Fit] >>";
+        let cleared = "<< /Type /Annot /Subtype /Link /Rect [0 0 20 20] >>";
+        let web = "<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A << /S /URI /URI (https://example.com/) >> >>";
+        let page = |copy, labels, items: &str| {
+            fixture_with_annotation(copy, labels, "Last", LAST, &format!("[{items}]"))
+        };
+        let inline = page(false, OLD_LABELS, &format!("{deleted} {web}"));
+        assert!(inline.verified_copy(keep).is_ok());
+        for changed in [
+            web.replace("example.com", "example.org"),
+            web.replace("[0 0 9 9]", "[0 0 9 8]"),
+            web.replace("[0 0 9 9]", "[0 0 9 9 9]"),
+        ] {
+            let copy = page(true, NEW_LABELS, &format!("{cleared} {changed}"));
+            assert!(matches!(
+                validate(&inline, &copy, keep),
+                Err(SaveError::Fidelity)
+            ));
+        }
         for action in [
             "<< /S /GoTo /D [4 0 R /Fit] /Next << /S /URI /URI (https://example.com/) >> >>",
             "<< /S /GoTo /D [4 0 R /Fit] /Unknown true >>",
