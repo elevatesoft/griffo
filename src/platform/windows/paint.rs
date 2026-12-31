@@ -2140,7 +2140,7 @@ mod tests {
                 wait_for_reader(&state, hwnd);
                 capture("commands", theme);
             }
-            for expected in [4, 5, 6, 7, 0] {
+            for expected in [2, 4, 5, 6, 7, 0] {
                 send(WM_KEYDOWN, VK_DOWN.0 as usize, 0);
                 assert_eq!(selected(), Some(expected));
             }
@@ -2436,6 +2436,7 @@ mod tests {
             };
             state.icon_center(grid, 26, pdf.layout.page(26))
         };
+        let all = state.borrow().pdf_count();
         println!("delete icon center: {icon:?}");
         assert!((icon.0 - 130.0).abs() <= 1.0 && icon.1 == 281.0);
         for (selected, y, menu_at, names) in [
@@ -2499,7 +2500,7 @@ mod tests {
             state.sidebar.pressed = None;
             let pages = state.sidebar.pages.targets(27);
             state.delete_pages(hwnd, &pages);
-            assert_eq!(state.pdf_count(), 476);
+            assert_eq!(state.pdf_count(), all - 2);
             assert!(state.unsaved() && state.sidebar.hover.is_none());
             state.sidebar.pointer = Some((icon.0, icon.1 + 235.0));
             assert!(
@@ -2521,7 +2522,7 @@ mod tests {
             let mut state = state.borrow_mut();
             assert!(state.sidebar_hit(grid, place(30.0, 912.0 - 30.0)) == Some(SideHit::Undo));
             state.follow_sidebar(hwnd, SideHit::Undo);
-            assert_eq!(state.pdf_count(), 478);
+            assert_eq!(state.pdf_count(), all);
             assert!(!state.unsaved());
             state.toggle_sidebar(hwnd);
         }

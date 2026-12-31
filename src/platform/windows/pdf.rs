@@ -72,7 +72,8 @@ impl Pdf {
     }
 
     pub fn set_pages(&mut self, pages: Vec<Page>, scroll: f32) -> f32 {
-        let at = f64::from(scroll);
+        const INTO: f64 = 0.5;
+        let at = f64::from(scroll) + INTO;
         let place = self.layout.anchor(at).map(|(slot, _)| {
             (
                 self.pages[slot].index,
@@ -92,7 +93,7 @@ impl Pdf {
             return 0.0;
         };
         if let Some(slot) = self.slot_of(index) {
-            return self.layout.source_y(slot, source) as f32;
+            return (self.layout.source_y(slot, source) - INTO).max(0.0) as f32;
         }
         let next = self.pages.partition_point(|page| page.index < index);
         self.layout.frame(next.min(self.pages.len() - 1)).y as f32
