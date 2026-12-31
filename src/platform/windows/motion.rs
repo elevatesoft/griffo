@@ -26,6 +26,10 @@ impl Slide {
         self.spring.goal > 0.0
     }
 
+    pub fn moving(&self) -> bool {
+        self.spring.moving()
+    }
+
     pub fn aim(&mut self, hwnd: HWND, grid: Grid, open: bool) {
         if open && self.spring.at == 0.0 {
             self.room = bounds(hwnd)

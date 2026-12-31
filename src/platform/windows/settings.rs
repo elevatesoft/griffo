@@ -638,18 +638,7 @@ pub(super) fn input(
     if let Some(action) = action {
         changed |= activate(hwnd, &mut state, action);
     }
-    if changed && let Sheet::Panel(panel) = &state.sheet {
-        let values = panel.values.clone();
-        state.update_values(hwnd, values);
-        if state.persist {
-            state.values.write_registry();
-        }
-        if let Some(owner) = state.owner {
-            unsafe {
-                let _ = PostMessageW(Some(owner), PREFERENCES_CHANGED, WPARAM(0), LPARAM(0));
-            }
-        }
-    }
+    apply_changes(hwnd, &mut state, changed);
     drop(state);
     if release {
         unsafe {
@@ -664,6 +653,27 @@ pub(super) fn input(
         invalidate(hwnd);
     }
     Some(LRESULT(0))
+}
+
+pub(super) fn invoke(hwnd: HWND, state: &mut State, control: Control) {
+    let changed = activate(hwnd, state, control);
+    apply_changes(hwnd, state, changed);
+    invalidate(hwnd);
+}
+
+fn apply_changes(hwnd: HWND, state: &mut State, changed: bool) {
+    if changed && let Sheet::Panel(panel) = &state.sheet {
+        let values = panel.values.clone();
+        state.update_values(hwnd, values);
+        if state.persist {
+            state.values.write_registry();
+        }
+        if let Some(owner) = state.owner {
+            unsafe {
+                let _ = PostMessageW(Some(owner), PREFERENCES_CHANGED, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 fn activate(hwnd: HWND, state: &mut State, control: Control) -> bool {

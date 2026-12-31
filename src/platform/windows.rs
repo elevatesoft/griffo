@@ -232,6 +232,8 @@ struct State {
     pinch: Option<u64>,
     sidebar_slide: motion::Slide,
     chrome_tick: Option<Instant>,
+    title_alpha: f64,
+    caption_alpha: [f64; 3],
     access: access::Access,
 }
 
@@ -276,6 +278,8 @@ impl State {
             pinch: None,
             sidebar_slide: motion::Slide::default(),
             chrome_tick: None,
+            title_alpha: 0.0,
+            caption_alpha: [0.0; 3],
             access: access::Access::default(),
         })
     }
@@ -670,7 +674,6 @@ impl State {
             active: self.active,
             hover: self.hover,
             pressed: self.pressed,
-            show_title: self.show_title,
             open_hover: self.open_hover,
             maximized,
             scroll: self.scroll,
@@ -679,6 +682,8 @@ impl State {
             selection: self.selection.as_ref(),
             colors: self.values.colors,
             keyboard_focus: access::focus_rect(hwnd, self, grid),
+            title_alpha: self.title_alpha,
+            caption_alpha: Some(self.caption_alpha),
         };
         let eased = ease(phase);
         match self.painter.paint(hwnd, grid, scene, self.theme, eased) {
@@ -721,7 +726,6 @@ impl State {
             active: self.active,
             hover: self.hover,
             pressed: self.pressed,
-            show_title: self.show_title,
             open_hover: self.open_hover,
             maximized,
             scroll: self.scroll,
@@ -730,6 +734,8 @@ impl State {
             selection: self.selection.as_ref(),
             colors: self.values.colors,
             keyboard_focus: None,
+            title_alpha: f64::from(u8::from(self.show_title)),
+            caption_alpha: None,
         };
         let phase = self
             .reveal
@@ -741,6 +747,7 @@ impl State {
     fn scroll_by(&mut self, hwnd: HWND, amount: f32) {
         self.scroll = (self.scroll + amount).clamp(0.0, self.scroll_max);
         self.show_title = true;
+        self.start_chrome_motion(hwnd);
         unsafe {
             SetTimer(Some(hwnd), TITLE_TIMER, 1500, None);
         }
@@ -883,14 +890,33 @@ impl State {
     }
 
     fn start_chrome_motion(&mut self, hwnd: HWND) {
+        if self.chrome_tick.is_some()
+            || !(self.sidebar_slide.moving()
+                || self.sidebar.hover_moving()
+                || self.title_alpha != self.title_goal()
+                || self.caption_alpha != self.caption_goals())
+        {
+            return;
+        }
         if self.reduce_motion
             || !animations_enabled()
             || unsafe { SetTimer(Some(hwnd), CHROME_TIMER, 10, None) } == 0
         {
             self.advance_chrome(hwnd, f64::INFINITY);
         } else {
-            self.chrome_tick.get_or_insert_with(Instant::now);
+            self.chrome_tick = Some(Instant::now());
         }
+    }
+
+    fn title_goal(&self) -> f64 {
+        f64::from(u8::from(
+            self.show_title || self.access.focus == access::FILE,
+        ))
+    }
+
+    fn caption_goals(&self) -> [f64; 3] {
+        [HTCLOSE, HTMAXBUTTON, HTMINBUTTON]
+            .map(|code| f64::from(u8::from(self.active && self.hover == Some(code as i32))))
     }
 
     fn advance_chrome(&mut self, hwnd: HWND, seconds: f64) {
@@ -900,7 +926,23 @@ impl State {
             self.sidebar.set_tab(None);
         }
         let fading = self.sidebar.advance_hover(seconds);
-        if !sliding && !fading {
+        let fade = seconds / 0.1;
+        use crate::reader::motion::toward;
+        let title_goal = self.title_goal();
+        self.title_alpha = toward(self.title_alpha, title_goal, fade);
+        let caption_goals = self.caption_goals();
+        for (alpha, goal) in self.caption_alpha.iter_mut().zip(caption_goals) {
+            *alpha = toward(
+                *alpha,
+                goal,
+                if self.pressed { f64::INFINITY } else { fade },
+            );
+        }
+        if !sliding
+            && !fading
+            && self.caption_alpha == caption_goals
+            && self.title_alpha == title_goal
+        {
             self.chrome_tick = None;
             unsafe {
                 let _ = KillTimer(Some(hwnd), CHROME_TIMER);
@@ -1336,6 +1378,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     | WM_KILLFOCUS
                     | WM_KEYDOWN
                     | WM_LBUTTONUP
+                    | WM_MOUSEWHEEL
+                    | WM_PAINT
                     | READER_READY
                     | WM_TIMER
                     | access::FOCUS
@@ -1389,7 +1433,7 @@ fn dispatch(
     if msg == WM_KEYDOWN
         && matches!(wp.0 as u16, key if key == VK_RETURN.0 || key == VK_SPACE.0)
         && let Ok(state_ref) = state.try_borrow()
-        && matches!(
+        && (matches!(
             state_ref.access.focus,
             access::FILE
                 | access::SIDEBAR
@@ -1401,7 +1445,7 @@ fn dispatch(
                 | access::CLOSE
                 | access::PAGES
                 | access::CONTENTS
-        )
+        ) || access::sidebar_hit(state_ref.access.focus, &state_ref).is_some())
     {
         let id = state_ref.access.focus;
         drop(state_ref);
@@ -1670,6 +1714,7 @@ fn dispatch(
                     invalidate(hwnd);
                 } else if in_find(grid, point) && state.find.is_some() {
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                    state.find.as_mut().unwrap().composing.clear();
                     let bar = state.find.as_ref().unwrap();
                     let caret = state.painter.find_caret(bar, grid, grid.dip(point.x));
                     let bar = state.find.as_mut().unwrap();
@@ -1688,6 +1733,7 @@ fn dispatch(
                     state.sidebar.focused = false;
                     if let Some(bar) = &mut state.find {
                         bar.focused = false;
+                        bar.composing.clear();
                         invalidate(hwnd);
                     }
                     if state.open_link(grid, point) {
@@ -1943,10 +1989,13 @@ fn dispatch(
         WM_TIMER if wp.0 == CHROME_TIMER => {
             if let Ok(mut state) = state.try_borrow_mut() {
                 let now = Instant::now();
-                let seconds = state
+                let mut seconds = state
                     .chrome_tick
                     .replace(now)
                     .map_or(0.0, |then| now.duration_since(then).as_secs_f64());
+                if !animations_enabled() {
+                    seconds = f64::INFINITY;
+                }
                 state.advance_chrome(hwnd, seconds);
             }
         }
@@ -1957,6 +2006,7 @@ fn dispatch(
                 }
                 if let Ok(mut state) = state.try_borrow_mut() {
                     state.show_title = false;
+                    state.start_chrome_motion(hwnd);
                 }
             }
             invalidate(hwnd);
@@ -1982,6 +2032,14 @@ fn dispatch(
 }
 
 fn focus_control(hwnd: HWND, state: &mut State, id: i32) {
+    let panel_control = access::panel_control(hwnd, state, id);
+    if let Sheet::Panel(panel) = &mut state.sheet
+        && let Some(control) = panel_control
+    {
+        panel.focus = Some(control);
+        invalidate(hwnd);
+        return;
+    }
     state.access.focus = id;
     if let Some(find) = &mut state.find {
         find.focused = id == access::FIND;
@@ -1989,10 +2047,11 @@ fn focus_control(hwnd: HWND, state: &mut State, id: i32) {
             find.composing.clear();
         }
     }
-    state.sidebar.focused = matches!(id, access::PAGES | access::CONTENTS);
+    state.sidebar.focused = access::sidebar_hit(id, state).is_some();
     if id == access::FILE {
         state.show_title = true;
     }
+    state.start_chrome_motion(hwnd);
     invalidate(hwnd);
 }
 
@@ -2018,13 +2077,17 @@ fn invoke_control(hwnd: HWND, state: &RefCell<State>, id: i32) {
             let Ok(mut state) = state.try_borrow_mut() else {
                 return;
             };
+            if let Some(control) = access::panel_control(hwnd, &state, id) {
+                settings::invoke(hwnd, &mut state, control);
+                return;
+            }
+            if let Some(hit) = access::sidebar_hit(id, &state) {
+                state.follow_sidebar(hwnd, hit);
+                return;
+            }
             match id {
                 access::SIDEBAR => state.toggle_sidebar(hwnd),
                 access::THEME => state.toggle(hwnd),
-                access::PAGES => state.follow_sidebar(hwnd, SideHit::Tab(Tab::Pages)),
-                access::CONTENTS if state.sidebar.has_outline() => {
-                    state.follow_sidebar(hwnd, SideHit::Tab(Tab::Contents))
-                }
                 access::EXPLAIN => {
                     let action = match &state.sheet {
                         Sheet::Unreadable(failure) => failure.action.clone(),

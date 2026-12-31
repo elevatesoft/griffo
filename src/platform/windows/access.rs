@@ -21,7 +21,7 @@ use windows::{
 };
 use windows_core::implement;
 
-use super::{Grid, Sheet, State, find, opening};
+use super::{Grid, Sheet, State, find, opening, settings, sidebar};
 
 pub(super) const FOCUS: u32 = super::WM_APP + 3;
 pub(super) const INVOKE: u32 = super::WM_APP + 4;
@@ -39,6 +39,27 @@ pub(super) const MAXIMIZE: i32 = 9;
 pub(super) const CLOSE: i32 = 10;
 pub(super) const PAGES: i32 = 11;
 pub(super) const CONTENTS: i32 = 12;
+const PAGE_BASE: i32 = 100;
+const OUTLINE_BASE: i32 = 1_000_000;
+const PANEL_BASE: i32 = 2_000_000;
+
+pub(super) fn sidebar_hit(id: i32, state: &State) -> Option<sidebar::Hit> {
+    match id {
+        PAGES => Some(sidebar::Hit::Tab(sidebar::Tab::Pages)),
+        CONTENTS if state.sidebar.has_outline() => Some(sidebar::Hit::Tab(sidebar::Tab::Contents)),
+        PAGE_BASE..OUTLINE_BASE if state.sidebar.tab == Some(sidebar::Tab::Pages) => {
+            let slot = (id - PAGE_BASE) as usize;
+            (slot < state.pdf_count()).then_some(sidebar::Hit::Page(slot))
+        }
+        OUTLINE_BASE..PANEL_BASE if state.sidebar.tab == Some(sidebar::Tab::Contents) => state
+            .sidebar
+            .rows
+            .iter()
+            .position(|row| row.entry == (id - OUTLINE_BASE) as usize && row.slot.is_some())
+            .map(sidebar::Hit::Outline),
+        _ => None,
+    }
+}
 
 struct Node {
     id: i32,
@@ -120,7 +141,17 @@ pub(super) fn answer(
 
 pub(super) fn refresh(hwnd: HWND, state: &RefCell<State>) {
     let notification = state.try_borrow().ok().and_then(|state| {
-        let focus = if state.find.as_ref().is_some_and(|bar| bar.focused) {
+        let focus = if let Sheet::Panel(panel) = &state.sheet {
+            panel
+                .focus
+                .and_then(|control| {
+                    panel_nodes(state, Grid::read(hwnd))
+                        .into_iter()
+                        .find(|node| node.control == control)
+                        .map(|node| node.id)
+                })
+                .unwrap_or(ROOT)
+        } else if state.find.as_ref().is_some_and(|bar| bar.focused) {
             FIND
         } else {
             state.access.focus
@@ -282,6 +313,52 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                         );
                     }
                 }
+                match (&state.sheet, state.sidebar.tab) {
+                    (Sheet::Pdf(pdf), Some(sidebar::Tab::Pages)) => {
+                        for slot in state.sidebar.visible(grid, pdf.layout.len()) {
+                            let (l, t, r, b) =
+                                state
+                                    .sidebar
+                                    .thumb_bounds(grid, slot, pdf.layout.page(slot));
+                            let name = if state.sidebar.pages.current == slot {
+                                format!("Page {}, current page", slot + 1)
+                            } else {
+                                format!("Page {}", slot + 1)
+                            };
+                            add(
+                                PAGE_BASE + slot as i32,
+                                &name,
+                                UIA_ListItemControlTypeId,
+                                (l.max(0.0), t.max(64.0), r.min(sidebar), b.min(height)),
+                                true,
+                                true,
+                            );
+                        }
+                    }
+                    (_, Some(sidebar::Tab::Contents)) => {
+                        let top =
+                            sidebar::Sidebar::contents_top(matches!(&state.sheet, Sheet::Pdf(_)));
+                        for row in &state.sidebar.rows {
+                            let y = top + row.y - state.sidebar.outline_scroll;
+                            if y + row.height <= top || y >= height {
+                                continue;
+                            }
+                            let name = row.number.as_ref().map_or_else(
+                                || row.label.clone(),
+                                |n| format!("{n} {}", row.label),
+                            );
+                            add(
+                                OUTLINE_BASE + row.entry as i32,
+                                &name,
+                                UIA_TreeItemControlTypeId,
+                                (row.x, y.max(top), sidebar, (y + row.height).min(height)),
+                                row.slot.is_some(),
+                                row.slot.is_some(),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
                 add(
                     DOCUMENT,
                     &state.name,
@@ -310,6 +387,10 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
             true,
             true,
         );
+    } else {
+        for node in panel_nodes(state, grid) {
+            add(node.id, &node.name, node.kind, node.rect, true, true);
+        }
     }
     add(
         CLOSE,
@@ -320,6 +401,185 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
         true,
     );
     Snapshot { nodes, focus: ROOT }
+}
+
+struct PanelNode {
+    id: i32,
+    control: settings::Control,
+    name: String,
+    kind: UIA_CONTROLTYPE_ID,
+    rect: (f32, f32, f32, f32),
+}
+
+fn panel_nodes(state: &State, grid: Grid) -> Vec<PanelNode> {
+    use crate::colors::Choice;
+    use settings::{ColorRow, Control, Page};
+    let Sheet::Panel(panel) = &state.sheet else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    let mut add = |index, control, name: String, kind, rect| {
+        nodes.push(PanelNode {
+            id: PANEL_BASE + index,
+            control,
+            name,
+            kind,
+            rect,
+        });
+    };
+    let button = UIA_ButtonControlTypeId;
+    let link = UIA_HyperlinkControlTypeId;
+    let height = grid.dip(grid.height);
+    add(
+        0,
+        Control::Corner,
+        panel.corner().into(),
+        link,
+        (324.0, 6.0, 444.0, 26.0),
+    );
+    match panel.page {
+        Page::Settings => {
+            for (index, word) in state.painter.choice_words(panel).into_iter().enumerate() {
+                let category = match word.control {
+                    Control::Appearance(_) => "Appearance",
+                    Control::Motion(_) => "Reduce motion",
+                    _ => "PDF margins",
+                };
+                let selected = if word.selected { ", selected" } else { "" };
+                add(
+                    1 + index as i32,
+                    word.control,
+                    format!("{category}: {}{selected}", word.label),
+                    button,
+                    (word.left, word.top, word.right, word.top + 20.0),
+                );
+            }
+            for (index, row) in [ColorRow::Accent, ColorRow::Select].into_iter().enumerate() {
+                let category = if row == ColorRow::Accent {
+                    "Accent"
+                } else {
+                    "Selection"
+                };
+                let y = panel.color_top(row);
+                let base = 20 + index as i32 * 10;
+                for preset in 0..6 {
+                    let x = 160.0 + 32.0 * preset as f32;
+                    let (light, dark) = row.presets()[preset];
+                    let selected =
+                        if row.pick(&panel.values.colors).choice == Choice::Preset(preset) {
+                            ", selected"
+                        } else {
+                            ""
+                        };
+                    add(
+                        base + preset as i32,
+                        Control::Color(row, Choice::Preset(preset)),
+                        format!(
+                            "{category} preset {}, {}{selected}",
+                            preset + 1,
+                            if state.theme == super::Theme::Light {
+                                light
+                            } else {
+                                dark
+                            }
+                        ),
+                        button,
+                        (x - 12.0, y, x + 12.0, y + 24.0),
+                    );
+                }
+                add(
+                    base + 6,
+                    Control::Color(row, Choice::Custom),
+                    format!("{category} custom color"),
+                    button,
+                    (352.0, y, 376.0, y + 24.0),
+                );
+                add(
+                    base + 7,
+                    Control::Hex(row),
+                    format!("{category} hex color"),
+                    UIA_EditControlTypeId,
+                    (392.0, y, 468.0, y + 24.0),
+                );
+            }
+            let y = panel.font_top();
+            add(
+                40,
+                Control::FontField,
+                "Font family".into(),
+                button,
+                (152.0, y, 468.0, y + 24.0),
+            );
+            if let Some(menu) = &panel.font_menu {
+                for (index, name) in menu.visible.iter().enumerate() {
+                    let top = settings::FONT_TOP + index as f32 * settings::FONT_ROW - menu.scroll;
+                    let bottom = top + settings::FONT_ROW;
+                    if bottom > settings::FONT_TOP && top < height - 8.0 {
+                        add(
+                            1_000 + index as i32,
+                            Control::FontItem(index),
+                            name.clone(),
+                            UIA_ListItemControlTypeId,
+                            (
+                                144.0,
+                                top.max(settings::FONT_TOP),
+                                476.0,
+                                bottom.min(height - 8.0),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        Page::About => {
+            add(
+                100,
+                Control::GitHub,
+                "View on GitHub".into(),
+                link,
+                (152.0, 178.0, 264.0, 198.0),
+            );
+            add(
+                101,
+                Control::Problems,
+                "Report a problem".into(),
+                link,
+                (152.0, 218.0, 274.0, 238.0),
+            );
+            add(
+                102,
+                Control::Notices,
+                "Open source licenses".into(),
+                link,
+                (152.0, 258.0, 360.0, 278.0),
+            );
+        }
+        Page::Licenses => {
+            for (index, notice) in panel.notices.iter().enumerate() {
+                let top = panel.row_top(index);
+                if top + 28.0 > 32.0 && top < height {
+                    add(
+                        20_000 + index as i32,
+                        Control::Notice(index),
+                        format!("{}, {}", notice.name, notice.license),
+                        button,
+                        (16.0, top.max(32.0), 476.0, (top + 28.0).min(height)),
+                    );
+                }
+            }
+        }
+    }
+    nodes
+}
+
+pub(super) fn panel_control(hwnd: HWND, state: &State, id: i32) -> Option<settings::Control> {
+    if id < PANEL_BASE {
+        return None;
+    }
+    panel_nodes(state, Grid::read(hwnd))
+        .into_iter()
+        .find(|node| node.id == id)
+        .map(|node| node.control)
 }
 
 pub(super) fn tab(hwnd: HWND, state: &State, backwards: bool) -> i32 {
@@ -539,4 +799,31 @@ impl IInvokeProvider_Impl for Provider_Impl {
     fn Invoke(&self) -> Result<()> {
         self.message(INVOKE)
     }
+}
+
+#[cfg(test)]
+pub(super) fn assert_provider(hwnd: HWND, state: &RefCell<State>) {
+    use windows::Win32::System::Variant::{VT_BSTR, VT_I4};
+    let tree = Arc::new(Mutex::new(snapshot(hwnd, &state.borrow())));
+    let root: IRawElementProviderFragment = Provider {
+        hwnd: hwnd.0 as usize,
+        tree,
+        id: ROOT,
+    }
+    .into();
+    let first = unsafe { root.Navigate(NavigateDirection_FirstChild).unwrap() };
+    let control: IRawElementProviderSimple = first.cast().unwrap();
+    assert_eq!(
+        unsafe { control.GetPropertyValue(UIA_NamePropertyId).unwrap() }.vt(),
+        VT_BSTR
+    );
+    assert_eq!(
+        unsafe { control.GetPropertyValue(UIA_ControlTypePropertyId).unwrap() }.vt(),
+        VT_I4
+    );
+    let bounds = unsafe { first.BoundingRectangle().unwrap() };
+    assert!(bounds.width > 0.0 && bounds.height > 0.0);
+    let action = unsafe { control.GetPatternProvider(UIA_InvokePatternId).unwrap() };
+    assert!(action.cast::<IInvokeProvider>().is_ok());
+    assert!(unsafe { first.Navigate(NavigateDirection_Parent) }.is_ok());
 }

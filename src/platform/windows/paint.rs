@@ -39,7 +39,6 @@ pub(super) struct Scene<'a> {
     pub active: bool,
     pub hover: Option<i32>,
     pub pressed: bool,
-    pub show_title: bool,
     pub open_hover: bool,
     pub maximized: bool,
     pub scroll: f32,
@@ -48,6 +47,8 @@ pub(super) struct Scene<'a> {
     pub selection: Option<&'a super::selection::Selection>,
     pub colors: Prefs,
     pub keyboard_focus: Option<[f32; 4]>,
+    pub title_alpha: f64,
+    pub caption_alpha: Option<[f64; 3]>,
 }
 
 pub(super) struct Painter {
@@ -860,7 +861,7 @@ impl SheetPaint<'_> {
             self.caption(scene, theme, false);
             if let Some(bar) = scene.find {
                 self.draw_find(bar, scene.active, theme, marks);
-            } else if scene.show_title {
+            } else if scene.title_alpha > 0.0 {
                 let name = if scene.name.is_empty() {
                     "Griffo"
                 } else {
@@ -882,7 +883,7 @@ impl SheetPaint<'_> {
                             right,
                             self.grid.snap(24.0),
                         ),
-                        ink(theme),
+                        blend(paper(theme), ink(theme), scene.title_alpha),
                     );
                 }
                 if let Sheet::Pdf(pdf) = scene.sheet {
@@ -893,7 +894,7 @@ impl SheetPaint<'_> {
                     self.status(
                         &format!("{page} of {}", pdf.layout.len()),
                         position_right,
-                        secondary,
+                        blend(paper(theme), secondary, scene.title_alpha),
                     );
                 } else if matches!(scene.sheet, Sheet::Flow(..)) {
                     let percent = if self.max_scroll == 0.0 {
@@ -901,7 +902,11 @@ impl SheetPaint<'_> {
                     } else {
                         scene.scroll / self.max_scroll * 100.0
                     };
-                    self.status(&format!("{percent:.0}%"), position_right, secondary);
+                    self.status(
+                        &format!("{percent:.0}%"),
+                        position_right,
+                        blend(paper(theme), secondary, scene.title_alpha),
+                    );
                 }
             }
             if let Some([l, t, r, b]) = scene.keyboard_focus {
@@ -1280,21 +1285,27 @@ impl SheetPaint<'_> {
             let (left, right) = self.grid.button_bounds(button);
             let x = (left + right) / 2.0;
             let hover = scene.hover == Some(code as i32) && scene.active;
+            let amt = scene
+                .caption_alpha
+                .map_or(f64::from(u8::from(hover)), |alpha| {
+                    alpha[button as usize - 1]
+                });
+            let bg = if code == HTCLOSE {
+                if hover && scene.pressed {
+                    Rgb(200, 61, 47)
+                } else {
+                    Rgb(196, 43, 28)
+                }
+            } else {
+                gray(theme, 0xF5, 0x28)
+            };
+            let bg = blend(paper(theme), bg, amt);
             unsafe {
-                if hover {
-                    let bg = if code == HTCLOSE {
-                        if scene.pressed {
-                            Rgb(200, 61, 47)
-                        } else {
-                            Rgb(196, 43, 28)
-                        }
-                    } else {
-                        gray(theme, 0xF5, 0x28)
-                    };
+                if amt > 0.0 {
                     self.fill(rect(left, 0.0, right, snap(32.0)), bg);
                 }
-                self.set(if hover && code == HTCLOSE {
-                    Rgb(255, 255, 255)
+                self.set(if code == HTCLOSE {
+                    blend(icons, Rgb(255, 255, 255), amt)
                 } else {
                     icons
                 });
@@ -1322,14 +1333,7 @@ impl SheetPaint<'_> {
                                 weight,
                                 None::<&ID2D1StrokeStyle>,
                             );
-                            self.fill(
-                                square(0.0, 0.0).rect,
-                                if hover {
-                                    gray(theme, 0xF5, 0x28)
-                                } else {
-                                    paper(theme)
-                                },
-                            );
+                            self.fill(square(0.0, 0.0).rect, bg);
                             self.set(icons);
                         }
                         self.device.DrawRoundedRectangle(
@@ -1519,7 +1523,7 @@ fn gray(theme: Theme, light: u8, dark: u8) -> Rgb {
 
 fn blend(a: Rgb, b: Rgb, t: f64) -> Rgb {
     let channel = |a, b| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8;
-    (channel(a.0, b.0), channel(a.1, b.1), channel(a.2, b.2))
+    Rgb(channel(a.0, b.0), channel(a.1, b.1), channel(a.2, b.2))
 }
 
 fn word_layout(
@@ -1621,6 +1625,7 @@ mod tests {
         let state = RefCell::new(State::new().unwrap());
         state.borrow_mut().reduce_motion = true;
         let hwnd = create_window(&state).unwrap();
+        super::super::access::assert_provider(hwnd, &state);
         for &theme in &[Theme::Light, Theme::Dark] {
             let (w, h) = state.borrow().initial_size();
             resize_window(hwnd, Grid::read(hwnd), w, h);
@@ -1835,7 +1840,23 @@ mod tests {
             .load(hwnd, directory.join("hott-reference.pdf"));
         wait_for_reader(&state, hwnd);
         resize_window(hwnd, Grid::read(hwnd), 680.0, 912.0);
+        let mut window_before = RECT::default();
+        let mut window_after = RECT::default();
+        unsafe {
+            super::super::GetWindowRect(hwnd, &mut window_before).unwrap();
+        }
         state.borrow_mut().toggle_sidebar(hwnd);
+        unsafe {
+            super::super::GetWindowRect(hwnd, &mut window_after).unwrap();
+        }
+        let workspace = super::super::work_area(hwnd).unwrap();
+        if window_before.left - workspace.left >= Grid::read(hwnd).px(240.0) {
+            assert_eq!(window_after.right, window_before.right);
+            assert_eq!(
+                window_before.left - window_after.left,
+                Grid::read(hwnd).px(240.0)
+            );
+        }
         let grid = Grid::read(hwnd);
         {
             let mut state = state.borrow_mut();
@@ -2400,13 +2421,14 @@ mod tests {
             let center = 28.0;
             let scene = Scene {
                 keyboard_focus: None,
+                title_alpha: 0.0,
+                caption_alpha: None,
                 sheet: &Sheet::Empty,
                 name: "",
                 center,
                 active: true,
                 hover: None,
                 pressed: false,
-                show_title: false,
                 open_hover: false,
                 maximized: false,
                 scroll: 0.0,

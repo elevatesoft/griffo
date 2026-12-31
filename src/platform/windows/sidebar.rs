@@ -40,10 +40,12 @@ pub(super) enum Hit {
 }
 
 pub(super) struct Row {
+    pub entry: usize,
     pub slot: Option<usize>,
     pub active: bool,
     pub number: Option<String>,
     pub title: IDWriteTextLayout,
+    pub label: String,
     pub x: f32,
     pub label_x: f32,
     pub y: f32,
@@ -131,6 +133,10 @@ impl Sidebar {
             .leaving
             .map(|(hit, amount)| (hit, toward(amount, 0.0, delta)))
             .filter(|(_, amount)| *amount > 0.0);
+        self.hover_moving()
+    }
+
+    pub fn hover_moving(&self) -> bool {
         self.leaving.is_some() || self.hover.is_some() && self.hover_amount < 1.0
     }
 
@@ -232,10 +238,12 @@ impl Sidebar {
                 unsafe { title.GetMetrics(&mut metrics)? };
                 let height = padding + 3.0 + metrics.height.max(20.0);
                 rows.push(Row {
+                    entry: row.entry,
                     slot: row.slot,
                     active,
                     number: row.number,
                     title,
+                    label: title_text,
                     x,
                     label_x,
                     y: top,
