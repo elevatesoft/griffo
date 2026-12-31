@@ -3,6 +3,7 @@ mod client;
 mod dialogs;
 mod portal;
 mod prefs;
+mod reader;
 mod reveal;
 mod settings;
 
@@ -73,6 +74,7 @@ struct Shell {
     menu: *mut gtk::GtkWidget,
     title: *mut gtk::GtkLabel,
     message: *mut gtk::GtkLabel,
+    reader: reader::Reader,
     picked: Cell<*mut gio::GFile>,
     preferences: Cell<*mut gtk::GtkWindow>,
     font_provider: *mut gtk::GtkCssProvider,
@@ -105,15 +107,52 @@ impl Drop for Shell {
 }
 
 pub(crate) fn run() -> ExitCode {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
     unsafe {
-        let app = gtk::gtk_application_new(APP_ID.as_ptr(), gio::G_APPLICATION_FLAGS_NONE);
+        let app = gtk::gtk_application_new(APP_ID.as_ptr(), gio::G_APPLICATION_HANDLES_OPEN);
         connect!(app, c"activate", activate, ptr::null_mut::<c_void>());
-        let status = gio::g_application_run(app.cast(), 0, ptr::null_mut());
+        connect!(app, c"open", files_opened, ptr::null_mut::<c_void>());
+        let args: Vec<_> = std::env::args_os()
+            .map(|s| CString::new(s.as_bytes()).unwrap())
+            .collect();
+        let mut argv: Vec<_> = args
+            .iter()
+            .map(|s| s.as_ptr().cast_mut())
+            .chain([ptr::null_mut()])
+            .collect();
+        let status = gio::g_application_run(app.cast(), args.len() as i32, argv.as_mut_ptr());
         gobject_sys::g_object_unref(app.cast());
         if status == 0 {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
+        }
+    }
+}
+
+unsafe extern "C" fn files_opened(
+    app: *mut gtk::GtkApplication,
+    files: *mut *mut gio::GFile,
+    count: i32,
+    _: *const std::ffi::c_char,
+    _: *mut c_void,
+) {
+    unsafe {
+        if count < 1 || files.is_null() {
+            return;
+        }
+        activate(app, ptr::null_mut());
+        let mut windows = gtk::gtk_application_get_windows(app);
+        while !windows.is_null() {
+            let shell =
+                gobject_sys::g_object_get_data((*windows).data.cast(), c"griffo-shell".as_ptr())
+                    .cast::<Shell>();
+            if let Some(shell) = shell.as_ref() {
+                gtk::gtk_window_present(shell.window);
+                reader::open_file(shell, *files);
+                break;
+            }
+            windows = (*windows).next;
         }
     }
 }
@@ -218,7 +257,6 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         );
         gtk::gtk_menu_button_set_child(menu.cast(), title_box);
         gtk::gtk_menu_button_set_has_frame(menu.cast(), 0);
-        gtk::gtk_center_box_set_center_widget(strip.cast(), menu);
         gtk::gtk_widget_set_opacity(menu, 0.0);
         gtk::gtk_widget_set_can_target(menu, 0);
 
@@ -227,16 +265,21 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         gtk::gtk_widget_set_margin_start(body, 56);
         gtk::gtk_widget_set_margin_end(body, 56);
         gtk::gtk_widget_set_margin_top(body, 56);
-        gtk::gtk_box_append(scene.cast(), body);
         let open = gtk::gtk_button_new_with_label(c"Open a document".as_ptr());
         css(open, c"open");
         gtk::gtk_widget_set_halign(open, gtk::GTK_ALIGN_START);
         gtk::gtk_actionable_set_action_name(open.cast(), c"win.open".as_ptr());
         gtk::gtk_box_append(body.cast(), open);
         let message = gtk::gtk_label_new(ptr::null());
+        css(message, c"reader-message");
         gtk::gtk_label_set_xalign(message.cast(), 0.0);
         gtk::gtk_label_set_wrap(message.cast(), 1);
         gtk::gtk_box_append(body.cast(), message);
+        let reader = reader::Reader::new(scene, body, message.cast(), open);
+        let center = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk::gtk_box_append(center.cast(), menu);
+        gtk::gtk_box_append(center.cast(), reader.findbar.widget);
+        gtk::gtk_center_box_set_center_widget(strip.cast(), center);
         let snapshot = gtk::gtk_widget_paintable_new(scene);
 
         let shell = Box::into_raw(Box::new(Shell {
@@ -258,6 +301,7 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             menu,
             title: title.cast(),
             message: message.cast(),
+            reader,
             picked: Cell::new(ptr::null_mut()),
             preferences: Cell::new(ptr::null_mut()),
             opening: Cell::new(false),
@@ -274,20 +318,27 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             shell.cast(),
             Some(drop_shell),
         );
+        (*shell).reader.connect(shell);
 
         let actions = [
             (c"open", Some(c"<Control>o")),
             (c"show-folder", None),
+            (c"retry", None),
+            (c"open-associated", None),
             (c"commands", Some(c"F10")),
             (c"preferences", Some(c"<Control>comma")),
             (c"close", Some(c"<Control>w")),
             (c"minimize", None),
             (c"maximize", None),
             (c"theme", None),
+            (c"sidebar", Some(c"<Control>1")),
             (c"save", None),
             (c"save-as", None),
             (c"print", None),
-            (c"find", None),
+            (c"find", Some(c"<Control>f")),
+            (c"find-next", Some(c"<Control>g")),
+            (c"find-previous", Some(c"<Control><Shift>g")),
+            (c"find-close", None),
             (c"zoom", None),
         ];
         for (name, accelerator) in actions {
@@ -296,7 +347,15 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
                 action,
                 i32::from(!matches!(
                     name.to_bytes(),
-                    b"show-folder" | b"save" | b"save-as" | b"print" | b"find" | b"zoom"
+                    b"show-folder"
+                        | b"save"
+                        | b"save-as"
+                        | b"print"
+                        | b"find"
+                        | b"find-next"
+                        | b"find-previous"
+                        | b"find-close"
+                        | b"zoom"
                 )),
             );
             connect!(action, c"activate", action_activated, shell);
@@ -347,6 +406,10 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         gtk::gtk_gesture_single_set_button(right_click.cast(), 3);
         connect!(right_click, c"released", context_menu, shell);
         gtk::gtk_widget_add_controller(body, right_click.cast());
+        let page_context = gtk::gtk_gesture_click_new();
+        gtk::gtk_gesture_single_set_button(page_context.cast(), 3);
+        connect!(page_context, c"released", context_menu, shell);
+        gtk::gtk_widget_add_controller((*shell).reader.canvas, page_context.cast());
         gtk::gtk_drawing_area_set_draw_func(cover.cast(), Some(draw_cover), shell.cast(), None);
 
         (*shell).settings_signals.set([
@@ -424,6 +487,8 @@ impl Shell {
     unsafe fn rebuild_buttons(&self) {
         unsafe {
             gobject_sys::g_object_ref(self.theme.cast());
+            gobject_sys::g_object_ref(self.reader.sidebar.button.cast());
+            gobject_sys::g_object_ref(self.reader.position.cast());
             for group in [self.start, self.end] {
                 loop {
                     let child = gtk::gtk_widget_get_first_child(group);
@@ -450,7 +515,7 @@ impl Shell {
             } else {
                 24
             };
-            let left_width = 44 + left.len() as i32 * space;
+            let left_width = 72 + left.len() as i32 * space;
             let right_width = 12 + right.len() as i32 * space;
             for (group, buttons) in [(self.start, left), (self.end, right)] {
                 gtk::gtk_box_set_spacing(
@@ -493,10 +558,18 @@ impl Shell {
             gtk::gtk_widget_set_margin_start(self.start, start_margin);
             gtk::gtk_widget_set_margin_end(self.end, end_margin);
             gtk::gtk_widget_set_halign(self.start, gtk::GTK_ALIGN_START);
-            gtk::gtk_widget_set_margin_start(self.theme, if has_left { 11 } else { 0 });
+            gtk::gtk_widget_set_margin_start(
+                self.reader.sidebar.button,
+                if has_left { 11 } else { 0 },
+            );
+            gtk::gtk_widget_set_valign(self.reader.sidebar.button, gtk::GTK_ALIGN_CENTER);
+            gtk::gtk_box_append(self.start.cast(), self.reader.sidebar.button);
             gtk::gtk_widget_set_valign(self.theme, gtk::GTK_ALIGN_CENTER);
             gtk::gtk_box_append(self.start.cast(), self.theme);
+            gtk::gtk_box_prepend(self.end.cast(), self.reader.position);
             gobject_sys::g_object_unref(self.theme.cast());
+            gobject_sys::g_object_unref(self.reader.sidebar.button.cast());
+            gobject_sys::g_object_unref(self.reader.position.cast());
             let flank = left_width.max(right_width);
             gtk::gtk_widget_set_size_request(self.start, flank - start_margin, -1);
             gtk::gtk_widget_set_size_request(self.end, flank - end_margin, -1);
@@ -540,22 +613,34 @@ impl Shell {
                 settings::sync_font(self);
             }
             self.apply_theme(self.want_dark(), animate);
+            self.reader.prefs_changed(self);
             settings::sync_theme(self);
         }
     }
 
     unsafe fn apply_theme(&self, dark: bool, animate: bool) {
         unsafe {
-            if self.reduced() {
+            let reduced = self.reduced();
+            if reduced {
                 self.finish_reveal();
             }
-            let changed = self.dark.replace(dark) != dark;
+            let changed = self.dark.get() != dark;
+            let target = (changed && animate && !reduced && self.reveal.borrow().is_none())
+                .then_some(if dark {
+                    crate::document::Theme::Dark
+                } else {
+                    crate::document::Theme::Light
+                });
+            if self.reader.prepare_theme(self, target) {
+                return;
+            }
             if changed {
                 let interrupted = self.reveal.borrow().is_some();
                 self.finish_reveal();
-                if animate && !interrupted && !self.reduced() {
+                if animate && !interrupted && !reduced {
                     self.begin_reveal(!dark);
                 }
+                self.dark.set(dark);
             }
             gtk::gtk_widget_set_css_classes(
                 self.scene,
@@ -574,6 +659,9 @@ impl Shell {
             };
             gtk::gtk_button_set_icon_name(self.theme.cast(), icon.as_ptr());
             label(self.theme, name);
+            if changed {
+                self.reader.refresh(self);
+            }
         }
     }
 
@@ -664,6 +752,9 @@ impl Shell {
         unsafe {
             gtk::gtk_widget_set_opacity(self.menu, 1.0);
             gtk::gtk_widget_set_can_target(self.menu, 1);
+            gtk::gtk_widget_set_opacity(self.reader.position, 1.);
+            gtk::gtk_widget_set_opacity(self.reader.bar, 1.);
+            gtk::gtk_widget_set_can_target(self.reader.bar, 1);
             if self.hide_title.get() != 0 {
                 glib_sys::g_source_remove(self.hide_title.replace(0));
             }
@@ -710,6 +801,7 @@ unsafe extern "C" fn unrealized(_: *mut gtk::GtkWidget, data: *mut c_void) {
         }
         portal::disconnect(shell);
         shell.disconnect_scale();
+        shell.reader.disconnect();
     }
 }
 
@@ -719,7 +811,10 @@ unsafe extern "C" fn scale_changed(
     data: *mut c_void,
 ) {
     let shell = unsafe { &*data.cast::<Shell>() };
-    unsafe { gtk::gtk_widget_queue_allocate(shell.scene) };
+    unsafe {
+        gtk::gtk_widget_queue_allocate(shell.scene);
+        shell.reader.refresh(shell);
+    }
 }
 
 unsafe extern "C" fn action_activated(
@@ -732,8 +827,16 @@ unsafe extern "C" fn action_activated(
         match CStr::from_ptr(gio::g_action_get_name(action.cast())).to_bytes() {
             b"open" => dialogs::open(shell),
             b"show-folder" => dialogs::show_folder(shell),
+            b"retry" => shell.reader.retry(shell),
+            b"open-associated" => shell.reader.open_associated(shell),
             b"preferences" => settings::open(shell),
+            b"sidebar" => shell.reader.sidebar.toggle(shell),
+            b"find" => shell.reader.findbar.show(shell),
+            b"find-next" => shell.reader.step_find(true),
+            b"find-previous" => shell.reader.step_find(false),
+            b"find-close" => shell.reader.findbar.hide(shell),
             b"commands" => {
+                shell.reader.findbar.hide(shell);
                 shell.show_title();
                 gtk::gtk_menu_button_popup(shell.menu.cast());
             }
@@ -748,7 +851,7 @@ unsafe extern "C" fn action_activated(
             }
             b"theme" => {
                 let mut prefs = shell.prefs.borrow().clone();
-                prefs.appearance = if shell.dark.get() {
+                prefs.appearance = if shell.reader.requested_dark(shell) {
                     Appearance::Light
                 } else {
                     Appearance::Dark
@@ -866,6 +969,7 @@ unsafe extern "C" fn context_menu(
 ) {
     let shell = unsafe { &*data.cast::<Shell>() };
     unsafe {
+        shell.reader.findbar.hide(shell);
         shell.show_title();
         gtk::gtk_menu_button_popup(shell.menu.cast());
     }
@@ -903,6 +1007,9 @@ unsafe extern "C" fn hide_title(data: *mut c_void) -> i32 {
         {
             gtk::gtk_widget_set_can_target(shell.menu, 0);
             gtk::gtk_widget_set_opacity(shell.menu, 0.0);
+            gtk::gtk_widget_set_opacity(shell.reader.position, 0.);
+            gtk::gtk_widget_set_opacity(shell.reader.bar, 0.);
+            gtk::gtk_widget_set_can_target(shell.reader.bar, 0);
         }
     }
     0

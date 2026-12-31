@@ -1,7 +1,4 @@
-use std::{
-    ffi::{CStr, CString, c_void},
-    ptr,
-};
+use std::{ffi::c_void, ptr};
 
 use gio_sys as gio;
 use gtk4_sys as gtk;
@@ -56,28 +53,7 @@ unsafe extern "C" fn opened(
                         );
                     }
                 } else {
-                    let old = shell
-                        .picked
-                        .replace(gobject_sys::g_object_ref(file.cast()).cast());
-                    if !old.is_null() {
-                        gobject_sys::g_object_unref(old.cast());
-                    }
-                    let basename = gio::g_file_get_basename(file);
-                    if !basename.is_null() {
-                        let display =
-                            CString::new(CStr::from_ptr(basename).to_string_lossy().as_bytes())
-                                .unwrap();
-                        gtk::gtk_label_set_label(shell.title, display.as_ptr());
-                        glib_sys::g_free(basename.cast());
-                    }
-                    gtk::gtk_label_set_label(
-                        shell.message,
-                        c"File selected. The reader is not connected yet.".as_ptr(),
-                    );
-                    let action =
-                        gio::g_action_map_lookup_action(window.cast(), c"show-folder".as_ptr());
-                    gio::g_simple_action_set_enabled(action.cast(), gio::g_file_is_native(file));
-                    shell.show_title();
+                    super::reader::open_file(shell, file);
                 }
             }
         }
