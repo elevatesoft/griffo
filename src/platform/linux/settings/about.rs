@@ -54,12 +54,13 @@ pub(super) unsafe fn overview(panel: &Panel) -> *mut gtk::GtkWidget {
             let link = gtk::gtk_link_button_new_with_label(uri.as_ptr(), c_string(value).as_ptr());
             css(link, c"quiet-button");
             css(link, c"about-link");
-            put(body, link, 152, y, -1, 20);
+            gtk::gtk_widget_set_focus_on_click(link, 0);
+            put(body, link, 148, y, -1, 20);
         }
         put(body, text("Licenses"), 24, 226, 124, 20);
         let link = button("Griffo and open-source libraries");
         css(link, c"about-link");
-        put(body, link, 152, 226, -1, 20);
+        put(body, link, 148, 226, -1, 20);
         let data = std::ptr::from_ref(panel);
         clicked(link, move || {
             (*data).page.set(Page::Licenses);
@@ -112,23 +113,25 @@ pub(super) unsafe fn licenses() -> *mut gtk::GtkWidget {
     unsafe {
         let scroll = gtk::gtk_scrolled_window_new();
         css(scroll, c"thin-scroll");
+        css(scroll, c"licenses");
         gtk::gtk_scrolled_window_set_policy(
             scroll.cast(),
             gtk::GTK_POLICY_NEVER,
             gtk::GTK_POLICY_AUTOMATIC,
         );
+        gtk::gtk_scrolled_window_set_overlay_scrolling(scroll.cast(), 0);
         let list = gtk::gtk_box_new(gtk::GTK_ORIENTATION_VERTICAL, 0);
         gtk::gtk_widget_set_margin_top(list, 8);
         gtk::gtk_widget_set_margin_bottom(list, 8);
         gtk::gtk_widget_set_margin_start(list, 16);
-        gtk::gtk_widget_set_margin_end(list, 16);
+        gtk::gtk_widget_set_margin_end(list, 2);
         gtk::gtk_scrolled_window_set_child(scroll.cast(), list);
         let generated = notice_path().and_then(|dir| {
             fs::read_to_string(dir.join("index.tsv"))
                 .ok()
                 .map(|index| (dir, index))
         });
-        let open = Rc::new(Cell::new(ptr::null_mut::<gtk::GtkWidget>()));
+        let open = Rc::new(Cell::new(None));
         if let Some((dir, index)) = generated {
             for entry in index.lines().filter_map(notice) {
                 let path = dir.join(entry.file);
@@ -164,16 +167,18 @@ unsafe fn add_notice(
     name: &str,
     version: &str,
     license: &str,
-    open: Rc<Cell<*mut gtk::GtkWidget>>,
+    open: Rc<Cell<Option<[*mut gtk::GtkWidget; 2]>>>,
     read: impl Fn() -> Option<String> + 'static,
 ) {
     unsafe {
         let row = gtk::gtk_button_new();
         css(row, c"quiet-button");
         css(row, c"license-row");
+        gtk::gtk_widget_set_focus_on_click(row, 0);
         let layout = gtk::gtk_fixed_new();
         let name = text(name);
         let license = text(license);
+        css(license, c"secondary");
         gtk::gtk_label_set_ellipsize(name.cast(), pango_sys::PANGO_ELLIPSIZE_END);
         gtk::gtk_label_set_ellipsize(license.cast(), pango_sys::PANGO_ELLIPSIZE_END);
         put(layout, name, 8, 4, 284, 20);
@@ -183,36 +188,55 @@ unsafe fn add_notice(
         if !version.is_empty() {
             gtk::gtk_widget_set_tooltip_text(row, c_string(version).as_ptr());
         }
-        let details = gtk::gtk_box_new(gtk::GTK_ORIENTATION_VERTICAL, 12);
-        gtk::gtk_widget_set_visible(details, 0);
-        gtk::gtk_widget_set_margin_top(details, 8);
-        gtk::gtk_widget_set_margin_bottom(details, 12);
-        gtk::gtk_widget_set_margin_start(details, 8);
-        gtk::gtk_widget_set_margin_end(details, 16);
         gtk::gtk_box_append(list.cast(), row);
-        gtk::gtk_box_append(list.cast(), details);
         clicked(row, move || {
-            let previous = open.replace(ptr::null_mut());
-            if !previous.is_null() {
-                gtk::gtk_widget_set_visible(previous, 0);
-            }
-            if previous == details {
-                return;
-            }
-            if gtk::gtk_widget_get_first_child(details).is_null() {
-                let notice =
-                    read().unwrap_or_else(|| "This license notice could not be read.".to_owned());
-                for paragraph in notice.trim().split("\n\n") {
-                    let paragraph = text(paragraph);
-                    gtk::gtk_label_set_wrap(paragraph.cast(), 1);
-                    gtk::gtk_label_set_wrap_mode(paragraph.cast(), pango_sys::PANGO_WRAP_WORD_CHAR);
-                    gtk::gtk_label_set_selectable(paragraph.cast(), 1);
-                    gtk::gtk_box_append(details.cast(), paragraph);
+            if let Some([opened, details]) = open.take() {
+                hold_row(list, row, details);
+                gtk::gtk_box_remove(list.cast(), details);
+                gtk::gtk_widget_remove_css_class(opened, c"open".as_ptr());
+                if opened == row {
+                    return;
                 }
             }
-            open.set(details);
-            gtk::gtk_widget_set_visible(details, 1);
+            let details = gtk::gtk_box_new(gtk::GTK_ORIENTATION_VERTICAL, 12);
+            gtk::gtk_widget_set_margin_top(details, 8);
+            gtk::gtk_widget_set_margin_bottom(details, 12);
+            gtk::gtk_widget_set_margin_start(details, 8);
+            gtk::gtk_widget_set_margin_end(details, 16);
+            let notice =
+                read().unwrap_or_else(|| "This license notice could not be read.".to_owned());
+            for paragraph in notice.trim().split("\n\n") {
+                let paragraph = text(paragraph);
+                gtk::gtk_label_set_wrap(paragraph.cast(), 1);
+                gtk::gtk_label_set_wrap_mode(paragraph.cast(), pango_sys::PANGO_WRAP_WORD_CHAR);
+                gtk::gtk_label_set_selectable(paragraph.cast(), 1);
+                gtk::gtk_box_append(details.cast(), paragraph);
+            }
+            gtk::gtk_box_insert_child_after(list.cast(), details, row);
+            open.set(Some([row, details]));
+            css(row, c"open");
         });
+    }
+}
+
+/// Closing a notice above `row` must not carry the row away from the pointer.
+unsafe fn hold_row(
+    list: *mut gtk::GtkWidget,
+    row: *mut gtk::GtkWidget,
+    details: *mut gtk::GtkWidget,
+) {
+    unsafe {
+        let (mut x, mut y) = (0.0, 0.0);
+        gtk::gtk_widget_translate_coordinates(details, row, 0.0, 0.0, &mut x, &mut y);
+        if y < 0.0 {
+            let scroll = gtk::gtk_widget_get_ancestor(list, gtk::gtk_scrolled_window_get_type());
+            let adjustment = gtk::gtk_scrolled_window_get_vadjustment(scroll.cast());
+            let gone = gtk::gtk_widget_get_height(details)
+                + gtk::gtk_widget_get_margin_top(details)
+                + gtk::gtk_widget_get_margin_bottom(details);
+            let value = gtk::gtk_adjustment_get_value(adjustment) - f64::from(gone);
+            gtk::gtk_adjustment_set_value(adjustment, value.max(0.0));
+        }
     }
 }
 

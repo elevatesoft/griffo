@@ -75,7 +75,9 @@ pub(super) unsafe fn row(panel: &Panel, body: *mut gtk::GtkWidget, kind: Kind, y
         put(body, swatches, 148, y - 2, 228, 24);
         for index in 0..7 {
             let swatch = gtk::gtk_button_new();
+            gtk::gtk_widget_set_focus_on_click(swatch, 0);
             css(swatch, c"quiet-button");
+            css(swatch, c"swatch");
             let title = match (kind, index) {
                 (_, 6) => c"Custom color",
                 (Kind::Accent, 0) => c"Default monochrome",
@@ -103,7 +105,9 @@ pub(super) unsafe fn row(panel: &Panel, body: *mut gtk::GtkWidget, kind: Kind, y
                 Some(drop_swatch),
             );
             gtk::gtk_button_set_child(swatch.cast(), surface);
-            put(swatches, swatch, index as i32 * 32, 0, 24, 24);
+            // The custom color stands 12 apart from the presets.
+            let x = index as i32 * 32 + if index == 6 { 12 } else { 0 };
+            put(swatches, swatch, x, 0, 24, 24);
             clicked(swatch, move || {
                 let panel = &*data;
                 if index < 6 {
@@ -147,7 +151,7 @@ pub(super) unsafe fn row(panel: &Panel, body: *mut gtk::GtkWidget, kind: Kind, y
             )
             .as_ptr(),
         );
-        put(body, entry, 392, y, 76, 22);
+        put(body, entry, 392, y, 76, 23);
         let error = text("Not a hex color");
         css(error, c"secondary");
         css(error, c"hex-error");
@@ -252,7 +256,7 @@ unsafe extern "C" fn draw_swatch(
             circle(8.0);
             cairo::cairo_fill(cr);
         } else {
-            rgb(cr, ink(theme));
+            rgb(cr, by_theme(SECONDARY, theme));
             circle(7.5);
             cairo::cairo_set_line_width(cr, 1.0);
             cairo::cairo_stroke(cr);
@@ -396,6 +400,8 @@ unsafe extern "C" fn drop_field(data: *mut c_void) {
     unsafe { drop(Box::from_raw(data.cast::<Field>())) }
 }
 
+const SECONDARY: (Rgb, Rgb) = (Rgb(107, 107, 107), Rgb(154, 154, 154));
+
 const HUES: [Rgb; 7] = [
     Rgb(255, 0, 0),
     Rgb(255, 255, 0),
@@ -406,14 +412,42 @@ const HUES: [Rgb; 7] = [
     Rgb(255, 0, 0),
 ];
 
+/// The full-strength hue at `x` across the field, blended in Oklab as the design's gradient is.
+fn hue(x: f64) -> Rgb {
+    const LMS: [[f64; 3]; 3] = [
+        [0.4122214708, 0.5363325363, 0.0514459929],
+        [0.2119034982, 0.6806995451, 0.1073969566],
+        [0.0883024619, 0.2817188376, 0.6299787005],
+    ];
+    const RGB: [[f64; 3]; 3] = [
+        [4.0767416621, -3.3077115913, 0.2309699292],
+        [-1.2684380046, 2.6097574011, -0.3413193965],
+        [-0.0041960863, -0.7034186147, 1.7076147010],
+    ];
+    let times = |m: [[f64; 3]; 3], v: [f64; 3]| m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
+    // Every stop is made of zeros and ones, which are the same in linear light.
+    let root = |Rgb(r, g, b)| times(LMS, [r, g, b].map(|v| f64::from(v) / 255.0)).map(f64::cbrt);
+    let place = x.clamp(0.0, 1.0) * 6.0;
+    let start = (place as usize).min(5);
+    let (from, to) = (root(HUES[start]), root(HUES[start + 1]));
+    let blend = |i: usize| (from[i] + (to[i] - from[i]) * (place - start as f64)).powi(3);
+    let [r, g, b] = times(RGB, [blend(0), blend(1), blend(2)]).map(|v| {
+        let v = v.clamp(0.0, 1.0);
+        let v = if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (v * 255.0).round() as u8
+    });
+    Rgb(r, g, b)
+}
+
 fn tone(x: f64, y: f64) -> Rgb {
-    let hue = x.clamp(0.0, 1.0) * 6.0;
-    let start = (hue.floor() as usize).min(5);
-    let color = HUES[start].mix(HUES[start + 1], hue - start as f64);
     if y < 0.5 {
-        color.mix(Rgb(255, 255, 255), 1.0 - y * 2.0)
+        hue(x).mix(Rgb(255, 255, 255), 1.0 - y * 2.0)
     } else {
-        color.mix(Rgb(0, 0, 0), (y - 0.5) * 2.0)
+        hue(x).mix(Rgb(0, 0, 0), (y - 0.5) * 2.0)
     }
 }
 
@@ -428,19 +462,21 @@ unsafe extern "C" fn draw_field(
         let field = &*data.cast::<Field>();
         let w = f64::from(width);
         let h = f64::from(height);
-        let hue = cairo::cairo_pattern_create_linear(0.0, 0.0, w, 0.0);
-        for (index, Rgb(r, g, b)) in HUES.into_iter().enumerate() {
+        let across = cairo::cairo_pattern_create_linear(0.0, 0.0, w, 0.0);
+        for step in 0..=96 {
+            let x = f64::from(step) / 96.0;
+            let Rgb(r, g, b) = hue(x);
             cairo::cairo_pattern_add_color_stop_rgb(
-                hue,
-                index as f64 / 6.0,
+                across,
+                x,
                 f64::from(r) / 255.0,
                 f64::from(g) / 255.0,
                 f64::from(b) / 255.0,
             );
         }
-        cairo::cairo_set_source(cr, hue);
+        cairo::cairo_set_source(cr, across);
         cairo::cairo_paint(cr);
-        cairo::cairo_pattern_destroy(hue);
+        cairo::cairo_pattern_destroy(across);
         let tone = cairo::cairo_pattern_create_linear(0.0, 0.0, 0.0, h);
         cairo::cairo_pattern_add_color_stop_rgba(tone, 0.0, 1.0, 1.0, 1.0, 1.0);
         cairo::cairo_pattern_add_color_stop_rgba(tone, 0.5, 1.0, 1.0, 1.0, 0.0);
@@ -452,42 +488,41 @@ unsafe extern "C" fn draw_field(
         let panel = &*field.panel;
         let value = pick(panel, field.kind).typed(field.kind.presets(), theme(panel));
         let (x, y) = position(value);
-        cairo::cairo_arc(
-            cr,
-            8.0 + x * (w - 16.0),
-            8.0 + y * (h - 16.0),
-            7.0,
-            0.0,
-            std::f64::consts::TAU,
-        );
-        cairo::cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-        cairo::cairo_set_line_width(cr, 2.0);
-        cairo::cairo_stroke_preserve(cr);
-        cairo::cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
-        cairo::cairo_set_line_width(cr, 1.0);
-        cairo::cairo_stroke(cr);
+        for (radius, width, value) in [(7.5, 1.0, 0.0), (6.0, 2.0, 1.0)] {
+            cairo::cairo_arc(cr, x * w, y * h, radius, 0.0, std::f64::consts::TAU);
+            cairo::cairo_set_source_rgb(cr, value, value, value);
+            cairo::cairo_set_line_width(cr, width);
+            cairo::cairo_stroke(cr);
+        }
     }
 }
 
-fn position(Rgb(r, g, b): Rgb) -> (f64, f64) {
-    let (r, g, b) = (
-        f64::from(r) / 255.0,
-        f64::from(g) / 255.0,
-        f64::from(b) / 255.0,
-    );
-    let high = r.max(g).max(b);
-    let low = r.min(g).min(b);
-    let chroma = high - low;
-    let hue = if chroma == 0.0 {
-        0.0
-    } else if r == high {
-        ((g - b) / chroma).rem_euclid(6.0)
-    } else if g == high {
-        (b - r) / chroma + 2.0
-    } else {
-        (r - g) / chroma + 4.0
+/// Where a color sits in the field; grays, which have no hue, sit at its left edge.
+fn position(color: Rgb) -> (f64, f64) {
+    let ends = |Rgb(r, g, b)| (r.max(g).max(b), r.min(g).min(b));
+    let light = |color| f64::from(ends(color).0) + f64::from(ends(color).1);
+    let pure = |color| {
+        let (high, low) = ends(color);
+        [color.0, color.1, color.2].map(|v| f64::from(v - low) / f64::from(high - low))
     };
-    (hue / 6.0, 1.0 - (high + low) / 2.0)
+    let mut place = (0.0, f64::MAX);
+    if ends(color).0 != ends(color).1 {
+        let want = pure(color);
+        for x in (0..=632).map(|step| f64::from(step) / 632.0) {
+            let have = pure(hue(x));
+            let far = (0..3).map(|i| (want[i] - have[i]).powi(2)).sum::<f64>();
+            if far < place.1 {
+                place = (x, far);
+            }
+        }
+    }
+    let (light, middle) = (light(color), light(hue(place.0)));
+    let y = if light > middle {
+        (510.0 - light) / (510.0 - middle)
+    } else {
+        2.0 - light / middle
+    };
+    (place.0, y / 2.0)
 }
 
 unsafe fn drag_to(field: &Field, x: f64, y: f64) {
@@ -537,6 +572,24 @@ unsafe extern "C" fn drag_update(
         let (mut x, mut y) = (0.0, 0.0);
         if gtk::gtk_gesture_drag_get_start_point(gesture, &mut x, &mut y) != 0 {
             drag_to(&*data.cast::<Field>(), x + dx, y + dy);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rgb, hue, position, tone};
+
+    #[test]
+    fn the_field_marks_the_color_under_the_pointer() {
+        assert_eq!(hue(155.0 / 316.0), Rgb(0, 255, 246));
+        for (x, y) in [(0.1, 0.3), (0.4, 0.6), (0.7, 0.5), (0.9, 0.8)] {
+            let color = tone(x, y);
+            let (found, down) = position(color);
+            let Rgb(r, g, b) = tone(found, down);
+            for (near, exact) in [(r, color.0), (g, color.1), (b, color.2)] {
+                assert!(near.abs_diff(exact) <= 4, "{color:?} at {x}, {y}");
+            }
         }
     }
 }
