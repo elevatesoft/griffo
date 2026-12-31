@@ -11,10 +11,13 @@ use std::{
 #[cfg(target_os = "macos")]
 mod apple;
 mod content_bounds;
+#[cfg(any(not(target_os = "macos"), test))]
+mod copy_check;
 #[cfg(target_os = "macos")]
 mod file_save;
+#[cfg(any(not(target_os = "macos"), test))]
+mod portable_outline;
 mod search;
-#[cfg(target_os = "macos")]
 mod write_pdf;
 
 use hayro::{
@@ -48,10 +51,26 @@ pub(crate) struct FixedPdf {
     pdf: Pdf,
     pages: Vec<Page>,
     failed_geometry: Vec<usize>,
-    #[cfg(target_os = "macos")]
     outline: std::sync::OnceLock<Vec<OutlineEntry>>,
     #[cfg(target_os = "macos")]
     source: Option<file_save::Source>,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) struct VerifiedCopy {
+    original: hayro::hayro_syntax::PdfData,
+    copy: Vec<u8>,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl VerifiedCopy {
+    pub fn original(&self) -> &[u8] {
+        self.original.as_ref()
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.copy
+    }
 }
 
 impl FixedPdf {
@@ -157,11 +176,12 @@ impl FixedPdf {
             }
             None => Default::default(),
         };
+        #[cfg(not(target_os = "macos"))]
+        let outline = Default::default();
         Ok(Self {
             pdf,
             pages,
             failed_geometry,
-            #[cfg(target_os = "macos")]
             outline,
             #[cfg(target_os = "macos")]
             source: None,
@@ -180,7 +200,8 @@ impl FixedPdf {
 
     #[cfg(not(target_os = "macos"))]
     pub fn outline(&self) -> &[OutlineEntry] {
-        &[]
+        self.outline
+            .get_or_init(|| portable_outline::read(&self.pdf))
     }
 
     pub fn search_page(&self, index: usize, query: &str) -> Vec<SearchHit> {
@@ -207,6 +228,10 @@ impl FixedPdf {
 
     #[cfg(target_os = "macos")]
     pub fn check_editability(&self) -> Result<(), SaveError> {
+        self.check_editability_inner()
+    }
+
+    fn check_editability_inner(&self) -> Result<(), SaveError> {
         use hayro::hayro_syntax::object::{Array, Dict, FromBytes, Name};
 
         if self.pages.len() == 1 {
@@ -278,8 +303,25 @@ impl FixedPdf {
         source.replace(original, &bytes)
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub fn verified_copy(&self, keep: &[usize]) -> Result<VerifiedCopy, SaveError> {
+        self.check_save(keep)?;
+        Ok(VerifiedCopy {
+            original: self.pdf.data().clone(),
+            copy: self.rewrite_and_validate(keep, copy_check::validate)?,
+        })
+    }
+
     #[cfg(target_os = "macos")]
     fn rewrite(&self, keep: &[usize]) -> Result<Vec<u8>, SaveError> {
+        self.rewrite_and_validate(keep, apple::validate_copy)
+    }
+
+    fn rewrite_and_validate(
+        &self,
+        keep: &[usize],
+        validate_copy: fn(&Self, &Self, &[usize]) -> Result<(), SaveError>,
+    ) -> Result<Vec<u8>, SaveError> {
         let bytes = write_pdf::delete(&self.pdf, keep)?;
         let original = self.pdf.data().as_ref();
         if bytes.len() as u64 > FILE_LIMIT
@@ -292,11 +334,10 @@ impl FixedPdf {
             return Err(SaveError::Damaged);
         }
         self.validate_rasters(&copy, keep)?;
-        apple::validate_copy(self, &copy, keep)?;
+        validate_copy(self, &copy, keep)?;
         Ok(copy.pdf.data().as_ref().to_vec())
     }
 
-    #[cfg(target_os = "macos")]
     fn validate_rasters(&self, copy: &Self, keep: &[usize]) -> Result<(), SaveError> {
         let check = |start: usize, pages: &[usize]| -> Result<(), SaveError> {
             for (new, &old) in (start..).zip(pages) {
@@ -338,7 +379,6 @@ impl FixedPdf {
         })
     }
 
-    #[cfg(target_os = "macos")]
     fn check_save(&self, keep: &[usize]) -> Result<(), SaveError> {
         if keep.is_empty()
             || keep.last().is_some_and(|&page| page >= self.pages.len())
@@ -346,7 +386,7 @@ impl FixedPdf {
         {
             return Err(SaveError::InvalidPages);
         }
-        self.check_editability()?;
+        self.check_editability_inner()?;
         for object in self.pdf.objects() {
             let dict = match &object {
                 Object::Dict(dict) => dict,
