@@ -50,7 +50,6 @@ use windows::{
                 GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
             },
             Input::{
-                GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE,
                 KeyboardAndMouse::{
                     GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT,
                     TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE,
@@ -199,6 +198,7 @@ struct State {
     sidebar: Sidebar,
     document_token: u64,
     find: Option<find::Bar>,
+    menu: Option<menu::Menu>,
     search_token: u64,
     selection: Option<selection::Selection>,
     drag_origin: Option<POINT>,
@@ -236,6 +236,7 @@ impl State {
             sidebar: Sidebar::default(),
             document_token: 0,
             find: None,
+            menu: None,
             search_token: 0,
             selection: None,
             drag_origin: None,
@@ -308,6 +309,7 @@ impl State {
         self.document_token = self.document_token.wrapping_add(1);
         self.sidebar = Sidebar::default();
         self.find = None;
+        self.menu = None;
         self.selection = None;
         self.drag_origin = None;
         self.margin_live = false;
@@ -507,6 +509,17 @@ impl State {
         }
     }
 
+    fn title_left(&self, grid: Grid) -> f32 {
+        paint::title_left(self.center(), self.sidebar.width(grid))
+    }
+
+    fn in_find(&self, grid: Grid, point: POINT) -> bool {
+        let (left, right) = find::field(grid, self.sidebar.width(grid));
+        self.find.is_some()
+            && (6.0..26.0).contains(&grid.dip(point.y))
+            && (left..right).contains(&grid.dip(point.x))
+    }
+
     fn title_hit(&self, grid: Grid, at: POINT) -> bool {
         if self.owner.is_some()
             || self.find.is_some()
@@ -515,7 +528,7 @@ impl State {
             return false;
         }
         let x = grid.dip(at.x);
-        let left = self.center() + 28.0;
+        let left = self.title_left(grid);
         if x < left {
             return false;
         }
@@ -659,6 +672,7 @@ impl State {
             scroll: self.scroll,
             sidebar: &self.sidebar,
             find: self.find.as_ref(),
+            menu: self.menu.as_ref(),
             selection: self.selection.as_ref(),
             colors: self.values.colors,
         };
@@ -709,6 +723,7 @@ impl State {
             scroll: self.scroll,
             sidebar: &self.sidebar,
             find: self.find.as_ref(),
+            menu: self.menu.as_ref(),
             selection: self.selection.as_ref(),
             colors: self.values.colors,
         };
@@ -1293,6 +1308,9 @@ fn dispatch(
     {
         return Some(result);
     }
+    if let Some(result) = menu::input(hwnd, msg, wp, lp, state) {
+        return Some(result);
+    }
     if msg == WM_KEYDOWN
         && let Ok(mut state) = state.try_borrow_mut()
         && state.owner.is_none()
@@ -1348,9 +1366,10 @@ fn dispatch(
                 };
                 return Some(LRESULT(code as isize));
             }
-            if state.try_borrow().is_ok_and(|state| {
-                state.find.is_some() && in_find(grid, point) || state.title_hit(grid, point)
-            }) {
+            if state
+                .try_borrow()
+                .is_ok_and(|state| state.in_find(grid, point) || state.title_hit(grid, point))
+            {
                 return Some(LRESULT(HTCLIENT as isize));
             }
             let center = state.try_borrow().map_or(28.0, |state| state.center());
@@ -1509,10 +1528,11 @@ fn dispatch(
                         let _ = ReleaseCapture();
                     }
                     invalidate(hwnd);
-                } else if in_find(grid, point) && state.find.is_some() {
+                } else if state.in_find(grid, point) {
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
                     let bar = state.find.as_ref().unwrap();
-                    let caret = state.painter.find_caret(bar, grid, grid.dip(point.x));
+                    let field = find::field(grid, state.sidebar.width(grid));
+                    let caret = state.painter.find_caret(bar, field, grid.dip(point.x));
                     let bar = state.find.as_mut().unwrap();
                     bar.focused = true;
                     bar.set_caret(caret, shift);
@@ -1546,7 +1566,7 @@ fn dispatch(
                 open_document(hwnd, state);
             }
             if popup {
-                menu::show(hwnd, state, None);
+                menu::show(hwnd, state, None, false);
             }
             if let Some((action, path)) = failure_action {
                 action.run(hwnd, &path);
@@ -1564,7 +1584,7 @@ fn dispatch(
         WM_CONTEXTMENU if state.try_borrow().is_ok_and(|state| state.owner.is_none()) => {
             let screen = coords(lp);
             if screen.x == -1 && screen.y == -1 {
-                menu::show(hwnd, state, None);
+                menu::show(hwnd, state, None, true);
             } else {
                 let mut client = screen;
                 let grid = Grid::read(hwnd);
@@ -1572,7 +1592,7 @@ fn dispatch(
                     && (0..grid.width).contains(&client.x)
                     && (grid.px(32.0)..grid.height).contains(&client.y)
                 {
-                    menu::show(hwnd, state, Some(screen));
+                    menu::show(hwnd, state, Some(client), false);
                 } else {
                     return None;
                 }
@@ -1583,7 +1603,7 @@ fn dispatch(
                 && lp.0 == 0
                 && state.try_borrow().is_ok_and(|state| state.owner.is_none()) =>
         {
-            menu::show(hwnd, state, None);
+            menu::show(hwnd, state, None, true);
         }
         WM_KEYDOWN if (wp.0 == b'O' as usize && ctrl()) || wp.0 == VK_RETURN.0 as usize => {
             open_document(hwnd, state);
@@ -1736,12 +1756,7 @@ fn dispatch(
                 unsafe {
                     let _ = ScreenToClient(hwnd, &mut point);
                 }
-                let mut source = INPUT_MESSAGE_SOURCE::default();
-                if wp.0 & 0x0008 != 0
-                    && unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok()
-                    && source.deviceType == IMDT_TOUCHPAD
-                    && matches!(state.sheet, Sheet::Pdf(_))
-                {
+                if wp.0 & 0x0008 != 0 && matches!(state.sheet, Sheet::Pdf(_)) {
                     state.zoom(
                         hwnd,
                         Some(1.25_f64.powf(f64::from(delta) / 120.0)),
@@ -1810,11 +1825,6 @@ fn dispatch(
         _ => return None,
     }
     Some(LRESULT(0))
-}
-
-fn in_find(grid: Grid, point: POINT) -> bool {
-    (6.0..26.0).contains(&grid.dip(point.y))
-        && (find::LEFT..find::Bar::field_right(grid.dip(grid.width))).contains(&grid.dip(point.x))
 }
 
 fn hit_test(hwnd: HWND, grid: Grid, point: POINT, center: f32) -> i32 {
