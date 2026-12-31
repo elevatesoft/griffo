@@ -2,6 +2,10 @@
 
 Changes in each public release of Griffo.
 
+## 1.0.1 - 2026-12-30
+
+- Fixed a thin strip at the window edge that could switch themes before the reveal reached it.
+
 ## [1.0.0] - 2026-12-30
 
 The first release, for Macs with Apple silicon and macOS 14 or later.

@@ -9,7 +9,7 @@ use objc2::{
 use objc2_app_kit::{NSBezierPath, NSBitmapImageRep, NSView, NSWindingRule};
 use objc2_foundation::{NSPoint, ns_string};
 
-use super::layout::rect;
+use super::layout::{pixel_bounds, rect};
 
 pub(super) const REVEAL: f64 = 0.6;
 
@@ -43,7 +43,7 @@ define_class!(
 
 impl Outgoing {
     pub fn cover(mtm: MainThreadMarker, root: &NSView) -> Option<Retained<Self>> {
-        let bounds = root.bounds();
+        let bounds = pixel_bounds(root);
         let picture: Retained<NSBitmapImageRep> =
             root.bitmapImageRepForCachingDisplayInRect(bounds)?;
         root.cacheDisplayInRect_toBitmapImageRep(bounds, &picture);
@@ -65,7 +65,6 @@ impl Outgoing {
             return;
         };
         let size = self.bounds().size;
-        let centre = NSPoint::new(centre.x, size.height - centre.y);
         let radius = centre
             .x
             .max(size.width - centre.x)
