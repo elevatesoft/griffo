@@ -25,6 +25,12 @@ const FIND: usize = 5;
 pub(super) const ZOOM: usize = 6;
 const SETTINGS: usize = 7;
 
+pub(super) const ZOOMS: [(&str, Option<f64>, f32, f32); 3] = [
+    ("Zoom out", Some(0.8), 128.0, 160.0),
+    ("Reset zoom", None, 162.0, 218.0),
+    ("Zoom in", Some(1.25), 220.0, 252.0),
+];
+
 pub(super) const ROWS: [(&str, &str, f32); 8] = [
     ("Open…", "Ctrl+O", 5.0),
     ("Save", "Ctrl+S", 37.0),
@@ -145,13 +151,13 @@ pub(super) fn input(
             if let Some((x, y)) = inside(coords(lp)) {
                 if let Some(row) = row_at(x, y).filter(|&row| enabled(row, &state.sheet)) {
                     if row == ZOOM {
-                        let factor = match x - INSET {
-                            128.0..160.0 => Some(0.8),
-                            162.0..218.0 => None,
-                            220.0..252.0 => Some(1.25),
-                            _ => return Some(LRESULT(0)),
-                        };
-                        state.zoom(hwnd, factor, None);
+                        let x = x - INSET;
+                        if let Some((_, factor, ..)) = ZOOMS
+                            .iter()
+                            .find(|(_, _, left, right)| (*left..*right).contains(&x))
+                        {
+                            state.zoom(hwnd, *factor, None);
+                        }
                     } else {
                         command = Some(row);
                     }

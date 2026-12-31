@@ -1,7 +1,11 @@
+mod access;
 mod clipboard;
+mod contrast;
 mod find;
 mod flow;
+mod ime;
 mod menu;
+mod motion;
 mod opening;
 mod paint;
 mod pdf;
@@ -77,6 +81,7 @@ use crate::{
         worker::{self, Background, Opened, Queue, Request, Response},
     },
 };
+use contrast::Contrast;
 use paint::Painter;
 use pdf::Pdf;
 use settings::Panel;
@@ -86,6 +91,7 @@ const CLASS: PCWSTR = w!("GriffoReader");
 const ANIMATION_TIMER: usize = 1;
 const TITLE_TIMER: usize = 2;
 const MARGIN_TIMER: usize = 3;
+const CHROME_TIMER: usize = 4;
 const PREFERENCES_CHANGED: u32 = WM_APP + 1;
 const READER_READY: u32 = WM_APP + 2;
 const DURATION: Duration = Duration::from_millis(600);
@@ -211,6 +217,7 @@ struct State {
     path: Option<PathBuf>,
     unlock: Option<OpenError>,
     theme: Theme,
+    contrast: Option<Contrast>,
     follow_system: bool,
     reduce_motion: bool,
     owner: Option<HWND>,
@@ -226,6 +233,11 @@ struct State {
     scroll: f32,
     scroll_max: f32,
     pinch: Option<u64>,
+    sidebar_slide: motion::Slide,
+    chrome_tick: Option<Instant>,
+    title_alpha: f64,
+    caption_alpha: [f64; 3],
+    access: access::Access,
 }
 
 impl State {
@@ -253,6 +265,7 @@ impl State {
             } else {
                 Theme::Light
             },
+            contrast: Contrast::read(),
             follow_system: true,
             reduce_motion: false,
             owner: None,
@@ -268,7 +281,16 @@ impl State {
             scroll: 0.0,
             scroll_max: 0.0,
             pinch: None,
+            sidebar_slide: motion::Slide::default(),
+            chrome_tick: None,
+            title_alpha: 0.0,
+            caption_alpha: [0.0; 3],
+            access: access::Access::default(),
         })
+    }
+
+    fn shown(&self) -> Theme {
+        self.contrast.map_or(self.theme, |colors| colors.theme())
     }
 
     fn center(&self) -> f32 {
@@ -308,6 +330,9 @@ impl State {
         reader.queue.outline_wanted = false;
         self.document_token = self.document_token.wrapping_add(1);
         self.sidebar = Sidebar::default();
+        self.access.focus = 0;
+        self.sidebar_slide = motion::Slide::default();
+        self.chrome_tick = None;
         self.find = None;
         self.menu = None;
         self.selection = None;
@@ -324,6 +349,7 @@ impl State {
         unsafe {
             let _ = KillTimer(Some(hwnd), ANIMATION_TIMER);
             let _ = KillTimer(Some(hwnd), MARGIN_TIMER);
+            let _ = KillTimer(Some(hwnd), CHROME_TIMER);
         }
         self.painter.reset_document();
         self.scroll = 0.0;
@@ -333,6 +359,7 @@ impl State {
     }
 
     fn schedule_reader(&mut self, grid: Grid) {
+        let theme = self.shown();
         let Some(reader) = &mut self.reader else {
             return;
         };
@@ -363,16 +390,16 @@ impl State {
                                     .map(|page| Request::MeasureMargins(self.document_token, page))
                             }
                         }
-                        Background::Canvas => pdf
-                            .next(body_grid, self.scroll, self.theme)
-                            .map(Request::Render),
+                        Background::Canvas => {
+                            pdf.next(body_grid, self.scroll, theme).map(Request::Render)
+                        }
                         Background::Thumbnail => self
                             .sidebar
                             .next_thumbnail(
                                 grid,
                                 pdf.layout.len(),
                                 |slot| pdf.layout.page(slot),
-                                self.theme,
+                                theme,
                             )
                             .map(Request::Render),
                         Background::Find => {
@@ -543,6 +570,9 @@ impl State {
     }
 
     fn toggle(&mut self, hwnd: HWND) {
+        if self.contrast.is_some() {
+            return;
+        }
         if self.toggle_waiting {
             self.toggle_waiting = false;
         } else if self.reveal.is_none() && !self.alternate_ready(Grid::read(hwnd)) {
@@ -632,6 +662,9 @@ impl State {
         }
         self.change_margins(hwnd, values.margins);
         self.values = values;
+        if self.reduce_motion && self.chrome_tick.is_some() {
+            self.advance_chrome(hwnd, f64::INFINITY);
+        }
         invalidate(hwnd);
     }
 
@@ -639,6 +672,7 @@ impl State {
         if grid.width <= 0 || grid.height <= 0 {
             return;
         }
+        self.start_chrome_motion(hwnd);
         self.relayout(grid);
         let _ = self
             .painter
@@ -666,7 +700,6 @@ impl State {
             active: self.active,
             hover: self.hover,
             pressed: self.pressed,
-            show_title: self.show_title,
             open_hover: self.open_hover,
             maximized,
             scroll: self.scroll,
@@ -675,9 +708,13 @@ impl State {
             menu: self.menu.as_ref(),
             selection: self.selection.as_ref(),
             colors: self.values.colors,
+            contrast: self.contrast,
+            keyboard_focus: access::focus_rect(hwnd, self, grid),
+            title_alpha: self.title_alpha,
+            caption_alpha: Some(self.caption_alpha),
         };
         let eased = ease(phase);
-        match self.painter.paint(hwnd, grid, scene, self.theme, eased) {
+        match self.painter.paint(hwnd, grid, scene, self.shown(), eased) {
             Ok(max) => {
                 self.scroll_max = max;
                 self.scroll = self.scroll.min(max);
@@ -693,9 +730,9 @@ impl State {
             if phase >= 1.0 {
                 self.theme = opposite(self.theme);
             }
-            if self.border != Some(self.theme) {
-                set_border(hwnd, self.theme);
-                self.border = Some(self.theme);
+            if self.border != Some(self.shown()) {
+                set_border(hwnd, self.shown(), self.contrast);
+                self.border = Some(self.shown());
             }
             if self.reveal.take().is_some() {
                 unsafe {
@@ -717,7 +754,6 @@ impl State {
             active: self.active,
             hover: self.hover,
             pressed: self.pressed,
-            show_title: self.show_title,
             open_hover: self.open_hover,
             maximized,
             scroll: self.scroll,
@@ -726,17 +762,23 @@ impl State {
             menu: self.menu.as_ref(),
             selection: self.selection.as_ref(),
             colors: self.values.colors,
+            contrast: self.contrast,
+            keyboard_focus: None,
+            title_alpha: f64::from(u8::from(self.show_title || self.menu.is_some())),
+            caption_alpha: None,
         };
         let phase = self
             .reveal
             .as_ref()
             .map_or(0.0, |reveal| reveal.phase(Instant::now()));
-        self.painter.print(dc, grid, scene, self.theme, ease(phase))
+        self.painter
+            .print(dc, grid, scene, self.shown(), ease(phase))
     }
 
     fn scroll_by(&mut self, hwnd: HWND, amount: f32) {
         self.scroll = (self.scroll + amount).clamp(0.0, self.scroll_max);
         self.show_title = true;
+        self.start_chrome_motion(hwnd);
         unsafe {
             SetTimer(Some(hwnd), TITLE_TIMER, 1500, None);
         }
@@ -850,10 +892,8 @@ impl State {
             return;
         }
         let grid = Grid::read(hwnd);
-        let width = grid.dip(grid.width);
-        let had = self.sidebar.width(grid);
         let pdf = self.pdf_count() > 0;
-        let tab = if self.sidebar.tab.is_some() {
+        let tab = if self.sidebar_slide.open() {
             None
         } else if pdf {
             if !self.sidebar.outline_known()
@@ -865,22 +905,87 @@ impl State {
         } else {
             Some(Tab::Contents)
         };
-        self.sidebar.set_tab(tab);
-        if !unsafe { IsZoomed(hwnd).as_bool() } {
-            let new_width = if tab.is_some() {
-                width + 240.0
-            } else {
-                width - had
-            };
-            resize_window(hwnd, grid, new_width, grid.dip(grid.height));
+        if self.sidebar.tab.is_none() {
+            self.sidebar.moving_width = Some(0.0);
+            self.sidebar.set_tab(tab);
+        } else if tab.is_none() {
+            self.sidebar.set_hover(None);
+            self.sidebar.focused = false;
         }
+        self.sidebar_slide.aim(hwnd, grid, tab.is_some());
+        self.start_chrome_motion(hwnd);
         if tab == Some(Tab::Pages) {
             self.sidebar.show_page(Grid::read(hwnd), self.pdf_count());
         }
         invalidate(hwnd);
     }
 
+    fn start_chrome_motion(&mut self, hwnd: HWND) {
+        if self.chrome_tick.is_some()
+            || !(self.sidebar_slide.moving()
+                || self.sidebar.hover_moving()
+                || self.title_alpha != self.title_goal()
+                || self.caption_alpha != self.caption_goals())
+        {
+            return;
+        }
+        if self.reduce_motion
+            || !animations_enabled()
+            || unsafe { SetTimer(Some(hwnd), CHROME_TIMER, 10, None) } == 0
+        {
+            self.advance_chrome(hwnd, f64::INFINITY);
+        } else {
+            self.chrome_tick = Some(Instant::now());
+        }
+    }
+
+    fn title_goal(&self) -> f64 {
+        f64::from(u8::from(
+            self.show_title || self.menu.is_some() || self.access.focus == access::FILE,
+        ))
+    }
+
+    fn caption_goals(&self) -> [f64; 3] {
+        [HTCLOSE, HTMAXBUTTON, HTMINBUTTON]
+            .map(|code| f64::from(u8::from(self.active && self.hover == Some(code as i32))))
+    }
+
+    fn advance_chrome(&mut self, hwnd: HWND, seconds: f64) {
+        let (width, sliding) = self.sidebar_slide.step(hwnd, Grid::read(hwnd), seconds);
+        self.sidebar.moving_width = sliding.then_some(width);
+        if !sliding && !self.sidebar_slide.open() && self.sidebar.tab.is_some() {
+            self.sidebar.set_tab(None);
+        }
+        let fading = self.sidebar.advance_hover(seconds);
+        let fade = seconds / 0.1;
+        use crate::reader::motion::toward;
+        let title_goal = self.title_goal();
+        self.title_alpha = toward(self.title_alpha, title_goal, fade);
+        let caption_goals = self.caption_goals();
+        for (alpha, goal) in self.caption_alpha.iter_mut().zip(caption_goals) {
+            *alpha = toward(
+                *alpha,
+                goal,
+                if self.pressed { f64::INFINITY } else { fade },
+            );
+        }
+        if !sliding
+            && !fading
+            && self.caption_alpha == caption_goals
+            && self.title_alpha == title_goal
+        {
+            self.chrome_tick = None;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), CHROME_TIMER);
+            }
+        }
+        invalidate(hwnd);
+    }
+
     fn sidebar_hit(&self, grid: Grid, point: POINT) -> Option<SideHit> {
+        if !self.sidebar_slide.open() {
+            return None;
+        }
         let count = self.pdf_count();
         self.sidebar.hit(
             grid,
@@ -1195,8 +1300,8 @@ fn run_window() -> Result<()> {
         }
         let (width, height) = state.borrow().initial_size();
         resize_window(hwnd, grid, width, height);
-        let theme = state.borrow().theme;
-        set_border(hwnd, theme);
+        let (theme, contrast) = (state.borrow().shown(), state.borrow().contrast);
+        set_border(hwnd, theme, contrast);
         state.borrow_mut().border = Some(theme);
         let _ = ShowWindow(hwnd, SW_SHOW);
         invalidate(hwnd);
@@ -1284,13 +1389,38 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let create = &*(lp.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
         } else if msg == WM_NCDESTROY {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
+            if let Some(state) = ptr.as_ref()
+                && let Ok(state) = state.try_borrow()
+            {
+                state.access.close();
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
-        if let Some(state) = ptr.as_ref()
-            && let Some(result) = dispatch(hwnd, msg, wp, lp, state)
-        {
-            return result;
+        if let Some(state) = ptr.as_ref() {
+            let result = dispatch(hwnd, msg, wp, lp, state);
+            if matches!(
+                msg,
+                WM_SIZE
+                    | WM_MOVE
+                    | WM_ACTIVATE
+                    | WM_SETFOCUS
+                    | WM_KILLFOCUS
+                    | WM_KEYDOWN
+                    | WM_LBUTTONUP
+                    | WM_MOUSEWHEEL
+                    | WM_PAINT
+                    | READER_READY
+                    | WM_TIMER
+                    | access::FOCUS
+                    | access::INVOKE
+            ) {
+                access::refresh(hwnd, state);
+            }
+            if let Some(result) = result {
+                return result;
+            }
         }
         DefWindowProcW(hwnd, msg, wp, lp)
     }
@@ -1303,6 +1433,19 @@ fn dispatch(
     lp: LPARAM,
     state: &RefCell<State>,
 ) -> Option<LRESULT> {
+    if msg == WM_GETOBJECT {
+        return access::answer(hwnd, wp, lp, state);
+    }
+    if msg == access::FOCUS {
+        if let Ok(mut state) = state.try_borrow_mut() {
+            focus_control(hwnd, &mut state, wp.0 as i32);
+        }
+        return Some(LRESULT(0));
+    }
+    if msg == access::INVOKE {
+        invoke_control(hwnd, state, wp.0 as i32);
+        return Some(LRESULT(0));
+    }
     if state.try_borrow().is_ok_and(|state| state.owner.is_some())
         && let Some(result) = settings::input(hwnd, msg, wp, lp, state)
     {
@@ -1312,6 +1455,38 @@ fn dispatch(
         return Some(result);
     }
     if msg == WM_KEYDOWN
+        && wp.0 == VK_TAB.0 as usize
+        && let Ok(mut state) = state.try_borrow_mut()
+        && state.owner.is_none()
+    {
+        let backwards = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+        let target = access::tab(hwnd, &state, backwards);
+        focus_control(hwnd, &mut state, target);
+        return Some(LRESULT(0));
+    }
+    if msg == WM_KEYDOWN
+        && matches!(wp.0 as u16, key if key == VK_RETURN.0 || key == VK_SPACE.0)
+        && let Ok(state_ref) = state.try_borrow()
+        && (matches!(
+            state_ref.access.focus,
+            access::FILE
+                | access::SIDEBAR
+                | access::THEME
+                | access::OPEN
+                | access::EXPLAIN
+                | access::MINIMIZE
+                | access::MAXIMIZE
+                | access::CLOSE
+                | access::PAGES
+                | access::CONTENTS
+        ) || access::sidebar_hit(state_ref.access.focus, &state_ref).is_some())
+    {
+        let id = state_ref.access.focus;
+        drop(state_ref);
+        invoke_control(hwnd, state, id);
+        return Some(LRESULT(0));
+    }
+    if msg == WM_KEYDOWN
         && let Ok(mut state) = state.try_borrow_mut()
         && state.owner.is_none()
         && state.find_key(hwnd, wp.0 as u16)
@@ -1319,6 +1494,47 @@ fn dispatch(
         return Some(LRESULT(0));
     }
     match msg {
+        WM_IME_SETCONTEXT
+            if state
+                .try_borrow()
+                .is_ok_and(|state| state.find.as_ref().is_some_and(|bar| bar.focused)) =>
+        unsafe {
+            return Some(DefWindowProcW(
+                hwnd,
+                msg,
+                wp,
+                LPARAM(lp.0 & !(0x80000000u32 as isize)),
+            ));
+        },
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return None;
+            };
+            let grid = Grid::read(hwnd);
+            let Some(bar) = state.find.as_ref().filter(|bar| bar.focused) else {
+                return None;
+            };
+            let field = find::field(grid, state.sidebar.width(grid));
+            let x = grid.px(state.painter.find_ime_x(bar, field));
+            let bar = state.find.as_mut().unwrap();
+            if msg == WM_IME_COMPOSITION {
+                if ime::update(hwnd, lp, bar) {
+                    state.search(hwnd);
+                }
+            } else {
+                bar.composing.clear();
+            }
+            if msg != WM_IME_ENDCOMPOSITION {
+                ime::position(
+                    hwnd,
+                    POINT {
+                        x,
+                        y: grid.px(30.0),
+                    },
+                );
+            }
+            invalidate(hwnd);
+        }
         WM_KEYDOWN if wp.0 == b'C' as usize && ctrl() => {
             if let Ok(state) = state.try_borrow()
                 && let Some(selection) = &state.selection
@@ -1399,12 +1615,14 @@ fn dispatch(
                     }
                 }
                 state.open_hover = msg == WM_MOUSEMOVE && state.open_link(grid, coords(lp));
-                state.sidebar.hover = if msg == WM_MOUSEMOVE {
+                let side_hover = if msg == WM_MOUSEMOVE {
                     state.drag_document(hwnd, grid, coords(lp));
                     state.sidebar_hit(grid, coords(lp))
                 } else {
                     None
                 };
+                state.sidebar.set_hover(side_hover);
+                state.start_chrome_motion(hwnd);
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: if hover.is_some() {
@@ -1427,7 +1645,8 @@ fn dispatch(
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.hover = None;
                 state.open_hover = false;
-                state.sidebar.hover = None;
+                state.sidebar.set_hover(None);
+                state.start_chrome_motion(hwnd);
                 if let Sheet::Panel(panel) = &mut state.sheet {
                     panel.hover = None;
                     panel.pressed = None;
@@ -1457,15 +1676,23 @@ fn dispatch(
             }
             return None;
         }
-        WM_SETTINGCHANGE => {
-            if let Ok(mut state) = state.try_borrow_mut()
-                && state.follow_system
-            {
-                state.theme = if system_dark() {
-                    Theme::Dark
-                } else {
-                    Theme::Light
-                };
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            if let Ok(mut state) = state.try_borrow_mut() {
+                if state.follow_system {
+                    state.theme = if system_dark() {
+                        Theme::Dark
+                    } else {
+                        Theme::Light
+                    };
+                }
+                let contrast = Contrast::read();
+                if state.contrast != contrast {
+                    state.contrast = contrast;
+                    state.reveal = None;
+                    state.toggle_waiting = false;
+                    state.border = None;
+                    state.painter.reset_target();
+                }
                 invalidate(hwnd);
             }
             return None;
@@ -1518,6 +1745,7 @@ fn dispatch(
             let mut popup = false;
             let mut failure_action = None;
             if let Ok(mut state) = state.try_borrow_mut() {
+                state.access.focus = 0;
                 if state.drag_origin.is_some() {
                     state.drag_document(hwnd, grid, point);
                     state.drag_origin = None;
@@ -1530,6 +1758,7 @@ fn dispatch(
                     invalidate(hwnd);
                 } else if state.in_find(grid, point) {
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                    state.find.as_mut().unwrap().composing.clear();
                     let bar = state.find.as_ref().unwrap();
                     let field = find::field(grid, state.sidebar.width(grid));
                     let caret = state.painter.find_caret(bar, field, grid.dip(point.x));
@@ -1549,6 +1778,7 @@ fn dispatch(
                     state.sidebar.focused = false;
                     if let Some(bar) = &mut state.find {
                         bar.focused = false;
+                        bar.composing.clear();
                         invalidate(hwnd);
                     }
                     if state.open_link(grid, point) {
@@ -1796,6 +2026,14 @@ fn dispatch(
             }
             invalidate(hwnd);
         }
+        WM_TIMER if wp.0 == CHROME_TIMER => {
+            if unsafe { IsIconic(hwnd).as_bool() }
+                && let Ok(mut state) = state.try_borrow_mut()
+            {
+                state.advance_chrome(hwnd, f64::INFINITY);
+            }
+            invalidate(hwnd);
+        }
         WM_TIMER if matches!(wp.0, ANIMATION_TIMER | TITLE_TIMER) => {
             if wp.0 == TITLE_TIMER {
                 unsafe {
@@ -1803,18 +2041,37 @@ fn dispatch(
                 }
                 if let Ok(mut state) = state.try_borrow_mut() {
                     state.show_title = false;
+                    state.start_chrome_motion(hwnd);
                 }
             }
             invalidate(hwnd);
         }
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_PAINT => unsafe {
+            if let Ok(mut state) = state.try_borrow_mut()
+                && let Some(then) = state.chrome_tick
+            {
+                let now = Instant::now();
+                state.chrome_tick = Some(now);
+                let seconds = if animations_enabled() {
+                    now.duration_since(then).as_secs_f64().min(0.05)
+                } else {
+                    f64::INFINITY
+                };
+                state.advance_chrome(hwnd, seconds);
+            }
             let mut paint = PAINTSTRUCT::default();
             BeginPaint(hwnd, &mut paint);
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.paint(hwnd, Grid::read(hwnd), IsZoomed(hwnd).as_bool());
             }
             let _ = EndPaint(hwnd, &paint);
+            if state
+                .try_borrow()
+                .is_ok_and(|state| state.chrome_tick.is_some() || state.reveal.is_some())
+            {
+                invalidate(hwnd);
+            }
         },
         WM_DESTROY if state.try_borrow().is_ok_and(|state| state.owner.is_none()) => {
             if let Ok(mut state) = state.try_borrow_mut() {
@@ -1825,6 +2082,105 @@ fn dispatch(
         _ => return None,
     }
     Some(LRESULT(0))
+}
+
+fn focus_control(hwnd: HWND, state: &mut State, id: i32) {
+    if let Some(menu) = &mut state.menu {
+        let row = (id - access::MENU_BASE) as usize;
+        if row < menu::ROWS.len() && menu::enabled(row, &state.sheet) {
+            menu.selected = Some(row);
+            invalidate(hwnd);
+        }
+        return;
+    }
+    let panel_control = access::panel_control(hwnd, state, id);
+    if let Sheet::Panel(panel) = &mut state.sheet
+        && let Some(control) = panel_control
+    {
+        panel.focus = Some(control);
+        invalidate(hwnd);
+        return;
+    }
+    state.access.focus = id;
+    if let Some(find) = &mut state.find {
+        find.focused = id == access::FIND;
+        if !find.focused {
+            find.composing.clear();
+        }
+    }
+    state.sidebar.focused = access::sidebar_hit(id, state).is_some();
+    if id == access::FILE {
+        state.show_title = true;
+    }
+    state.start_chrome_motion(hwnd);
+    invalidate(hwnd);
+}
+
+fn invoke_control(hwnd: HWND, state: &RefCell<State>, id: i32) {
+    let menu_open = {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return;
+        };
+        let zoom = menu::ZOOMS.get((id - access::ZOOM_BASE) as usize);
+        if let (true, Some((_, factor, ..))) = (state.menu.is_some(), zoom) {
+            state.zoom(hwnd, *factor, None);
+            return;
+        }
+        invalidate(hwnd);
+        state.menu.take().is_some()
+    };
+    let row = (id - access::MENU_BASE) as usize;
+    if row < menu::ROWS.len() {
+        if menu_open {
+            menu::run(hwnd, state, row);
+        }
+        return;
+    }
+    match id {
+        access::FILE => menu::show(hwnd, state, None, true),
+        access::OPEN => open_document(hwnd, state),
+        access::MINIMIZE | access::MAXIMIZE | access::CLOSE => unsafe {
+            let command = match id {
+                access::MINIMIZE => SC_MINIMIZE,
+                access::MAXIMIZE if IsZoomed(hwnd).as_bool() => SC_RESTORE,
+                access::MAXIMIZE => SC_MAXIMIZE,
+                _ => SC_CLOSE,
+            };
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_SYSCOMMAND,
+                WPARAM(command as usize),
+                LPARAM(0),
+            );
+        },
+        _ => {
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return;
+            };
+            if let Some(control) = access::panel_control(hwnd, &state, id) {
+                settings::invoke(hwnd, &mut state, control);
+                return;
+            }
+            if let Some(hit) = access::sidebar_hit(id, &state) {
+                state.follow_sidebar(hwnd, hit);
+                return;
+            }
+            match id {
+                access::SIDEBAR => state.toggle_sidebar(hwnd),
+                access::THEME => state.toggle(hwnd),
+                access::EXPLAIN => {
+                    let action = match &state.sheet {
+                        Sheet::Unreadable(failure) => failure.action.clone(),
+                        _ => None,
+                    };
+                    let path = state.path.clone();
+                    drop(state);
+                    access::reveal(hwnd, path, action);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn hit_test(hwnd: HWND, grid: Grid, point: POINT, center: f32) -> i32 {
@@ -1975,9 +2331,12 @@ fn system_dark() -> bool {
     paint::system_dark()
 }
 
-fn set_border(hwnd: HWND, theme: Theme) {
+fn set_border(hwnd: HWND, theme: Theme, contrast: Option<Contrast>) {
     let value = if theme == Theme::Dark { 0x47 } else { 0xD0 };
-    let color = COLORREF(value * 0x010101);
+    let color = COLORREF(contrast.map_or(value * 0x010101, |colors| {
+        let highlight = colors.highlight;
+        u32::from_le_bytes([highlight.0, highlight.1, highlight.2, 0])
+    }));
     let dark = BOOL(i32::from(theme == Theme::Dark));
     unsafe {
         let _ = DwmSetWindowAttribute(
