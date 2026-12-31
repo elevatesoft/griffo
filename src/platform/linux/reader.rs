@@ -79,6 +79,13 @@ impl Reader {
             gtk::gtk_box_append(content.cast(), empty);
             let error = errors::ErrorView::new(empty, open, viewport);
             let canvas = gtk::gtk_drawing_area_new();
+            // GTK drops the name of a drawing area that keeps its generic role.
+            gobject_sys::g_object_set(
+                canvas.cast(),
+                c"accessible-role".as_ptr(),
+                gtk::GTK_ACCESSIBLE_ROLE_GROUP,
+                ptr::null::<std::ffi::c_char>(),
+            );
             gtk::gtk_widget_set_hexpand(canvas, 1);
             gtk::gtk_widget_set_vexpand(canvas, 1);
             gtk::gtk_widget_set_focusable(canvas, 1);

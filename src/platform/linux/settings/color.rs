@@ -128,6 +128,7 @@ pub(super) unsafe fn row(panel: &Panel, body: *mut gtk::GtkWidget, kind: Kind, y
                 panel.render();
             });
         }
+        sync_swatches(swatches, panel, kind);
 
         let entry = gtk::gtk_entry_new();
         css(entry, c"font-field");
@@ -235,10 +236,7 @@ unsafe extern "C" fn draw_swatch(
         let panel = &*swatch.panel;
         let theme = theme(panel);
         let pick = pick(panel, swatch.kind);
-        let selected = match pick.choice {
-            Choice::Preset(index) => index == swatch.index,
-            Choice::Custom => swatch.index == 6,
-        };
+        let selected = chosen(&pick) == swatch.index;
         let color = if swatch.index < 6 {
             Some(by_theme(swatch.kind.presets()[swatch.index], theme))
         } else {
@@ -300,7 +298,7 @@ impl Edit {
             }
             gtk::gtk_widget_set_visible(self.error, 0);
             change(panel, self.kind, current);
-            queue_swatches(self.swatches);
+            sync_swatches(self.swatches, panel, self.kind);
         }
     }
 }
@@ -318,11 +316,27 @@ fn set_hex(pick: &mut Pick, value: Rgb, kind: Kind, theme: Theme) {
     }
 }
 
-unsafe fn queue_swatches(swatches: *mut gtk::GtkWidget) {
+fn chosen(pick: &Pick) -> usize {
+    match pick.choice {
+        Choice::Preset(index) => index,
+        Choice::Custom => 6,
+    }
+}
+
+unsafe fn sync_swatches(swatches: *mut gtk::GtkWidget, panel: &Panel, kind: Kind) {
+    let chosen = chosen(&pick(panel, kind));
     unsafe {
         let mut child = gtk::gtk_widget_get_first_child(swatches);
+        let mut index = 0;
         while !child.is_null() {
+            gtk::gtk_accessible_update_state(
+                child.cast(),
+                gtk::GTK_ACCESSIBLE_STATE_PRESSED,
+                i32::from(index == chosen),
+                -1_i32,
+            );
             gtk::gtk_widget_queue_draw(gtk::gtk_button_get_child(child.cast()));
+            index += 1;
             child = gtk::gtk_widget_get_next_sibling(child);
         }
     }
@@ -546,7 +560,7 @@ unsafe fn drag_to(field: &Field, x: f64, y: f64) {
         edit.updating.set(false);
         gtk::gtk_widget_set_visible(edit.error, 0);
         gtk::gtk_widget_queue_draw(field.canvas);
-        queue_swatches(field.swatches);
+        sync_swatches(field.swatches, panel, field.kind);
     }
 }
 

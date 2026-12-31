@@ -1,6 +1,5 @@
 use std::{cell::Cell, mem, ptr, sync::OnceLock};
 
-use gdk4_sys as gdk;
 use gtk4_sys as gtk;
 
 use super::Shell;
@@ -128,6 +127,7 @@ mod tests {
 
     use super::super::client::ClientArea;
     use super::*;
+    use gdk4_sys as gdk;
 
     #[test]
     fn does_not_reveal_outside_the_circle_at_any_backing_scale() {

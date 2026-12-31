@@ -40,6 +40,7 @@ impl ErrorView {
             gtk::gtk_widget_set_halign(action, gtk::GTK_ALIGN_START);
             gtk::gtk_widget_set_margin_top(action, 12);
             gtk::gtk_widget_set_visible(action, 0);
+            gtk::gtk_widget_set_focus_on_click(action, 0);
             gtk::gtk_box_append(body.cast(), action);
             let tear = gtk::gtk_drawing_area_new();
             gtk::gtk_widget_set_can_target(tear, 0);
