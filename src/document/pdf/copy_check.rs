@@ -139,18 +139,18 @@ fn bookmarks(before: &Pdf, after: &Pdf, keep: &[usize]) -> Result<()> {
         return Err(SaveError::Unsupported);
     }
     let mut ancestors = Vec::new();
-    let expected = before.iter().filter_map(|entry| {
+    let expected = before.iter().filter_map(|(entry, address)| {
         ancestors.truncate(entry.depth);
         let depth = entry.depth - ancestors.iter().filter(|&&removed| removed).count();
         let page = entry.page.and_then(|page| keep.binary_search(&page).ok());
         let removed = entry.page.is_some() && page.is_none();
         ancestors.resize(entry.depth, false);
         ancestors.push(removed);
-        (!removed).then_some((&entry.title, page, depth))
+        (!removed).then_some((&entry.title, page, depth, address))
     });
     if !expected.eq(after
         .iter()
-        .map(|entry| (&entry.title, entry.page, entry.depth)))
+        .map(|(entry, address)| (&entry.title, entry.page, entry.depth, address)))
     {
         return Err(SaveError::Fidelity);
     }
@@ -630,6 +630,83 @@ mod tests {
         }
     }
 
+    fn web_bookmarks(rows: [(&str, &str); 2]) -> FixedPdf {
+        let actions = rows.map(|(title, action)| (title, format!("null /A << {action} >>")));
+        let rows = [
+            (actions[0].0, actions[0].1.as_str()),
+            (actions[1].0, actions[1].1.as_str()),
+            ("Deleted", "[4 0 R /Fit]"),
+        ];
+        let pdf = portable_outline::tests::destination_fixture(&rows, "<< >>");
+        let text = String::from_utf8(pdf.data().as_ref().to_vec()).unwrap();
+        FixedPdf::from_bytes(text.replace("/Dest null", "/Skip null").into_bytes(), None).unwrap()
+    }
+
+    const WEB: [(&str, &str); 2] = [
+        ("One", "/S /URI /URI (https://example.com/1)"),
+        ("Two", "/Type /Action /S /URI /URI (https://example.com/2)"),
+    ];
+
+    #[test]
+    fn keeps_a_web_bookmark_only_if_its_title_place_and_address_are_unchanged() {
+        let [one, two] = WEB;
+        let original = web_bookmarks(WEB);
+        let verified = original.verified_copy(&[0]).unwrap();
+        let copy = FixedPdf::from_bytes(verified.bytes().to_vec(), None).unwrap();
+        let (rows, complete) = portable_outline::inspect(&copy.pdf);
+        assert!(complete);
+        assert_eq!(
+            rows.iter()
+                .map(|(row, address)| (row.title.as_str(), address.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("One", Some(b"https://example.com/1".as_slice())),
+                ("Two", Some(b"https://example.com/2".as_slice())),
+            ]
+        );
+
+        let all = &[0, 1];
+        assert!(validate(&original, &web_bookmarks(WEB), all).is_ok());
+        let text = String::from_utf8(original.pdf.data().as_ref().to_vec()).unwrap();
+        let nested = text.replace(" /Next 8 0 R", "/First 8 0 R");
+        assert_ne!(nested, text);
+        for changed in [
+            web_bookmarks([(one.0, "/S /URI /URI (https://example.org/1)"), two]),
+            web_bookmarks([(one.0, two.1), (two.0, one.1)]),
+            web_bookmarks([("Changed", one.1), two]),
+            web_bookmarks([two, one]),
+            FixedPdf::from_bytes(nested.into_bytes(), None).unwrap(),
+        ] {
+            assert!(matches!(
+                validate(&original, &changed, all),
+                Err(SaveError::Fidelity)
+            ));
+        }
+    }
+
+    #[test]
+    fn refuses_other_bookmark_actions_even_if_unchanged() {
+        for action in [
+            "/S /URI /URI (https://example.com/) /IsMap true",
+            "/S /URI /URI (https://example.com/) /Next << /S /Named /N /NextPage >>",
+            "/S /URI /URI 1",
+            "/S /URI",
+            "/S /GoToR /F (other.pdf) /D [0 /Fit]",
+            "/S /Launch /F (other.pdf)",
+            "/S /Named /N /NextPage",
+            "/S /JavaScript /JS (1)",
+        ] {
+            let original = web_bookmarks([("One", action), WEB[1]]);
+            assert!(
+                matches!(
+                    validate(&original, &original, &[0, 1]),
+                    Err(SaveError::Unsupported)
+                ),
+                "{action}"
+            );
+        }
+    }
+
     #[test]
     fn copy_verification_does_not_use_display_destination_fallbacks() {
         let keep = &[0, 2];
@@ -780,6 +857,7 @@ mod tests {
                 &[1],
             );
         }
+        report("synthetic: web bookmarks", &web_bookmarks(WEB), &[0, 1]);
         let directory =
             std::path::PathBuf::from(std::env::var_os("GRIFFO_PDF_COMPARISON").unwrap());
         for name in ["hott.pdf", "rfc9110.pdf"] {
