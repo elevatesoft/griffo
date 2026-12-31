@@ -30,6 +30,8 @@ use super::{
     text_hit,
 };
 
+mod open_error;
+
 pub(super) struct Scene<'a> {
     pub sheet: &'a Sheet,
     pub name: &'a str,
@@ -105,6 +107,21 @@ impl Painter {
 
     pub fn reset_target(&mut self) {
         self.target = None;
+    }
+
+    pub fn title_width(&self, name: &str, available: f32) -> f32 {
+        unsafe {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if let Ok(layout) = self.text.CreateTextLayout(
+                &name.encode_utf16().collect::<Vec<_>>(),
+                &self.label,
+                available.max(1.0),
+                16.0,
+            ) {
+                let _ = layout.GetMetrics(&mut metrics);
+            }
+            metrics.width
+        }
     }
 
     pub fn choice_words(&self, panel: &super::settings::Panel) -> Vec<super::settings::ChoiceWord> {
@@ -558,7 +575,7 @@ impl SheetPaint<'_> {
             self.device
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let base = if phase >= 1.0 { opposite(theme) } else { theme };
-            self.draw(scene, base);
+            self.draw(factory, scene, base);
             if let Some(mask) = mask {
                 let mut parameters = D2D1_LAYER_PARAMETERS {
                     contentBounds: self.bounds,
@@ -569,7 +586,7 @@ impl SheetPaint<'_> {
                     ..Default::default()
                 };
                 self.device.PushLayer(&parameters, layer);
-                self.draw(scene, opposite(theme));
+                self.draw(factory, scene, opposite(theme));
                 self.device.PopLayer();
                 ManuallyDrop::drop(&mut parameters.geometricMask);
             }
@@ -577,7 +594,7 @@ impl SheetPaint<'_> {
         }
     }
 
-    unsafe fn draw(&self, scene: &Scene<'_>, theme: Theme) {
+    unsafe fn draw(&self, factory: &ID2D1Factory, scene: &Scene<'_>, theme: Theme) {
         unsafe {
             self.fill(self.bounds, paper(theme));
             if let Sheet::Panel(panel) = scene.sheet {
@@ -641,7 +658,9 @@ impl SheetPaint<'_> {
                 Sheet::Pdf(pdf) => {
                     self.clip_paper(strip);
                     let offset = strip - scene.scroll;
-                    for slot in pdf.visible(scene.sidebar.body_grid(self.grid), scene.scroll) {
+                    let body = scene.sidebar.body_grid(self.grid);
+                    let paper_left = body_left + pdf.horizontal_offset(body);
+                    for slot in pdf.visible(body, scene.scroll) {
                         let frame = pdf.layout.frame(slot);
                         let top = self.grid.snap(offset + frame.y as f32);
                         let bottom = self.grid.snap(offset + (frame.y + frame.height) as f32);
@@ -653,11 +672,16 @@ impl SheetPaint<'_> {
                             .iter()
                             .find(|(key, _)| key.page == page && key.theme == theme)
                         {
-                            let page_clip = rect(body_left, top, self.bounds.right, bottom);
+                            let page_clip = rect(
+                                body_left.max(paper_left),
+                                top,
+                                self.bounds.right.min(paper_left + pdf.layout.width as f32),
+                                bottom,
+                            );
                             let destination = rect(
-                                self.grid.snap(body_left + image.x as f32),
+                                self.grid.snap(paper_left + image.x as f32),
                                 self.grid.snap(offset + image.y as f32),
-                                self.grid.snap(body_left + (image.x + image.width) as f32),
+                                self.grid.snap(paper_left + (image.x + image.width) as f32),
                                 self.grid.snap(offset + (image.y + image.height) as f32),
                             );
                             self.device
@@ -708,9 +732,9 @@ impl SheetPaint<'_> {
                         if slot + 1 < pdf.layout.len() {
                             self.fill(
                                 rect(
-                                    body_left,
+                                    body_left.max(paper_left),
                                     bottom,
-                                    self.bounds.right,
+                                    self.bounds.right.min(paper_left + pdf.layout.width as f32),
                                     bottom + self.grid.stroke(1.0),
                                 ),
                                 gray(theme, 0xE6, 0x33),
@@ -789,12 +813,7 @@ impl SheetPaint<'_> {
                         self.device.PopAxisAlignedClip();
                     }
                 }
-                Sheet::Unreadable => self.text(
-                    "This document can’t be read.",
-                    self.body,
-                    rect(56.0, 88.0, self.bounds.right, 108.0),
-                    ink(theme),
-                ),
+                Sheet::Unreadable(failure) => self.draw_failure(factory, scene, failure, theme),
                 Sheet::Loading => self.text(
                     "Opening…",
                     self.body,
@@ -821,11 +840,10 @@ impl SheetPaint<'_> {
                 };
                 let left = if scene.center == 56.0 { 84.0 } else { 56.0 };
                 let position_right = self.bounds.right - self.grid.snap(166.0);
-                let right = if matches!(scene.sheet, Sheet::Pdf(_) | Sheet::Flow(..)) {
-                    position_right - 110.0
-                } else {
-                    self.grid.button_bounds(3).0 - 12.0
-                };
+                let right = title_right(
+                    self.grid,
+                    matches!(scene.sheet, Sheet::Pdf(_) | Sheet::Flow(..)),
+                );
                 if right > left {
                     self.text(
                         name,
@@ -1355,6 +1373,14 @@ impl SheetPaint<'_> {
     }
 }
 
+pub(super) fn title_right(grid: Grid, document: bool) -> f32 {
+    if document {
+        grid.dip(grid.width) - grid.snap(166.0) - 110.0
+    } else {
+        grid.button_bounds(3).0 - 12.0
+    }
+}
+
 fn moon_geometry(factory: &ID2D1Factory) -> Result<ID2D1PathGeometry> {
     unsafe {
         let path = factory.CreatePathGeometry()?;
@@ -1697,6 +1723,48 @@ mod tests {
             )
             .unwrap();
         };
+        let errors = directory.join(format!("open-fixtures-{}", std::process::id()));
+        std::fs::create_dir(&errors).unwrap();
+        for (name, file, data, expected) in [
+            (
+                "damaged-open",
+                "hott-letter.pdf",
+                b"%PDF-1.7\n1 0 obj\n".as_slice(),
+                super::super::opening::Paper::Torn,
+            ),
+            (
+                "unsupported-open",
+                "Slides.pptx",
+                b"Not a PDF".as_slice(),
+                super::super::opening::Paper::Folded,
+            ),
+        ] {
+            let file = errors.join(file);
+            std::fs::write(&file, data).unwrap();
+            state.borrow_mut().load(hwnd, file.clone());
+            wait_for_reader(&state, hwnd);
+            let grid = Grid::read(hwnd);
+            {
+                let state = state.borrow();
+                let Sheet::Unreadable(failure) = &state.sheet else {
+                    panic!("expected an open failure");
+                };
+                assert!(failure.paper == expected && failure.action.is_some());
+                let link_y = if name == "damaged-open" { 168.0 } else { 148.0 };
+                assert!(state.open_link(
+                    grid,
+                    windows::Win32::Foundation::POINT {
+                        x: grid.px(60.0),
+                        y: grid.px(link_y)
+                    },
+                ));
+            }
+            for theme in [Theme::Light, Theme::Dark] {
+                capture(name, theme);
+            }
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(errors).unwrap();
         state
             .borrow_mut()
             .load(hwnd, directory.join("hott-reference.pdf"));
