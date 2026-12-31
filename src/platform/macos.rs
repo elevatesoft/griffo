@@ -53,7 +53,7 @@ use crate::{
 };
 use canvas::Canvas;
 use control::{Field, cancel_later, later};
-use layout::{fit, rect};
+use layout::{fit, pixel_bounds, rect};
 use margins::Mode as MarginMode;
 use motion::Spring;
 use paper::{Message, Notice, SIDEBAR, STRIP, Sheet, TitleStrip, theme};
@@ -239,6 +239,10 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(windowDidResize:))]
         fn windowDidResize(&self, _: &NSNotification) { self.arrange(); }
+
+        #[allow(non_snake_case)]
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn windowDidChangeBackingProperties(&self, _: &NSNotification) { self.arrange(); }
 
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_full_screen(&self, _: &NSNotification) {
@@ -708,18 +712,25 @@ impl App {
             return;
         };
         let parts = self.parts();
-        let size = root.bounds().size;
+        let bounds = pixel_bounds(&root);
+        let origin = bounds.origin;
+        let size = bounds.size;
         let body = (size.height - STRIP).max(0.0);
         let before = scroll.frame().size;
-        scroll.setFrame(rect(inset, 0.0, (size.width - inset).max(1.0), body));
+        scroll.setFrame(rect(
+            origin.x + inset,
+            origin.y,
+            (size.width - inset).max(1.0),
+            body,
+        ));
         if let Some(strip) = parts.strip {
-            strip.setFrame(rect(0.0, body, size.width, STRIP));
+            strip.setFrame(rect(origin.x, origin.y + body, size.width, STRIP));
             strip.set_inset(inset);
         }
         if let Some(sidebar) = parts.sidebar {
             let taller = sidebar.frame().size.height != body;
             sidebar.setHidden(inset == 0.0);
-            sidebar.setFrame(rect(inset - SIDEBAR, 0.0, SIDEBAR, body));
+            sidebar.setFrame(rect(origin.x + inset - SIDEBAR, origin.y, SIDEBAR, body));
             if taller {
                 sidebar.arrange();
             }
@@ -1332,7 +1343,8 @@ impl App {
             };
             reveal.view.clone()
         };
-        view.run(strip.switch_centre(), opening, elapsed);
+        let centre = view.convertPoint_fromView(strip.switch_centre(), Some(&strip));
+        view.run(centre, opening, elapsed);
         cancel_later(self, sel!(openReveal:));
         cancel_later(self, sel!(endReveal:));
         later(self, sel!(endReveal:), REVEAL - elapsed);
@@ -1827,6 +1839,7 @@ impl App {
         if fullscreen_size.is_none() {
             window.setFrame_display(frame, false);
         }
+        self.arrange();
         if let Some(canvas) = &canvas {
             canvas.resize(scroll.bounds().size);
             canvas.watch_clip(&scroll.contentView());
