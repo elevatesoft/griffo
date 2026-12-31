@@ -177,7 +177,21 @@ impl Flow {
             if gtk::gtk_widget_get_visible(self.scroll) != 0 {
                 let text = CString::new(format!("{}%", self.position())).unwrap();
                 gtk::gtk_label_set_text(shell.reader.position.cast(), text.as_ptr());
+                shell.reader.sidebar.follow(self.top_offset());
             }
+        }
+    }
+
+    /// The first character in view, with room for a heading just below the edge.
+    unsafe fn top_offset(&self) -> usize {
+        unsafe {
+            let mut area = MaybeUninit::uninit();
+            gtk::gtk_text_view_get_visible_rect(self.view, area.as_mut_ptr());
+            let area = area.assume_init();
+            let mut iter = self.iter(0);
+            gtk::gtk_text_view_get_line_at_y(self.view, &mut iter, area.y + 32, ptr::null_mut());
+            gtk::gtk_text_iter_forward_to_line_end(&mut iter);
+            gtk::gtk_text_iter_get_offset(&iter) as usize
         }
     }
 
@@ -224,6 +238,21 @@ impl Flow {
         unsafe {
             let mut iter = self.iter(offset);
             gtk::gtk_text_view_scroll_to_iter(self.view, &mut iter, 0.02, 1, 0., 0.15);
+        }
+    }
+
+    /// Puts a heading at the top. A mark waits for text GTK has not measured yet.
+    pub unsafe fn jump(&self, offset: usize) {
+        unsafe {
+            let iter = self.iter(offset);
+            let name = c"jump".as_ptr();
+            let mut mark = gtk::gtk_text_buffer_get_mark(self.buffer, name);
+            if mark.is_null() {
+                mark = gtk::gtk_text_buffer_create_mark(self.buffer, name, &iter, 1);
+            } else {
+                gtk::gtk_text_buffer_move_mark(self.buffer, mark, &iter);
+            }
+            gtk::gtk_text_view_scroll_to_mark(self.view, mark, 0., 1, 0., 0.);
         }
     }
 
@@ -629,6 +658,7 @@ unsafe extern "C" fn append_blocks(data: *mut c_void) -> i32 {
         }
         let headings = flow.headings.borrow().clone();
         shell.reader.sidebar.set_outline(headings);
+        shell.reader.sidebar.follow(flow.top_offset());
         let query = flow.find.borrow().as_ref().map(|find| find.query.clone());
         if let Some(query) = query {
             let status = flow.find(&query.to_string_lossy(), false);

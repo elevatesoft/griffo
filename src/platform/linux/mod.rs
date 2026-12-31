@@ -7,6 +7,7 @@ mod prefs;
 mod reader;
 mod reveal;
 mod settings;
+mod x11;
 
 use std::{
     cell::{Cell, RefCell},
@@ -280,6 +281,7 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         gtk::gtk_box_append(body.cast(), message);
         let reader = reader::Reader::new(scene, body, message.cast(), offer);
         for child in [
+            reader.sidebar.divider,
             reader.sidebar.button,
             theme,
             menu,
@@ -626,6 +628,31 @@ impl Shell {
                         .is_some_and(|name| name.to_ascii_lowercase().contains("dark"))
                 })
             },
+        }
+    }
+
+    /// Sizes the window for a document. The strip is not part of `height`.
+    unsafe fn resize(&self, width: i32, height: i32) {
+        unsafe {
+            let height = height + self.desktop.strip();
+            if x11::is_x11(self.window.cast()) {
+                x11::resize(self.window, (width, height));
+            } else {
+                gtk::gtk_window_set_default_size(self.window, width, height);
+            }
+        }
+    }
+
+    /// Whether the desktop lets the window choose its own size.
+    unsafe fn floating(&self) -> bool {
+        unsafe {
+            let surface = gtk::gtk_native_get_surface(self.window.cast());
+            !surface.is_null()
+                && gdk::gdk_toplevel_get_state(surface.cast())
+                    & (gdk::GDK_TOPLEVEL_STATE_MAXIMIZED
+                        | gdk::GDK_TOPLEVEL_STATE_FULLSCREEN
+                        | gdk::GDK_TOPLEVEL_STATE_TILED)
+                    == 0
         }
     }
 
@@ -1044,6 +1071,15 @@ unsafe extern "C" fn strip_position(
             (_, 0) => 20,
             _ => right + gap,
         };
+        if widget == shell.reader.sidebar.divider {
+            *allocation = gtk::GtkAllocation {
+                x: shell.reader.sidebar.divider_x(),
+                y: 0,
+                width: 1,
+                height,
+            };
+            return 1;
+        }
         let caption = |side: usize| captions[side].iter().position(|&item| item == widget);
         let (x, w, h) = if let Some(index) = caption(0) {
             (first + index as i32 * step, size, size)

@@ -248,6 +248,7 @@ impl Reader {
                 if let Request::Open(path, _) = &request {
                     self.show_path(shell, path);
                 }
+                self.sidebar.close(shell);
                 self.sidebar.reset(0);
                 self.set_position(None);
                 self.findbar.hide(shell);
@@ -446,7 +447,7 @@ impl Reader {
     pub unsafe fn jump(&self, _: &Shell, slot: usize) {
         unsafe {
             if gtk::gtk_widget_get_visible(self.flow.scroll) != 0 {
-                self.flow.reveal(slot);
+                self.flow.jump(slot);
                 self.focus();
                 return;
             }
@@ -524,11 +525,7 @@ impl Reader {
                             gtk::gtk_widget_set_visible(self.empty, 0);
                             gtk::gtk_widget_set_visible(self.canvas, 1);
                             gtk::gtk_widget_grab_focus(self.canvas);
-                            gtk::gtk_window_set_default_size(
-                                shell.window,
-                                680,
-                                880 + shell.desktop.strip(),
-                            );
+                            shell.resize(680, 880);
                             gtk::gtk_adjustment_set_value(self.scroll, 0.);
                             self.layout(
                                 shell,
@@ -617,7 +614,7 @@ impl Reader {
             gtk::gtk_widget_set_visible(self.empty, 0);
             self.flow.append(shell, doc);
             if !visible {
-                gtk::gtk_window_set_default_size(shell.window, 760, 880 + shell.desktop.strip());
+                shell.resize(760, 880);
                 document_find(shell, true);
                 self.focus();
             }
