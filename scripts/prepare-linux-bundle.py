@@ -8,6 +8,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-unknown-linux-gnu"
+# The Linux toolchain does not ship these texts. The first three are only ever alternatives to
+# MIT or Apache-2.0, the copyright report prints both Zlib notices in full, and the one MPL-2.0
+# crate (fortanix-sgx-abi) is not built for this target.
+RUST_OMIT = {"BSL-1.0", "LGPL-2.1-or-later", "Unlicense", "Zlib", "MPL-2.0"}
 
 
 def prepare(destination):
@@ -43,7 +47,7 @@ def prepare(destination):
             source = Path(package["manifest_path"]).parent / path
             add(asset_name, "", asset_label, f"{name}-{version}-assets.txt",
                 [source.read_text(encoding="utf-8")])
-    version, texts = tools.rust_notices()
+    version, texts = tools.rust_notices(RUST_OMIT)
     add("Rust standard library", version, "MIT OR Apache-2.0", "rust-std.txt", texts)
     entries.sort(key=lambda row: (row[0] != "Griffo", row[0].casefold(), row[1]))
     (notices / "index.tsv").write_text(
