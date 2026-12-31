@@ -36,6 +36,10 @@
 .griffo.gnome .dark .strip .caption:hover { background: #4f4f4f; }
 .griffo.plasma .strip .caption.close:hover { background: #da4453; color: #fff; }
 .griffo .open { font-weight: 600; }
+.griffo .scene .error-file { font-weight: 600; }
+.griffo .scene .reader-message { color: #6b6b6b; }
+.griffo .scene.dark .reader-message { color: #9a9a9a; }
+.griffo .scene .error-action { font-weight: 400; border-radius: 0; border-bottom: 1px solid currentColor; }
 
 .griffo .scene button:focus-visible,
 .griffo .scene checkbutton:focus-visible {
@@ -100,3 +104,42 @@
     background: #6b6b6b;
 }
 .griffo .settings-panel.dark .thin-scroll scrollbar slider { background: #9a9a9a; }
+
+.griffo .scene .reader-sidebar { border-right: 1px solid #dadada; }
+.griffo .scene.dark .reader-sidebar { border-color: #3d3d3d; }
+.griffo .scene .reader-sidebar listview,
+.griffo .scene .reader-sidebar row,
+.griffo .scene .reader-tabs button {
+    background: transparent;
+    color: inherit;
+    padding: 0;
+    border: 0;
+    box-shadow: none;
+}
+.griffo .scene .reader-sidebar row:hover { background: #ebebeb; }
+.griffo .scene.dark .reader-sidebar row:hover { background: #333; }
+.griffo .scene .reader-tabs { padding: 8px 20px 0; }
+.griffo .scene .reader-tabs button { min-height: 28px; min-width: 0; }
+.griffo .scene .reader-tabs button.current { font-weight: 600; }
+.griffo .scene .outline-heading { margin: 3px 20px 3px 0; }
+.griffo .scene .page-number { font-size: 12px; line-height: 16px; margin-top: 5px; }
+.griffo .scene .page-scroll { min-width: 8px; background: transparent; }
+.griffo .scene .page-scroll slider { min-width: 3px; min-height: 32px; background: #6b6b6b; margin: 0 2px; }
+.griffo .scene.dark .page-scroll slider { background: #9a9a9a; }
+.griffo .scene .find-bar entry,
+.griffo .scene .find-bar button {
+    min-width: 0;
+    min-height: 20px;
+    padding: 0;
+    background: transparent;
+    color: inherit;
+    box-shadow: none;
+    border: 0;
+}
+.griffo .scene .find-bar button { min-width: 20px; }
+.griffo .scene .flow-paper,
+.griffo .scene .flow-paper text { background: #fff; color: #000; font-family: serif; font-size: 16px; }
+.griffo .scene.dark .flow-paper,
+.griffo .scene.dark .flow-paper text { background: #1a1a1a; color: #e6e6e6; }
+.griffo .scene .flow-paper text selection { background: #d4d4d4; color: #000; }
+.griffo .scene.dark .flow-paper text selection { background: #4f4f4f; color: #e6e6e6; }

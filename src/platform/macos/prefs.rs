@@ -7,12 +7,13 @@ use objc2_app_kit::{
 use objc2_foundation::{NSString, NSUserDefaults};
 
 use crate::{
-    colors::{Appearance, Choice, Marks, Pick, Prefs, Rgb},
+    colors::{Appearance, Marks, Prefs},
     document::Theme,
+    reader::{margins::Mode, prefs as codec},
 };
 
 thread_local! {
-    static PREFS: Cell<Prefs> = Cell::new(load());
+    static PREFS: Cell<Prefs> = Cell::new(codec::load(read));
 }
 
 pub(super) fn get() -> Prefs {
@@ -27,18 +28,7 @@ pub(super) fn update(change: impl FnOnce(&mut Prefs)) {
     let mut prefs = get();
     change(&mut prefs);
     PREFS.set(prefs);
-    let appearance = match prefs.appearance {
-        Appearance::System => "system",
-        Appearance::Light => "light",
-        Appearance::Dark => "dark",
-    };
-    write("Appearance", appearance);
-    save_pick("Accent", prefs.accent);
-    save_pick("Select", prefs.select);
-    write(
-        "ReduceMotion",
-        if prefs.reduce_motion { "on" } else { "off" },
-    );
+    codec::store(prefs, write);
 }
 
 pub(super) fn apply_appearance(mtm: MainThreadMarker) {
@@ -59,37 +49,12 @@ pub(super) fn set_shows_contents(contents: bool) {
     write("SidebarView", if contents { "contents" } else { "pages" });
 }
 
-fn load() -> Prefs {
-    Prefs {
-        appearance: match read("Appearance").as_deref() {
-            Some("light") => Appearance::Light,
-            Some("dark") => Appearance::Dark,
-            _ => Appearance::System,
-        },
-        accent: load_pick("Accent"),
-        select: load_pick("Select"),
-        reduce_motion: read("ReduceMotion").as_deref() == Some("on"),
-    }
+pub(super) fn margin_mode() -> Mode {
+    codec::margin_mode(read("PageMargins").as_deref())
 }
 
-fn load_pick(key: &str) -> Pick {
-    let custom = read(&format!("{key}Custom")).and_then(|value| Rgb::parse(&value));
-    let choice = match read(key).as_deref() {
-        Some("custom") if custom.is_some() => Choice::Custom,
-        Some(value) => Choice::Preset(value.parse().ok().filter(|&index| index < 6).unwrap_or(0)),
-        None => Choice::Preset(0),
-    };
-    Pick { choice, custom }
-}
-
-fn save_pick(key: &str, pick: Pick) {
-    match pick.choice {
-        Choice::Preset(index) => write(key, &index.to_string()),
-        Choice::Custom => write(key, "custom"),
-    }
-    if let Some(custom) = pick.custom {
-        write(&format!("{key}Custom"), &custom.to_string());
-    }
+pub(super) fn set_margin_mode(mode: Mode) {
+    write("PageMargins", codec::margin_value(mode));
 }
 
 pub(super) fn read(key: &str) -> Option<String> {

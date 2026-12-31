@@ -24,19 +24,23 @@ use objc2_foundation::{
 
 use crate::{
     colors::{Rgb, ink, paper},
-    document::{Glyph, Page, PageRect, Raster, SearchHit, Theme, raster_bytes},
+    document::{Glyph, Page, PageRect, Raster, SearchHit, Theme},
     find::Find,
+    reader::{
+        layout::Layout,
+        margins::{self, Margins, Mode},
+        render::{self, raster_plan},
+        selection::{self, line_rects},
+        worker::{RenderKey, Request},
+    },
 };
 
 use super::{
-    layout::{Layout, rect},
-    margins::{self, Margins, Mode},
+    layout::{native, rect},
     paper::{Notice, Weight, color, hairline, label, secondary, theme},
     prefs,
-    worker::{RenderKey, Request},
 };
 
-const CACHE_BYTES: usize = 96 * 1024 * 1024;
 static CI_DRAW_MARKER: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
 static CI_DRAW_REPORTED: Once = Once::new();
 
@@ -196,7 +200,14 @@ impl Canvas {
     pub fn new(mtm: MainThreadMarker, size: NSSize, pages: Vec<Page>) -> Retained<Self> {
         let state = CanvasState {
             layout: Layout::new(&pages, size.width),
-            margins: Margins::new(&pages),
+            margins: Margins::new(
+                if pages.is_empty() {
+                    Mode::Original
+                } else {
+                    prefs::margin_mode()
+                },
+                &pages,
+            ),
             pages,
             cache: VecDeque::new(),
             bytes: 0,
@@ -228,10 +239,10 @@ impl Canvas {
         if force || s.layout.width != size.width {
             let anchor = s.layout.anchor(origin.y);
             let x = origin.x * size.width / s.layout.width.max(1.0);
-            let source = anchor.map(|(slot, _)| s.layout.page_point(slot, origin).y);
+            let source = anchor.map(|(slot, _)| s.layout.page_point(slot, (origin.x, origin.y)).1);
             s.layout = s.layout_pages(&s.pages, size.width);
             if let Some((slot, fraction)) = anchor {
-                let frame = s.layout.frame(slot);
+                let frame = native(s.layout.frame(slot));
                 restore = Some(NSPoint::new(
                     x,
                     if force || s.margins.mode != Mode::Original {
@@ -284,7 +295,7 @@ impl Canvas {
     pub fn margin_mode(&self, mode: Mode) -> bool {
         let visible = self.visibleRect();
         let mut s = self.ivars().borrow_mut();
-        let slots = s.layout.visible(visible);
+        let slots = visible_slots(&s.layout, visible);
         let CanvasState { pages, margins, .. } = &mut *s;
         if pages.is_empty() || margins.mode == mode {
             return false;
@@ -311,7 +322,7 @@ impl Canvas {
             return None;
         }
         s.margins
-            .next(&s.pages, s.layout.visible(self.visibleRect()))
+            .next(&s.pages, visible_slots(&s.layout, self.visibleRect()))
             .map(|page| Request::MeasureMargins(document, page))
     }
 
@@ -333,7 +344,7 @@ impl Canvas {
     pub fn margins_ready(&self) -> bool {
         let s = self.ivars().borrow();
         s.margins
-            .ready(&s.pages, s.layout.visible(self.visibleRect()))
+            .ready(&s.pages, visible_slots(&s.layout, self.visibleRect()))
     }
 
     #[allow(non_upper_case_globals)]
@@ -419,7 +430,7 @@ impl Canvas {
         if slot >= s.layout.len() {
             return;
         }
-        let frame = s.layout.frame(slot);
+        let frame = native(s.layout.frame(slot));
         drop(s);
         let x = self.visibleRect().origin.x;
         self.scrollPoint(NSPoint::new(
@@ -456,7 +467,7 @@ impl Canvas {
         }
         let (width, theme, _) = self.render_target();
         let s = self.ivars().borrow();
-        s.layout.visible(self.visibleRect()).all(|slot| {
+        visible_slots(&s.layout, self.visibleRect()).all(|slot| {
             let page = s.layout.page(slot).index;
             s.unreadable.contains(&page)
                 || s.cache
@@ -484,7 +495,7 @@ impl Canvas {
         let first = s
             .find
             .as_mut()
-            .is_some_and(|find| find.token == token && find.receive(page, hits));
+            .is_some_and(|find| find.receive(token, page, hits));
         drop(s);
         if first {
             self.show_match();
@@ -513,16 +524,7 @@ impl Canvas {
         let pages = self.page_indices();
         let s = self.ivars().borrow();
         let find = s.find.as_ref()?;
-        let (position, total) = find.position(&pages);
-        Some(if find.query.trim().is_empty() {
-            String::new()
-        } else if !find.done() {
-            "Searching".into()
-        } else if total == 0 {
-            "Not found".into()
-        } else {
-            format!("{position} of {total}")
-        })
+        Some(find.status(&pages))
     }
 
     fn show_match(&self) {
@@ -573,7 +575,7 @@ impl Canvas {
         let visible = self.visibleRect();
         let s = self.ivars().borrow();
         let width = (s.layout.scale_width() * backing * magnification).ceil() as u32;
-        let visible = s.layout.visible(visible);
+        let visible = visible_slots(&s.layout, visible);
         let (width, slots) = raster_plan(&s.layout, visible, width.max(1));
         (width, theme(self), slots)
     }
@@ -587,30 +589,19 @@ impl Canvas {
                 return Some(Request::Text(page));
             }
         }
-        let visible = s.layout.visible(self.visibleRect());
-        let before = slots.start..visible.start;
-        let after = visible.end..slots.end;
-        visible.chain(after).chain(before).find_map(|slot| {
-            let key = RenderKey {
-                page: s.layout.page(slot).index,
-                width,
-                theme,
-            };
-            (!s.cache.iter().any(|bitmap| bitmap.key == key) && !s.unreadable.contains(&key.page))
-                .then_some(Request::Render(key))
+        let visible = visible_slots(&s.layout, self.visibleRect());
+        render::next(&s.layout, visible, slots, width, theme, |key| {
+            !s.cache.iter().any(|bitmap| bitmap.key == *key) && !s.unreadable.contains(&key.page)
         })
+        .map(Request::Render)
     }
 
     pub fn bitmap(&self, key: RenderKey, raster: Raster) -> bool {
         let (width, theme, slots) = self.render_target();
         let bytes = raster.rgba.len();
         let mut s = self.ivars().borrow_mut();
-        let wanted = |candidate: RenderKey, layout: &Layout| {
-            candidate.theme == theme
-                && candidate.width == width
-                && slots
-                    .clone()
-                    .any(|slot| layout.page(slot).index == candidate.page)
+        let wanted = |candidate, layout: &Layout| {
+            render::wanted(candidate, layout, slots.clone(), width, theme)
         };
         if !wanted(key, &s.layout) {
             return true;
@@ -629,19 +620,22 @@ impl Canvas {
             return false;
         };
         let image = rep_image(&rep, size);
-        while s.bytes + bytes > CACHE_BYTES {
-            let Some(index) = s
-                .cache
-                .iter()
-                .position(|entry| !wanted(entry.key, &s.layout))
-            else {
-                return false;
-            };
-            let evicted = s.cache.remove(index).unwrap();
-            s.bytes -= evicted.bytes;
+        let CanvasState {
+            cache,
+            bytes: used,
+            layout,
+            ..
+        } = &mut *s;
+        if !render::reserve(
+            cache,
+            used,
+            bytes,
+            |entry| (entry.key, entry.bytes),
+            |key| wanted(key, layout),
+        ) {
+            return false;
         }
-        s.bytes += bytes;
-        s.cache.push_back(Bitmap {
+        cache.push_back(Bitmap {
             key,
             rep,
             image,
@@ -675,9 +669,9 @@ impl Canvas {
         }
         let marks = prefs::marks(theme);
         let mut refused = false;
-        for slot in s.layout.visible(dirty) {
+        for slot in visible_slots(&s.layout, dirty) {
             let page = s.layout.page(slot).index;
-            let frame = s.layout.frame(slot);
+            let frame = native(s.layout.frame(slot));
             let index = s.bitmap_index(RenderKey { page, width, theme });
             if let Some(mut bitmap) = index.and_then(|i| s.cache.remove(i)) {
                 let page_geometry = s.layout.page(slot);
@@ -687,7 +681,7 @@ impl Canvas {
                 if !safe {
                     refused |= s.refused_crops.insert(page);
                 }
-                let image_frame = s.layout.image_frame(slot, safe);
+                let image_frame = native(s.layout.image_frame(slot, safe));
                 let clip = safe && trimmed;
                 if clip {
                     objc2_app_kit::NSGraphicsContext::saveGraphicsState_class();
@@ -793,47 +787,12 @@ impl Canvas {
     fn selected_text(&self) -> Option<String> {
         let s = self.ivars().borrow();
         let (_, range) = selection_range(&s)?;
-        let mut selected = String::new();
-        for (i, glyph) in s.text.as_ref()?.1[range].iter().enumerate() {
-            if i > 0 {
-                selected.push_str(glyph.separator);
-            }
-            selected.push_str(&glyph.text);
-        }
-        Some(selected)
+        Some(selection::text(&s.text.as_ref()?.1[range]))
     }
 }
 
-fn raster_plan(layout: &Layout, visible: Range<usize>, mut width: u32) -> (u32, Range<usize>) {
-    if visible.is_empty() {
-        return (width, visible);
-    }
-    let charge = |width| {
-        visible
-            .clone()
-            .map(|slot| raster_bytes(layout.page(slot), width))
-            .sum::<usize>()
-    };
-    let mut bytes = charge(width);
-    while width > 1 && bytes > CACHE_BYTES {
-        let factor = (CACHE_BYTES as f64 / bytes as f64).sqrt().min(0.9);
-        width = ((f64::from(width) * factor) as u32).max(1);
-        bytes = charge(width);
-    }
-    let mut slots = visible;
-    if slots.end < layout.len() {
-        let next = raster_bytes(layout.page(slots.end), width);
-        if bytes + next <= CACHE_BYTES {
-            bytes += next;
-            slots.end += 1;
-        }
-    }
-    if let Some(previous) = slots.start.checked_sub(1)
-        && bytes + raster_bytes(layout.page(previous), width) <= CACHE_BYTES
-    {
-        slots.start = previous;
-    }
-    (width, slots)
+fn visible_slots(layout: &Layout, bounds: NSRect) -> Range<usize> {
+    layout.visible(bounds.origin.y, bounds.size.height)
 }
 
 fn selection_range(s: &CanvasState) -> Option<(usize, Range<usize>)> {
@@ -843,24 +802,12 @@ fn selection_range(s: &CanvasState) -> Option<(usize, Range<usize>)> {
         return None;
     }
     let end = selection.end?;
-    let start = nearest(glyphs, selection.start)?;
-    let end = nearest(glyphs, end)?;
-    Some((selection.slot, start.min(end)..start.max(end) + 1))
-}
-
-fn nearest(glyphs: &[Glyph], point: NSPoint) -> Option<usize> {
-    glyphs
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            let distance = |g: &Glyph| {
-                let dx = point.x - (g.x + g.width / 2.0);
-                let dy = point.y - (g.y + g.height / 2.0);
-                dx * dx + dy * dy
-            };
-            distance(a).total_cmp(&distance(b))
-        })
-        .map(|(i, _)| i)
+    let range = selection::range(
+        glyphs,
+        (selection.start.x, selection.start.y),
+        (end.x, end.y),
+    )?;
+    Some((selection.slot, range))
 }
 
 impl CanvasState {
@@ -878,14 +825,7 @@ impl CanvasState {
     }
 
     fn bitmap_index(&self, key: RenderKey) -> Option<usize> {
-        self.cache
-            .iter()
-            .position(|bitmap| bitmap.key == key)
-            .or_else(|| {
-                self.cache.iter().rposition(|bitmap| {
-                    bitmap.key.page == key.page && bitmap.key.theme == key.theme
-                })
-            })
+        render::cache_index(key, self.cache.iter().map(|bitmap| bitmap.key))
     }
 
     fn image_frame(&mut self, slot: usize, width: u32, theme: Theme) -> NSRect {
@@ -899,7 +839,7 @@ impl CanvasState {
                     theme,
                 })
                 .is_none_or(|i| self.cache[i].check_crop(page, crop));
-        self.layout.image_frame(slot, safe)
+        native(self.layout.image_frame(slot, safe))
     }
 
     fn page_point(&mut self, slot: usize, width: u32, theme: Theme, at: NSPoint) -> NSPoint {
@@ -945,29 +885,6 @@ impl Bitmap {
         self.crop_check = Some((crop, ok));
         ok
     }
-}
-
-fn line_rects(rects: impl IntoIterator<Item = PageRect>) -> Vec<PageRect> {
-    let mut lines: Vec<PageRect> = Vec::new();
-    for next in rects {
-        if let Some(line) = lines.last_mut() {
-            let top = line.y.max(next.y);
-            let bottom = (line.y + line.height).min(next.y + next.height);
-            let near =
-                next.x + next.width >= line.x && next.x <= line.x + line.width + line.height * 2.0;
-            if near && bottom - top > 0.3 * line.height.min(next.height) {
-                let right = (line.x + line.width).max(next.x + next.width);
-                let bottom = (line.y + line.height).max(next.y + next.height);
-                line.x = line.x.min(next.x);
-                line.y = line.y.min(next.y);
-                line.width = right - line.x;
-                line.height = bottom - line.y;
-                continue;
-            }
-        }
-        lines.push(next);
-    }
-    lines
 }
 
 fn draw_image(image: &NSImage, frame: NSRect) {
@@ -1073,47 +990,4 @@ fn rep_image(rep: &NSBitmapImageRep, size: NSSize) -> Retained<NSImage> {
 pub(super) fn bitmap_image(raster: Raster) -> Option<Retained<NSImage>> {
     let size = NSSize::new(raster.width as f64, raster.height as f64);
     Some(rep_image(&*bitmap_rep(raster)?, size))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn glyph_boxes_join_into_one_box_per_line() {
-        let glyph = |x, y, height| PageRect {
-            x,
-            y,
-            width: 6.0,
-            height,
-        };
-        let lines = line_rects([
-            glyph(10.0, 20.0, 9.0),
-            glyph(17.0, 23.0, 8.0),
-            glyph(28.0, 22.0, 6.0),
-            glyph(5.0, 36.0, 9.0),
-        ]);
-        assert_eq!(lines.len(), 2);
-        assert_eq!((lines[0].x, lines[0].width), (10.0, 24.0));
-        assert_eq!((lines[0].y, lines[0].height), (20.0, 11.0));
-    }
-
-    #[test]
-    fn visible_rasters_share_one_cache_budget() {
-        let page = Page {
-            index: 0,
-            width: 600.,
-            height: 600.,
-        };
-        let layout = Layout::new(&[page; 4], 200.);
-        let (width, slots) = raster_plan(&layout, 0..3, 8192);
-        assert!(width < 8192);
-        assert!(slots.end >= 3);
-        assert!(
-            slots
-                .map(|slot| raster_bytes(layout.page(slot), width))
-                .sum::<usize>()
-                <= CACHE_BYTES
-        );
-    }
 }

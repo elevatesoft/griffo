@@ -1,0 +1,413 @@
+use std::{
+    ffi::{CStr, CString, c_void},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    ptr,
+};
+
+use cairo_sys as cairo;
+use gio_sys as gio;
+use gtk4_sys as gtk;
+
+use crate::document::{OpenError, flow::Format};
+
+use super::{Shell, connect, css};
+
+pub(super) struct ErrorView {
+    action: *mut gtk::GtkWidget,
+    file: *mut gtk::GtkLabel,
+    tear: *mut gtk::GtkWidget,
+    open: *mut gtk::GtkWidget,
+    other_app: std::cell::Cell<*mut gio::GAppInfo>,
+}
+
+impl ErrorView {
+    pub unsafe fn new(
+        body: *mut gtk::GtkWidget,
+        open: *mut gtk::GtkWidget,
+        viewport: *mut gtk::GtkWidget,
+    ) -> Self {
+        unsafe {
+            let file = gtk::gtk_label_new(ptr::null());
+            css(file, c"error-file");
+            gtk::gtk_label_set_xalign(file.cast(), 0.);
+            gtk::gtk_label_set_ellipsize(file.cast(), pango_sys::PANGO_ELLIPSIZE_MIDDLE);
+            gtk::gtk_widget_set_visible(file, 0);
+            gtk::gtk_box_insert_child_after(body.cast(), file, open);
+            let action = gtk::gtk_button_new();
+            css(action, c"open");
+            css(action, c"error-action");
+            gtk::gtk_widget_set_halign(action, gtk::GTK_ALIGN_START);
+            gtk::gtk_widget_set_margin_top(action, 12);
+            gtk::gtk_widget_set_visible(action, 0);
+            gtk::gtk_box_append(body.cast(), action);
+            let tear = gtk::gtk_drawing_area_new();
+            gtk::gtk_widget_set_can_target(tear, 0);
+            gtk::gtk_widget_set_visible(tear, 0);
+            gtk::gtk_overlay_add_overlay(viewport.cast(), tear);
+            Self {
+                action,
+                file: file.cast(),
+                tear,
+                open,
+                other_app: std::cell::Cell::new(ptr::null_mut()),
+            }
+        }
+    }
+
+    pub unsafe fn connect(&self, shell: *mut Shell) {
+        unsafe {
+            gtk::gtk_drawing_area_set_draw_func(
+                self.tear.cast(),
+                Some(draw_sheet),
+                shell.cast(),
+                None,
+            )
+        }
+    }
+
+    pub unsafe fn hide(&self) {
+        unsafe {
+            gobject_sys::g_clear_object(self.other_app.as_ptr().cast());
+            gtk::gtk_widget_set_visible(self.action, 0);
+            gtk::gtk_widget_set_visible(self.file.cast(), 0);
+            gtk::gtk_widget_set_visible(self.tear, 0);
+            gtk::gtk_widget_set_visible(self.open, 1);
+        }
+    }
+
+    pub unsafe fn redraw(&self) {
+        unsafe { gtk::gtk_widget_queue_draw(self.tear) }
+    }
+
+    pub unsafe fn show(&self, shell: &Shell, path: PathBuf, error: OpenError) {
+        unsafe {
+            let detail = CString::new(explain(&path, &error)).unwrap_or_default();
+            let basename = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            let filename = CString::new(basename.as_bytes()).unwrap_or_default();
+            shell.reader.show_empty(&detail);
+            gtk::gtk_window_set_default_size(shell.window, 480, shell.desktop.strip() + 621);
+            gtk::gtk_widget_set_visible(self.open, 0);
+            gtk::gtk_label_set_text(self.file, filename.as_ptr());
+            gtk::gtk_widget_set_visible(self.file.cast(), 1);
+            let shape = match error {
+                OpenError::Damaged => 1,
+                OpenError::Unsupported | OpenError::TooLarge => 2,
+                _ => 0,
+            };
+            let action = if shape == 2 {
+                self.recovery(shell)
+            } else if matches!(error, OpenError::Password | OpenError::WrongPassword) {
+                Some((c"win.retry", c"Unlock PDF".to_owned()))
+            } else {
+                None
+            };
+            let (action, text) =
+                action.unwrap_or_else(|| (c"win.show-folder", c"Show in Folder".to_owned()));
+            gtk::gtk_button_set_label(self.action.cast(), text.as_ptr());
+            gtk::gtk_actionable_set_action_name(self.action.cast(), action.as_ptr());
+            gtk::gtk_widget_set_visible(self.action, 1);
+            gobject_sys::g_object_set_data(
+                self.tear.cast(),
+                c"griffo-sheet".as_ptr(),
+                shape as *mut c_void,
+            );
+            gtk::gtk_widget_set_visible(self.tear, i32::from(shape != 0));
+            gtk::gtk_widget_queue_draw(self.tear);
+            if matches!(error, OpenError::Password | OpenError::WrongPassword) {
+                self.password(shell, path);
+            } else if matches!(error, OpenError::Damaged | OpenError::Io(_)) {
+                shell.reader.watch_error(shell);
+            }
+        }
+    }
+
+    unsafe fn recovery(&self, shell: &Shell) -> Option<(&'static CStr, CString)> {
+        unsafe {
+            if shell.picked.get().is_null() {
+                return None;
+            }
+            let app = gio::g_file_query_default_handler(
+                shell.picked.get(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            if app.is_null() {
+                return None;
+            }
+            let id = gio::g_app_info_get_id(app);
+            if !id.is_null() && CStr::from_ptr(id) == c"com.elevatesoft.Griffo.desktop" {
+                gobject_sys::g_object_unref(app.cast());
+                return None;
+            }
+            let name = gio::g_app_info_get_display_name(app);
+            if name.is_null() {
+                gobject_sys::g_object_unref(app.cast());
+                return None;
+            }
+            self.other_app.set(app);
+            let text = CString::new(format!(
+                "Open in {}",
+                CStr::from_ptr(name).to_string_lossy()
+            ))
+            .ok()?;
+            Some((c"win.open-associated", text))
+        }
+    }
+
+    pub unsafe fn launch(&self, shell: &Shell) {
+        unsafe {
+            if self.other_app.get().is_null() || shell.picked.get().is_null() {
+                return;
+            }
+            let mut file = glib_sys::GList {
+                data: shell.picked.get().cast(),
+                next: ptr::null_mut(),
+                prev: ptr::null_mut(),
+            };
+            if gio::g_app_info_launch(
+                self.other_app.get(),
+                &mut file,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ) == 0
+            {
+                gtk::gtk_label_set_text(
+                    shell.message,
+                    c"The associated app couldn’t open this file.".as_ptr(),
+                );
+            }
+        }
+    }
+
+    unsafe fn password(&self, shell: &Shell, path: PathBuf) {
+        unsafe {
+            let dialog = gtk::gtk_dialog_new();
+            let window = dialog.cast::<gtk::GtkWindow>();
+            gtk::gtk_window_set_title(window, c"Unlock PDF".as_ptr());
+            gtk::gtk_window_set_transient_for(window, shell.window);
+            gtk::gtk_window_set_modal(window, 1);
+            gtk::gtk_window_set_destroy_with_parent(window, 1);
+            let entry = gtk::gtk_password_entry_new();
+            super::super::label(entry, c"PDF password");
+            gtk::gtk_password_entry_set_show_peek_icon(entry.cast(), 1);
+            let valid = gtk::gtk_dialog_add_button(
+                dialog.cast(),
+                c"Open".as_ptr(),
+                gtk::GTK_RESPONSE_ACCEPT,
+            );
+            gtk::gtk_dialog_add_button(dialog.cast(), c"Cancel".as_ptr(), gtk::GTK_RESPONSE_CANCEL);
+            gtk::gtk_window_set_default_widget(window, valid);
+            let box_ = gtk::gtk_dialog_get_content_area(dialog.cast());
+            for side in [
+                gtk::gtk_widget_set_margin_start,
+                gtk::gtk_widget_set_margin_end,
+                gtk::gtk_widget_set_margin_top,
+                gtk::gtk_widget_set_margin_bottom,
+            ] {
+                side(box_.cast(), 16);
+            }
+            gtk::gtk_box_append(box_, entry);
+            let data = Box::into_raw(Box::new(Password {
+                path,
+                entry,
+                shell: ptr::from_ref(shell),
+            }));
+            gobject_sys::g_object_set_data_full(
+                window.cast(),
+                c"griffo-password".as_ptr(),
+                data.cast(),
+                Some(drop_password),
+            );
+            connect!(dialog, c"response", password_done, data);
+            connect!(entry, c"activate", password_enter, dialog);
+            gtk::gtk_window_present(window);
+            gtk::gtk_widget_grab_focus(entry);
+        }
+    }
+}
+
+impl Drop for ErrorView {
+    fn drop(&mut self) {
+        unsafe { gobject_sys::g_clear_object(self.other_app.as_ptr().cast()) }
+    }
+}
+
+struct Password {
+    path: PathBuf,
+    entry: *mut gtk::GtkWidget,
+    shell: *const Shell,
+}
+
+unsafe extern "C" fn password_enter(_: *mut gtk::GtkPasswordEntry, data: *mut c_void) {
+    unsafe { gtk::gtk_dialog_response(data.cast(), gtk::GTK_RESPONSE_ACCEPT) }
+}
+
+unsafe extern "C" fn password_done(dialog: *mut gtk::GtkDialog, response: i32, data: *mut c_void) {
+    unsafe {
+        if response == gtk::GTK_RESPONSE_ACCEPT {
+            let prompt = &*data.cast::<Password>();
+            let shell = &*prompt.shell;
+            let value =
+                CStr::from_ptr(gtk::gtk_editable_get_text(prompt.entry.cast())).to_string_lossy();
+            shell
+                .reader
+                .open(shell, prompt.path.clone(), Some(value.into_owned()));
+        }
+        gtk::gtk_window_destroy(dialog.cast());
+    }
+}
+
+unsafe extern "C" fn drop_password(data: *mut c_void) {
+    unsafe { drop(Box::from_raw(data.cast::<Password>())) }
+}
+
+fn explain(path: &Path, error: &OpenError) -> String {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    let pdf = extension.as_deref() == Some("pdf");
+    let kind = match Format::for_path(path) {
+        Some(Format::Docx) => "DOCX file",
+        Some(Format::Rtf) => "RTF file",
+        Some(Format::Markdown) => "Markdown file",
+        Some(Format::Text) => "text file",
+        None if pdf => "PDF",
+        None => "file",
+    };
+    match error {
+        OpenError::Damaged if pdf && pdf_ends_early(path) => "This PDF can’t be read. The end of the file is missing, which usually means a download stopped early.".into(),
+        OpenError::Damaged => {
+            format!("This {kind} can’t be read. The file is damaged or incomplete.")
+        }
+        OpenError::Unsupported if pdf => "This PDF uses features Griffo can’t open.".into(),
+        OpenError::Unsupported => match extension.as_deref() {
+            Some("key") => "Griffo can’t open Keynote files.".into(),
+            Some("odp" | "ppt" | "pptx") => "Griffo can’t open presentations.".into(),
+            Some(ext) if ext.len() < 32 && !ext.chars().any(char::is_control) => {
+                format!("Griffo can’t open .{ext} files.")
+            }
+            _ => "Griffo can’t open this kind of file.".into(),
+        },
+        OpenError::TooLarge => format!("This {kind} is larger than Griffo can open."),
+        OpenError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            "This file is no longer here.".into()
+        }
+        OpenError::Io(_) => format!("This {kind} couldn’t be read."),
+        error => error.to_string(),
+    }
+}
+
+fn pdf_ends_early(path: &Path) -> bool {
+    let read = || {
+        let mut file = File::open(path)?;
+        let mut signature = [0; 1024];
+        let n = file.read(&mut signature)?;
+        if !signature[..n].windows(5).any(|word| word == b"%PDF-") {
+            return Ok(false);
+        }
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(2048)))?;
+        let mut tail = Vec::new();
+        file.take(2048).read_to_end(&mut tail)?;
+        std::io::Result::Ok(!tail.windows(5).any(|word| word == b"%%EOF"))
+    };
+    read().unwrap_or(false)
+}
+
+unsafe extern "C" fn draw_sheet(
+    surface: *mut gtk::GtkDrawingArea,
+    cr: *mut cairo::cairo_t,
+    width: i32,
+    height: i32,
+    data: *mut c_void,
+) {
+    unsafe {
+        let shell = &*data.cast::<Shell>();
+        let shape =
+            gobject_sys::g_object_get_data(surface.cast(), c"griffo-sheet".as_ptr()) as usize;
+        let dark = shell.dark.get();
+        let paper = if dark { 79. / 255. } else { 207. / 255. };
+        let flap = if dark { 51. / 255. } else { 235. / 255. };
+        let w = f64::from(width);
+        let h = f64::from(height);
+        let y = |y| (f64::from(y) - 92.) * h / 1242.;
+        if shape == 1 {
+            for (offset, gray) in [(-12, flap), (0, paper)] {
+                cairo::cairo_set_source_rgb(cr, gray, gray, gray);
+                cairo::cairo_move_to(cr, 0., y(853 + offset));
+                for (index, height) in [
+                    848, 832, 822, 810, 802, 804, 790, 773, 773, 773, 776, 779, 781, 792, 804, 806,
+                    799, 780, 756, 743, 729, 722, 717, 707,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let feather = if offset != 0 { index as i32 % 4 * 3 } else { 0 };
+                    cairo::cairo_line_to(
+                        cr,
+                        w * (index + 1) as f64 / 24.,
+                        y(height + offset - feather),
+                    );
+                }
+                cairo::cairo_line_to(cr, w, h);
+                cairo::cairo_line_to(cr, 0., h);
+                cairo::cairo_close_path(cr);
+                cairo::cairo_fill(cr);
+            }
+        } else if shape == 2 {
+            cairo::cairo_set_source_rgb(cr, paper, paper, paper);
+            cairo::cairo_rectangle(cr, 0., y(773), w, h - y(773));
+            cairo::cairo_fill(cr);
+            cairo::cairo_set_source_rgb(cr, flap, flap, flap);
+            cairo::cairo_move_to(cr, 0., y(521));
+            cairo::cairo_line_to(cr, w, y(493));
+            cairo::cairo_line_to(cr, w, y(773));
+            cairo::cairo_line_to(cr, 0., y(773));
+            cairo::cairo_close_path(cr);
+            cairo::cairo_fill(cr);
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn file_changed(
+    _: *mut gio::GFileMonitor,
+    _: *mut gio::GFile,
+    _: *mut gio::GFile,
+    event: gio::GFileMonitorEvent,
+    data: *mut c_void,
+) {
+    unsafe {
+        if matches!(
+            event,
+            gio::G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT
+                | gio::G_FILE_MONITOR_EVENT_MOVED_IN
+                | gio::G_FILE_MONITOR_EVENT_RENAMED
+        ) {
+            let shell = &*data.cast::<Shell>();
+            shell.reader.retry(shell);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_and_damaged_are_not_conflated() {
+        assert_eq!(
+            explain(Path::new("sample.key"), &OpenError::Unsupported),
+            "Griffo can’t open Keynote files."
+        );
+        assert_eq!(
+            explain(Path::new("sample.docx"), &OpenError::Damaged),
+            "This DOCX file can’t be read. The file is damaged or incomplete."
+        );
+    }
+}

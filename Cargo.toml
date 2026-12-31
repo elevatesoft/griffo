@@ -1,12 +1,12 @@
 [package]
 name = "griffo"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [package.metadata.griffo]
-build = 2
+build = 3
 
 [dependencies]
 hayro = { version = "=0.10.0", path = "vendor/hayro" }
