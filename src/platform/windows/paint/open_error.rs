@@ -127,6 +127,7 @@ impl FailureText {
             let text = text.encode_utf16().collect::<Vec<_>>();
             unsafe {
                 let layout = factory.CreateTextLayout(&text, format, width, 4096.0)?;
+                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
                 layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 20.0, 15.0)?;
                 Ok((
                     layout,
