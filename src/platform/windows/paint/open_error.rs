@@ -34,9 +34,9 @@ impl SheetPaint<'_> {
     ) {
         unsafe {
             if failure.paper != Paper::Plain {
-                self.fill(self.bounds, gray(theme, 0xCF, 0x4F));
-                let face = paper(theme);
-                let reverse = gray(theme, 0xEB, 0x33);
+                self.fill(self.bounds, self.tone(theme, Role::Disabled, 0xCF, 0x4F));
+                let face = self.paper(theme);
+                let reverse = self.tone(theme, Role::Text, 0xEB, 0x33);
                 match failure.paper {
                     Paper::Torn => {
                         self.failure_shape(factory, TORN_BACK, reverse);
@@ -61,8 +61,8 @@ impl SheetPaint<'_> {
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 };
-                let secondary = gray(theme, 0x6B, 0x9A);
-                draw(&text.name, TOP, ink(theme));
+                let secondary = self.tone(theme, Role::Text, 0x6B, 0x9A);
+                draw(&text.name, TOP, self.ink(theme));
                 draw(&text.detail, text.detail_y, secondary);
                 if let Some(link) = text.link {
                     draw(
@@ -71,7 +71,7 @@ impl SheetPaint<'_> {
                         if scene.open_hover {
                             secondary
                         } else {
-                            ink(theme)
+                            self.ink(theme)
                         },
                     );
                 }

@@ -1,5 +1,6 @@
 mod access;
 mod clipboard;
+mod contrast;
 mod find;
 mod flow;
 mod ime;
@@ -80,6 +81,7 @@ use crate::{
         worker::{self, Background, Opened, Queue, Request, Response},
     },
 };
+use contrast::Contrast;
 use paint::Painter;
 use pdf::Pdf;
 use settings::Panel;
@@ -215,6 +217,7 @@ struct State {
     path: Option<PathBuf>,
     unlock: Option<OpenError>,
     theme: Theme,
+    contrast: Option<Contrast>,
     follow_system: bool,
     reduce_motion: bool,
     owner: Option<HWND>,
@@ -262,6 +265,7 @@ impl State {
             } else {
                 Theme::Light
             },
+            contrast: Contrast::read(),
             follow_system: true,
             reduce_motion: false,
             owner: None,
@@ -283,6 +287,10 @@ impl State {
             caption_alpha: [0.0; 3],
             access: access::Access::default(),
         })
+    }
+
+    fn shown(&self) -> Theme {
+        self.contrast.map_or(self.theme, |colors| colors.theme())
     }
 
     fn center(&self) -> f32 {
@@ -351,6 +359,7 @@ impl State {
     }
 
     fn schedule_reader(&mut self, grid: Grid) {
+        let theme = self.shown();
         let Some(reader) = &mut self.reader else {
             return;
         };
@@ -381,16 +390,16 @@ impl State {
                                     .map(|page| Request::MeasureMargins(self.document_token, page))
                             }
                         }
-                        Background::Canvas => pdf
-                            .next(body_grid, self.scroll, self.theme)
-                            .map(Request::Render),
+                        Background::Canvas => {
+                            pdf.next(body_grid, self.scroll, theme).map(Request::Render)
+                        }
                         Background::Thumbnail => self
                             .sidebar
                             .next_thumbnail(
                                 grid,
                                 pdf.layout.len(),
                                 |slot| pdf.layout.page(slot),
-                                self.theme,
+                                theme,
                             )
                             .map(Request::Render),
                         Background::Find => {
@@ -561,6 +570,9 @@ impl State {
     }
 
     fn toggle(&mut self, hwnd: HWND) {
+        if self.contrast.is_some() {
+            return;
+        }
         if self.toggle_waiting {
             self.toggle_waiting = false;
         } else if self.reveal.is_none() && !self.alternate_ready(Grid::read(hwnd)) {
@@ -696,12 +708,13 @@ impl State {
             menu: self.menu.as_ref(),
             selection: self.selection.as_ref(),
             colors: self.values.colors,
+            contrast: self.contrast,
             keyboard_focus: access::focus_rect(hwnd, self, grid),
             title_alpha: self.title_alpha,
             caption_alpha: Some(self.caption_alpha),
         };
         let eased = ease(phase);
-        match self.painter.paint(hwnd, grid, scene, self.theme, eased) {
+        match self.painter.paint(hwnd, grid, scene, self.shown(), eased) {
             Ok(max) => {
                 self.scroll_max = max;
                 self.scroll = self.scroll.min(max);
@@ -717,9 +730,9 @@ impl State {
             if phase >= 1.0 {
                 self.theme = opposite(self.theme);
             }
-            if self.border != Some(self.theme) {
-                set_border(hwnd, self.theme);
-                self.border = Some(self.theme);
+            if self.border != Some(self.shown()) {
+                set_border(hwnd, self.shown(), self.contrast);
+                self.border = Some(self.shown());
             }
             if self.reveal.take().is_some() {
                 unsafe {
@@ -749,6 +762,7 @@ impl State {
             menu: self.menu.as_ref(),
             selection: self.selection.as_ref(),
             colors: self.values.colors,
+            contrast: self.contrast,
             keyboard_focus: None,
             title_alpha: f64::from(u8::from(self.show_title || self.menu.is_some())),
             caption_alpha: None,
@@ -757,7 +771,8 @@ impl State {
             .reveal
             .as_ref()
             .map_or(0.0, |reveal| reveal.phase(Instant::now()));
-        self.painter.print(dc, grid, scene, self.theme, ease(phase))
+        self.painter
+            .print(dc, grid, scene, self.shown(), ease(phase))
     }
 
     fn scroll_by(&mut self, hwnd: HWND, amount: f32) {
@@ -1285,8 +1300,8 @@ fn run_window() -> Result<()> {
         }
         let (width, height) = state.borrow().initial_size();
         resize_window(hwnd, grid, width, height);
-        let theme = state.borrow().theme;
-        set_border(hwnd, theme);
+        let (theme, contrast) = (state.borrow().shown(), state.borrow().contrast);
+        set_border(hwnd, theme, contrast);
         state.borrow_mut().border = Some(theme);
         let _ = ShowWindow(hwnd, SW_SHOW);
         invalidate(hwnd);
@@ -1661,15 +1676,23 @@ fn dispatch(
             }
             return None;
         }
-        WM_SETTINGCHANGE => {
-            if let Ok(mut state) = state.try_borrow_mut()
-                && state.follow_system
-            {
-                state.theme = if system_dark() {
-                    Theme::Dark
-                } else {
-                    Theme::Light
-                };
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            if let Ok(mut state) = state.try_borrow_mut() {
+                if state.follow_system {
+                    state.theme = if system_dark() {
+                        Theme::Dark
+                    } else {
+                        Theme::Light
+                    };
+                }
+                let contrast = Contrast::read();
+                if state.contrast != contrast {
+                    state.contrast = contrast;
+                    state.reveal = None;
+                    state.toggle_waiting = false;
+                    state.border = None;
+                    state.painter.reset_target();
+                }
                 invalidate(hwnd);
             }
             return None;
@@ -2295,9 +2318,12 @@ fn system_dark() -> bool {
     paint::system_dark()
 }
 
-fn set_border(hwnd: HWND, theme: Theme) {
+fn set_border(hwnd: HWND, theme: Theme, contrast: Option<Contrast>) {
     let value = if theme == Theme::Dark { 0x47 } else { 0xD0 };
-    let color = COLORREF(value * 0x010101);
+    let color = COLORREF(contrast.map_or(value * 0x010101, |colors| {
+        let highlight = colors.highlight;
+        u32::from_le_bytes([highlight.0, highlight.1, highlight.2, 0])
+    }));
     let dark = BOOL(i32::from(theme == Theme::Dark));
     unsafe {
         let _ = DwmSetWindowAttribute(

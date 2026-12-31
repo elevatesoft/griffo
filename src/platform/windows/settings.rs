@@ -396,8 +396,8 @@ pub(super) fn show(owner: HWND, cell: &RefCell<State>) {
         return;
     };
     resize_window(hwnd, Grid::read(hwnd), 492.0, 304.0);
-    set_border(hwnd, state.theme);
-    panel.borrow_mut().border = Some(state.theme);
+    set_border(hwnd, state.shown(), state.contrast);
+    panel.borrow_mut().border = Some(state.shown());
     state.settings = Some((hwnd, panel));
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);

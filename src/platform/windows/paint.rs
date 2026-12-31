@@ -23,7 +23,9 @@ use crate::{
 };
 
 use super::{
-    Grid, Sheet, find,
+    Grid, Sheet,
+    contrast::{Contrast, Role},
+    find,
     flow::{self, FlowLayout},
     menu::Menu,
     opposite,
@@ -49,6 +51,7 @@ pub(super) struct Scene<'a> {
     pub menu: Option<&'a Menu>,
     pub selection: Option<&'a super::selection::Selection>,
     pub colors: Prefs,
+    pub contrast: Option<Contrast>,
     pub keyboard_focus: Option<[f32; 4]>,
     pub title_alpha: f64,
     pub caption_alpha: Option<[f64; 3]>,
@@ -388,6 +391,7 @@ impl Painter {
             moon: &self.moon,
             rounded: &self.rounded,
             grid,
+            contrast: scene.contrast,
             bounds,
             flow,
             flow_margin: flow_margin(scene.sidebar.body_grid(grid)),
@@ -486,31 +490,39 @@ fn bitmaps(
         return Ok(());
     };
     let sources = pdf.sources(scene.sidebar.body_grid(grid), scene.scroll);
-    sync_bitmaps(device, sources, bitmaps)?;
+    sync_bitmaps(device, sources, scene.contrast, bitmaps)?;
     let sources = scene
         .sidebar
         .thumbnails(grid, pdf.layout.len(), |slot| pdf.layout.page(slot));
-    sync_bitmaps(device, sources, thumbs)
+    sync_bitmaps(device, sources, scene.contrast, thumbs)
 }
 
 fn sync_bitmaps(
     device: &ID2D1RenderTarget,
     sources: Vec<(RenderKey, &Raster)>,
+    contrast: Option<Contrast>,
     bitmaps: &mut Vec<(RenderKey, ID2D1Bitmap)>,
 ) -> Result<()> {
     bitmaps.retain(|(key, _)| sources.iter().any(|(wanted, _)| key == wanted));
     for (key, raster) in sources {
         if !bitmaps.iter().any(|(existing, _)| *existing == key) {
-            bitmaps.push((key, upload(device, raster)?));
+            bitmaps.push((key, upload(device, raster, contrast)?));
         }
     }
     Ok(())
 }
 
-fn upload(device: &ID2D1RenderTarget, raster: &Raster) -> Result<ID2D1Bitmap> {
+fn upload(
+    device: &ID2D1RenderTarget,
+    raster: &Raster,
+    contrast: Option<Contrast>,
+) -> Result<ID2D1Bitmap> {
     let mut bgra = raster.rgba.clone();
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
+    }
+    if let Some(colors) = contrast {
+        colors.recolor(&mut bgra);
     }
     upload_bgra(device, raster.width, raster.height, &bgra)
 }
@@ -560,6 +572,7 @@ struct SheetPaint<'a> {
     moon: &'a ID2D1PathGeometry,
     rounded: &'a ID2D1StrokeStyle,
     grid: Grid,
+    contrast: Option<Contrast>,
     bounds: D2D_RECT_F,
     flow: Option<&'a FlowLayout>,
     flow_margin: f32,
@@ -567,6 +580,59 @@ struct SheetPaint<'a> {
 }
 
 impl SheetPaint<'_> {
+    fn paper(&self, theme: Theme) -> Rgb {
+        self.contrast.map_or(paper(theme), |colors| colors.paper)
+    }
+
+    fn ink(&self, theme: Theme) -> Rgb {
+        self.contrast.map_or(ink(theme), |colors| colors.text)
+    }
+
+    fn tone(&self, theme: Theme, role: Role, light: u8, dark: u8) -> Rgb {
+        let value = if theme == Theme::Light { light } else { dark };
+        self.contrast
+            .map_or(Rgb(value, value, value), |colors| colors.role(role))
+    }
+
+    fn marks(&self, colors: &Prefs, theme: Theme) -> Marks {
+        self.contrast
+            .map_or_else(|| colors.marks(theme), |colors| colors.marks())
+    }
+
+    fn on_highlight(&self, normal: Rgb) -> Rgb {
+        self.contrast.map_or(normal, |colors| colors.highlight_text)
+    }
+
+    unsafe fn selected_text(
+        &self,
+        layout: &IDWriteTextLayout,
+        range: std::ops::Range<usize>,
+        (x, y): (f32, f32),
+        marks: Marks,
+    ) {
+        for mark in text_hit::rects(layout, range, x, y) {
+            let bounds = rect(
+                mark.left,
+                mark.top,
+                mark.left + mark.width,
+                mark.top + mark.height,
+            );
+            unsafe {
+                self.fill(bounds, marks.select);
+                self.device
+                    .PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+                self.set(marks.select_ink);
+                self.device.DrawTextLayout(
+                    point(x, y),
+                    layout,
+                    self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+                self.device.PopAxisAlignedClip();
+            }
+        }
+    }
+
     fn frame(
         &self,
         factory: &ID2D1Factory,
@@ -614,20 +680,20 @@ impl SheetPaint<'_> {
 
     unsafe fn draw(&self, factory: &ID2D1Factory, scene: &Scene<'_>, theme: Theme) {
         unsafe {
-            self.fill(self.bounds, paper(theme));
+            self.fill(self.bounds, self.paper(theme));
             if let Sheet::Panel(panel) = scene.sheet {
                 self.draw_panel(scene, panel, theme);
                 return;
             }
-            let secondary = gray(theme, 0x6B, 0x9A);
+            let secondary = self.tone(theme, Role::Text, 0x6B, 0x9A);
             let icons = if scene.active {
-                gray(theme, 0x48, 0xC0)
+                self.tone(theme, Role::Button, 0x48, 0xC0)
             } else {
-                gray(theme, 0x9A, 0x6E)
+                self.tone(theme, Role::Disabled, 0x9A, 0x6E)
             };
             let strip = self.grid.snap(32.0);
             let body_left = self.grid.snap(scene.sidebar.width(self.grid));
-            let marks = scene.colors.marks(theme);
+            let marks = self.marks(&scene.colors, theme);
             match scene.sheet {
                 Sheet::Empty => {
                     let label = "Open a document";
@@ -652,7 +718,7 @@ impl SheetPaint<'_> {
                         self.set(if scene.open_hover {
                             secondary
                         } else {
-                            ink(theme)
+                            self.ink(theme)
                         });
                         self.device.DrawTextLayout(
                             point(left, top),
@@ -755,7 +821,7 @@ impl SheetPaint<'_> {
                                     self.bounds.right.min(paper_left + pdf.layout.width as f32),
                                     bottom + self.grid.stroke(1.0),
                                 ),
-                                gray(theme, 0xE6, 0x33),
+                                self.tone(theme, Role::Text, 0xE6, 0x33),
                             );
                         }
                     }
@@ -764,7 +830,7 @@ impl SheetPaint<'_> {
                 Sheet::Flow(..) => {
                     if let Some(flow) = self.flow {
                         self.clip_paper(strip);
-                        self.set(ink(theme));
+                        self.set(self.ink(theme));
                         let top = strip + 64.0 - self.grid.snap(scene.scroll);
                         for (index, paragraph) in flow.paragraphs.iter().enumerate() {
                             let y = top + paragraph.y;
@@ -788,7 +854,7 @@ impl SheetPaint<'_> {
                                         let back =
                                             if current { marks.accent } else { marks.select };
                                         let fore = if current {
-                                            paper(theme)
+                                            self.paper(theme)
                                         } else {
                                             marks.select_ink
                                         };
@@ -806,7 +872,7 @@ impl SheetPaint<'_> {
                                         );
                                         self.device.PopAxisAlignedClip();
                                     }
-                                    self.set(ink(theme));
+                                    self.set(self.ink(theme));
                                 };
                                 if let Some(range) = scene.selection.and_then(|selection| {
                                     selection.flow_range(index, paragraph.text.len())
@@ -844,7 +910,7 @@ impl SheetPaint<'_> {
                 self.draw_sidebar(scene, theme, body_left);
             }
             if scene.center == 56.0 {
-                self.sidebar_icon(icons, paper(theme));
+                self.sidebar_icon(icons, self.paper(theme));
             }
             self.theme_icon(scene.center, theme, icons);
             self.caption(scene, theme, false);
@@ -870,7 +936,7 @@ impl SheetPaint<'_> {
                         &name,
                         self.label,
                         rect(left, self.grid.snap(8.0), right, self.grid.snap(24.0)),
-                        blend(paper(theme), ink(theme), scene.title_alpha),
+                        blend(self.paper(theme), self.ink(theme), scene.title_alpha),
                     );
                     let x = left + width + 6.0;
                     let y = self.grid.snap(12.0);
@@ -892,7 +958,7 @@ impl SheetPaint<'_> {
                     self.status(
                         &format!("{page} of {}", pdf.layout.len()),
                         position_right,
-                        blend(paper(theme), secondary, scene.title_alpha),
+                        blend(self.paper(theme), secondary, scene.title_alpha),
                     );
                 } else if matches!(scene.sheet, Sheet::Flow(..)) {
                     let percent = if self.max_scroll == 0.0 {
@@ -903,12 +969,12 @@ impl SheetPaint<'_> {
                     self.status(
                         &format!("{percent:.0}%"),
                         position_right,
-                        blend(paper(theme), secondary, scene.title_alpha),
+                        blend(self.paper(theme), secondary, scene.title_alpha),
                     );
                 }
             }
             if let Some([l, t, r, b]) = scene.keyboard_focus {
-                self.focus(rect(l + 1.0, t + 1.0, r - 1.0, b - 1.0), ink(theme));
+                self.focus(rect(l + 1.0, t + 1.0, r - 1.0, b - 1.0), self.ink(theme));
             }
             if let Some(menu) = scene.menu {
                 self.draw_menu(
@@ -956,7 +1022,11 @@ impl SheetPaint<'_> {
         } else {
             colors.select
         };
-        let fore = if current { paper } else { colors.select_ink };
+        let fore = if current {
+            self.paper(theme)
+        } else {
+            colors.select_ink
+        };
         let luminance = |r: u8, g: u8, b: u8| {
             (54 * i32::from(r) + 183 * i32::from(g) + 19 * i32::from(b)) / 256
         };
@@ -1019,25 +1089,12 @@ impl SheetPaint<'_> {
             let right = self.grid.snap(field.1);
             let top = self.grid.snap(6.0);
             let bottom = self.grid.snap(26.0);
-            let secondary = gray(theme, 0x6B, 0x9A);
+            let secondary = self.tone(theme, Role::Text, 0x6B, 0x9A);
             self.device
                 .PushAxisAlignedClip(&rect(left, top, right, bottom), D2D1_ANTIALIAS_MODE_ALIASED);
             if let Ok((layout, offset, caret)) =
                 find_layout(self.text, self.body, bar, right - left)
             {
-                if bar.focused && active && bar.composing.is_empty() {
-                    for mark in text_hit::rects(&layout, bar.selection(), left - offset, top) {
-                        self.fill(
-                            rect(
-                                mark.left,
-                                mark.top,
-                                mark.left + mark.width,
-                                mark.top + mark.height,
-                            ),
-                            marks.select,
-                        );
-                    }
-                }
                 if bar.query.is_empty() && bar.composing.is_empty() {
                     self.text(
                         "Find",
@@ -1046,13 +1103,16 @@ impl SheetPaint<'_> {
                         secondary,
                     );
                 } else {
-                    self.set(ink(theme));
+                    self.set(self.ink(theme));
                     self.device.DrawTextLayout(
                         point(left - offset, top),
                         &layout,
                         self.brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                     );
+                }
+                if bar.focused && active && bar.composing.is_empty() {
+                    self.selected_text(&layout, bar.selection(), (left - offset, top), marks);
                 }
                 if bar.focused
                     && active
@@ -1061,7 +1121,7 @@ impl SheetPaint<'_> {
                     let x = self.grid.snap(left - offset + caret) + self.grid.stroke(1.0);
                     self.fill(
                         rect(x, top + 1.0, x + self.grid.stroke(1.0), bottom - 1.0),
-                        ink(theme),
+                        self.ink(theme),
                     );
                 }
             }
@@ -1083,11 +1143,14 @@ impl SheetPaint<'_> {
         }
         let sidebar = scene.sidebar;
         let width = self.grid.snap(sidebar.content_width(self.grid));
-        let accent = scene.colors.marks(theme).accent;
+        let accent = self.contrast.map_or_else(
+            || scene.colors.marks(theme).accent,
+            |colors| colors.highlight,
+        );
         let pdf = matches!(scene.sheet, Sheet::Pdf(_));
-        let ink = ink(theme);
-        let muted = gray(theme, 0x6B, 0x9A);
-        let divider = gray(theme, 0xD4, 0x3B);
+        let ink = self.ink(theme);
+        let muted = self.tone(theme, Role::Text, 0x6B, 0x9A);
+        let divider = self.tone(theme, Role::Text, 0xD4, 0x3B);
         unsafe {
             let edge = self.grid.stroke(1.0);
             self.fill(
@@ -1181,15 +1244,31 @@ impl SheetPaint<'_> {
                         if y >= self.bounds.bottom {
                             break;
                         }
-                        let color = if row.active {
+                        let hover = sidebar.hover_alpha(super::sidebar::Hit::Outline(index));
+                        let mut color = if row.active {
                             ink
                         } else {
-                            blend(
-                                muted,
-                                ink,
-                                sidebar.hover_alpha(super::sidebar::Hit::Outline(index)),
-                            )
+                            blend(muted, ink, hover)
                         };
+                        if let Some(colors) = self.contrast
+                            && hover > 0.0
+                        {
+                            self.set(blend(colors.paper, colors.highlight, hover));
+                            self.device.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: rect(
+                                        self.grid.snap(12.0),
+                                        self.grid.snap(y - 3.0),
+                                        self.grid.snap(width - 12.0),
+                                        self.grid.snap(y - row.padding + row.height),
+                                    ),
+                                    radiusX: 4.0,
+                                    radiusY: 4.0,
+                                },
+                                self.brush,
+                            );
+                            color = blend(color, colors.highlight_text, hover);
+                        }
                         if let Some(number) = &row.number {
                             self.write(number, row.x, y, color, row.active);
                         }
@@ -1280,9 +1359,9 @@ impl SheetPaint<'_> {
         let low = |x| snap(x) + weight / 2.0;
         let high = |x| snap(x) - weight / 2.0;
         let icons = if scene.active {
-            gray(theme, 0x1B, 0xE6)
+            self.tone(theme, Role::Text, 0x1B, 0xE6)
         } else {
-            gray(theme, 0x9A, 0x6E)
+            self.tone(theme, Role::Disabled, 0x9A, 0x6E)
         };
         for (button, code) in [(1, HTCLOSE), (2, HTMAXBUTTON), (3, HTMINBUTTON)] {
             if only_close && code != HTCLOSE {
@@ -1296,25 +1375,29 @@ impl SheetPaint<'_> {
                 .map_or(f64::from(u8::from(hover)), |alpha| {
                     alpha[button as usize - 1]
                 });
-            let bg = if code == HTCLOSE {
+            let glyph = self.on_highlight(if code == HTCLOSE {
+                Rgb(255, 255, 255)
+            } else {
+                icons
+            });
+            let glyph = blend(icons, glyph, amt);
+            let bg = if let Some(colors) = self.contrast {
+                colors.highlight
+            } else if code == HTCLOSE {
                 if hover && scene.pressed {
                     Rgb(200, 61, 47)
                 } else {
                     Rgb(196, 43, 28)
                 }
             } else {
-                gray(theme, 0xF5, 0x28)
+                self.tone(theme, Role::Highlight, 0xF5, 0x28)
             };
-            let bg = blend(paper(theme), bg, amt);
+            let bg = blend(self.paper(theme), bg, amt);
             unsafe {
                 if amt > 0.0 {
                     self.fill(rect(left, 0.0, right, snap(32.0)), bg);
                 }
-                self.set(if code == HTCLOSE {
-                    blend(icons, Rgb(255, 255, 255), amt)
-                } else {
-                    icons
-                });
+                self.set(glyph);
                 match code {
                     HTMINBUTTON => self.line(
                         point(snap(x - 5.0), low(16.0)),
@@ -1340,7 +1423,7 @@ impl SheetPaint<'_> {
                                 None::<&ID2D1StrokeStyle>,
                             );
                             self.fill(square(0.0, 0.0).rect, bg);
-                            self.set(icons);
+                            self.set(glyph);
                         }
                         self.device.DrawRoundedRectangle(
                             &square(0.0, 0.0),
@@ -1562,11 +1645,6 @@ unsafe fn font_format(
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         Ok(format)
     }
-}
-
-fn gray(theme: Theme, light: u8, dark: u8) -> Rgb {
-    let v = if theme == Theme::Light { light } else { dark };
-    Rgb(v, v, v)
 }
 
 fn blend(a: Rgb, b: Rgb, t: f64) -> Rgb {
@@ -2061,6 +2139,21 @@ mod tests {
         }
         {
             let mut state = state.borrow_mut();
+            state.contrast = Some(super::super::contrast::NIGHT_SKY);
+            state.painter.reset_target();
+            state.paint(hwnd, grid, false);
+        }
+        wait_for_reader(&state, hwnd);
+        super::super::menu::show(hwnd, &state, None, true);
+        capture("high-contrast", Theme::Light);
+        {
+            let mut state = state.borrow_mut();
+            state.menu = None;
+            state.contrast = None;
+            state.painter.reset_target();
+        }
+        {
+            let mut state = state.borrow_mut();
             state.toggle_sidebar(hwnd);
             state.open_find(hwnd);
             state
@@ -2531,6 +2624,7 @@ mod tests {
             let scene = Scene {
                 keyboard_focus: None,
                 title_alpha: 0.0,
+                contrast: None,
                 caption_alpha: None,
                 sheet: &Sheet::Empty,
                 name: "",
@@ -2591,6 +2685,7 @@ mod tests {
                 body: &painter.body,
                 moon: &painter.moon,
                 rounded: &painter.rounded,
+                contrast: None,
                 grid,
                 bounds,
                 flow: None,

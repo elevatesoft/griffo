@@ -11,8 +11,8 @@ use crate::{
 
 impl SheetPaint<'_> {
     pub(super) unsafe fn draw_panel(&self, scene: &Scene<'_>, panel: &Panel, theme: Theme) {
-        let ink = ink(theme);
-        let sub = gray(theme, 0x6B, 0x9A);
+        let ink = self.ink(theme);
+        let sub = self.tone(theme, Role::Text, 0x6B, 0x9A);
         unsafe {
             self.caption(scene, theme, true);
             self.text(panel.title(), self.label, rect(24.0, 8.0, 190.0, 24.0), ink);
@@ -75,7 +75,7 @@ impl SheetPaint<'_> {
                         let color = if panel.pressed == Some(action) {
                             sub
                         } else {
-                            panel.values.colors.marks(theme).accent
+                            self.marks(&panel.values.colors, theme).accent
                         };
                         let width = self.write(text, 152.0, top, color, false);
                         let weight = self.grid.stroke(if panel.hover == Some(action) {
@@ -104,8 +104,16 @@ impl SheetPaint<'_> {
                         let top = panel.row_top(index);
                         if (32.0 - 28.0..self.bounds.bottom).contains(&top) {
                             let action = Control::Notice(index);
-                            if [panel.hover, panel.focus].contains(&Some(action)) {
-                                self.set(gray(theme, 0xD4, 0x4F));
+                            let lit = [panel.hover, panel.focus].contains(&Some(action));
+                            let tint = |normal| {
+                                if lit {
+                                    self.on_highlight(normal)
+                                } else {
+                                    normal
+                                }
+                            };
+                            if lit {
+                                self.set(self.tone(theme, Role::Highlight, 0xD4, 0x4F));
                                 self.device.FillRoundedRectangle(
                                     &D2D1_ROUNDED_RECT {
                                         rect: rect(16.0, top, 476.0, top + 28.0),
@@ -115,30 +123,12 @@ impl SheetPaint<'_> {
                                     self.brush,
                                 );
                             }
-                            self.word(&notice.name, 24.0, top + 4.0, ink);
-                            self.word(&notice.license, 316.0, top + 4.0, sub);
+                            self.word(&notice.name, 24.0, top + 4.0, tint(ink));
+                            self.word(&notice.license, 316.0, top + 4.0, tint(sub));
                         }
                         if let Some(row) = &panel.expanded
                             && row.index == index
                         {
-                            if let Some((start, end)) = row.selection {
-                                for mark in text_hit::rects(
-                                    &row.layout,
-                                    start.min(end)..start.max(end),
-                                    24.0,
-                                    top + 36.0,
-                                ) {
-                                    self.fill(
-                                        rect(
-                                            mark.left,
-                                            mark.top,
-                                            mark.left + mark.width,
-                                            mark.top + mark.height,
-                                        ),
-                                        panel.values.colors.marks(theme).select,
-                                    );
-                                }
-                            }
                             self.set(ink);
                             self.device.DrawTextLayout(
                                 point(24.0, top + 36.0),
@@ -146,6 +136,14 @@ impl SheetPaint<'_> {
                                 self.brush,
                                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                             );
+                            if let Some((start, end)) = row.selection {
+                                self.selected_text(
+                                    &row.layout,
+                                    start.min(end)..start.max(end),
+                                    (24.0, top + 36.0),
+                                    self.marks(&panel.values.colors, theme),
+                                );
+                            }
                         }
                     }
                     let max = panel.max_scroll(self.bounds.bottom);
@@ -168,10 +166,10 @@ impl SheetPaint<'_> {
     }
 
     unsafe fn draw_settings(&self, panel: &Panel, theme: Theme) {
-        let ink = ink(theme);
-        let sub = gray(theme, 0x6B, 0x9A);
-        let line = gray(theme, 0xC8, 0x3D);
-        let marks = panel.values.colors.marks(theme);
+        let ink = self.ink(theme);
+        let sub = self.tone(theme, Role::Text, 0x6B, 0x9A);
+        let line = self.tone(theme, Role::Text, 0xC8, 0x3D);
+        let marks = self.marks(&panel.values.colors, theme);
         unsafe {
             for (label, y) in [
                 ("Appearance", 58.0),
@@ -402,7 +400,7 @@ impl SheetPaint<'_> {
         }
         let y = top + (bottom - top - length) * scroll / max;
         unsafe {
-            self.set(gray(theme, 0x8A, 0x8C));
+            self.set(self.tone(theme, Role::Text, 0x8A, 0x8C));
             self.device.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: rect(482.0, y, 488.0, y + length),
