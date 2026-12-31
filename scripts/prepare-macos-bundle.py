@@ -89,7 +89,7 @@ def notice_files(package):
     return chosen, sorted(set(paths))
 
 
-def rust_notices():
+def rust_notices(omit=()):
     rustc = os.environ.get("RUSTC", "rustc")
     version = subprocess.check_output([rustc, "--version"], text=True).split()[1]
     sysroot = Path(subprocess.check_output([rustc, "--print", "sysroot"], text=True).strip())
@@ -108,7 +108,7 @@ def rust_notices():
     body = re.sub(r"</(?:p|h[1-6]|summary)>", "\n\n", body)
     body = re.sub(r"<li>", "\n- ", body)
     texts = [html.unescape(re.sub(r"<[^>]+>", "", body)).strip()]
-    for license in sorted(licenses - {"AND", "OR", "WITH"}):
+    for license in sorted(licenses - {"AND", "OR", "WITH"} - set(omit)):
         path = {"MIT": sysroot / "LICENSE-MIT", "Apache-2.0": sysroot / "LICENSE-APACHE"}.get(license)
         if path is None or not path.is_file():
             path = root / "licenses" / f"{license}.txt"
