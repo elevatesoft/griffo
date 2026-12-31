@@ -168,6 +168,11 @@ pub(super) unsafe fn sync_theme(shell: &Shell) {
             }
             css(panel.root, c"scene");
             css(panel.root, c"settings-panel");
+            if shell.reduced() {
+                css(panel.root, c"still");
+            } else {
+                gtk::gtk_widget_remove_css_class(panel.root, c"still".as_ptr());
+            }
             if !panel.body.get().is_null() {
                 if was_dark != shell.dark.get()
                     && (panel.page.get() == Page::About || panel.page.get() == Page::Settings)

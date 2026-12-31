@@ -702,6 +702,11 @@ impl Shell {
                 [
                     c"scene".as_ptr(),
                     if dark { c"dark" } else { c"light" }.as_ptr(),
+                    if reduced {
+                        c"still".as_ptr()
+                    } else {
+                        ptr::null()
+                    },
                     ptr::null(),
                 ]
                 .as_ptr()
