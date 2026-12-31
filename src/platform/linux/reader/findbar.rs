@@ -31,6 +31,7 @@ impl FindBar {
     pub unsafe fn connect(&self, shell: *mut Shell) {
         unsafe {
             connect!(self.entry, c"changed", changed, shell);
+            connect!(self.entry, c"activate", activated, shell);
             let keys = gtk::gtk_event_controller_key_new();
             connect!(keys, c"key-pressed", key, shell);
             gtk::gtk_widget_add_controller(self.entry, keys);
@@ -75,6 +76,11 @@ unsafe extern "C" fn changed(entry: *mut gtk::GtkEditable, data: *mut c_void) {
         let text = CStr::from_ptr(gtk::gtk_editable_get_text(entry)).to_string_lossy();
         shell.reader.find_changed(shell, &text);
     }
+}
+
+/// The field keeps Return for itself, so the key handler only sees it with Shift.
+unsafe extern "C" fn activated(_: *mut gtk::GtkEntry, data: *mut c_void) {
+    unsafe { (&*data.cast::<Shell>()).reader.step_find(true) }
 }
 
 unsafe extern "C" fn key(
