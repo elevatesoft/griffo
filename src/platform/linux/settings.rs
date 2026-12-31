@@ -11,7 +11,11 @@ use gdk4_sys as gdk;
 use gtk4_sys as gtk;
 use pango_sys as pango;
 
-use super::{APP_ID, Appearance, Desktop, Shell, connect, css, label};
+use super::{
+    APP_ID, Appearance, Desktop, Shell, connect, css,
+    icons::{self, Icon},
+    label,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -79,19 +83,25 @@ pub(super) unsafe fn open(shell: &Shell) {
         let corner = button("About");
         css(corner, c"corner");
         gtk::gtk_widget_set_valign(corner, gtk::GTK_ALIGN_CENTER);
-        let end = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 16);
+        let end = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 12);
         gtk::gtk_widget_set_halign(end, gtk::GTK_ALIGN_END);
         gtk::gtk_widget_set_margin_end(
             end,
             match shell.desktop {
                 Desktop::Gnome => 12,
                 Desktop::Plasma => 5,
-                Desktop::Server => 16,
+                Desktop::Server => 12,
             },
         );
         gtk::gtk_box_append(end.cast(), corner);
         if shell.desktop != Desktop::Server {
-            let close = gtk::gtk_button_new_from_icon_name(c"window-close-symbolic".as_ptr());
+            let (icon, size) = if shell.desktop == Desktop::Plasma {
+                (Icon::PlasmaClose, 18)
+            } else {
+                (Icon::Close, 24)
+            };
+            let close = gtk::gtk_button_new();
+            gtk::gtk_button_set_child(close.cast(), icons::new(icon, size, size));
             css(close, c"caption");
             css(close, c"close");
             label(close, c"Close Preferences");
@@ -369,7 +379,7 @@ impl Panel {
                 let field = button(&name);
                 css(field, c"font-field");
                 gtk::gtk_label_set_xalign(gtk::gtk_button_get_child(field.cast()).cast(), 0.0);
-                put(body, field, 152, y, 316, 22);
+                put(body, field, 152, y, 316, 23);
                 clicked(field, move || {
                     (*data).extra.set(Some(Extra::Font));
                     (*data).render();
@@ -380,7 +390,7 @@ impl Panel {
             css(entry, c"font-field");
             label(entry, c"Filter interface fonts");
             gtk::gtk_entry_set_placeholder_text(entry.cast(), c"System font".as_ptr());
-            put(body, entry, 152, y, 316, 22);
+            put(body, entry, 152, y, 316, 23);
             gobject_sys::g_object_set_data(body.cast(), c"font-entry".as_ptr(), entry.cast());
             let list = gtk::gtk_box_new(gtk::GTK_ORIENTATION_VERTICAL, 0);
             let scroller = gtk::gtk_scrolled_window_new();
@@ -390,8 +400,9 @@ impl Panel {
                 gtk::GTK_POLICY_NEVER,
                 gtk::GTK_POLICY_AUTOMATIC,
             );
+            gtk::gtk_scrolled_window_set_overlay_scrolling(scroller.cast(), 0);
             gtk::gtk_scrolled_window_set_child(scroller.cast(), list);
-            put(body, scroller, 144, y + 62, 344, 200);
+            put(body, scroller, 144, y + 62, 348, 200);
             let default = self.font_button("System font", None);
             put(body, default, 144, y + 28, 332, 28);
             for name in available {
@@ -404,6 +415,7 @@ impl Panel {
                 c"system-font-row".as_ptr(),
                 default.cast(),
             );
+            set_font_candidate(entry, default);
             connect!(entry, c"changed", filter_font, list);
             connect!(entry, c"activate", activate_font, list);
             let keys = gtk::gtk_event_controller_key_new();
@@ -643,8 +655,8 @@ unsafe fn families(widget: *mut gtk::GtkWidget) -> Vec<String> {
 unsafe fn choice_row(body: *mut gtk::GtkWidget, name: &str, y: i32) -> *mut gtk::GtkWidget {
     unsafe {
         put(body, text(name), 24, y, 124, 20);
-        let row = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 20);
-        put(body, row, 152, y, -1, 20);
+        let row = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 12);
+        put(body, row, 148, y, -1, 20);
         row
     }
 }
@@ -685,6 +697,7 @@ fn c_string(value: &str) -> CString {
 unsafe fn button(value: &str) -> *mut gtk::GtkWidget {
     unsafe {
         let widget = gtk::gtk_button_new_with_label(c_string(value).as_ptr());
+        gtk::gtk_widget_set_focus_on_click(widget, 0);
         css(widget, c"quiet-button");
         widget
     }

@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -39,7 +40,10 @@ def prepare(destination):
 
     for package in tools.runtime_packages(TARGET, metadata):
         name, version = package["name"], package["version"]
-        label, paths = tools.notice_files(package)
+        license, paths = tools.notice_files(package)
+        if license == "BSD-3-Clause AND MIT":
+            license = "MIT AND BSD"
+        label = re.sub(r"\b(BSD|Apache|Unicode)-", r"\1 ", license).replace(" AND ", " and ")
         add("Griffo" if name == "griffo" else name, version, label, f"{name}-{version}.txt",
             [path.read_text(encoding="utf-8") for path in paths])
         if asset := tools.EMBEDDED.get(name):
@@ -48,7 +52,7 @@ def prepare(destination):
             add(asset_name, "", asset_label, f"{name}-{version}-assets.txt",
                 [source.read_text(encoding="utf-8")])
     version, texts = tools.rust_notices(RUST_OMIT)
-    add("Rust standard library", version, "MIT OR Apache-2.0", "rust-std.txt", texts)
+    add("Rust standard library", version, "MIT or Apache 2.0", "rust-std.txt", texts)
     entries.sort(key=lambda row: (row[0] != "Griffo", row[0].casefold(), row[1]))
     (notices / "index.tsv").write_text(
         "".join("\t".join(row) + "\n" for row in entries), encoding="utf-8"
