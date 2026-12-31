@@ -180,6 +180,9 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         gtk::gtk_window_set_icon_name(window.cast(), APP_ID.as_ptr());
         gtk::gtk_window_set_default_size(window.cast(), 480, 621 + desktop.strip());
         css(window, c"griffo");
+        if gdk::gdk_display_is_composited(gtk::gtk_widget_get_display(window)) == 0 {
+            css(window, c"flat");
+        }
         css(
             window,
             match desktop {
