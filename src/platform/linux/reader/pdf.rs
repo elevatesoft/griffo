@@ -7,7 +7,7 @@ use std::{
 use cairo_sys as cairo;
 
 use crate::{
-    colors,
+    colors::{self, Rgb},
     document::{Glyph, OpenError, Page, PageContentBounds, PageRect, Raster, Theme, raster_bytes},
     find::Find,
     reader::{
@@ -138,6 +138,89 @@ impl Image {
         safe
     }
 
+    /// Draws `at` again with `back` as its paper and `fore` as its ink.
+    unsafe fn repaint(
+        &self,
+        cr: *mut cairo::cairo_t,
+        frame: PageRect,
+        at: PageRect,
+        theme: Theme,
+        back: Rgb,
+        fore: Rgb,
+    ) {
+        let (sx, sy) = (
+            self.width as f64 / frame.width,
+            self.height as f64 / frame.height,
+        );
+        let edge = |value: f64, limit: usize| (value.round().max(0.) as usize).min(limit);
+        let left = edge((at.x - frame.x) * sx, self.width);
+        let right = edge((at.x + at.width - frame.x) * sx, self.width);
+        let top = edge((at.y - frame.y) * sy, self.height);
+        let bottom = edge((at.y + at.height - frame.y) * sy, self.height);
+        let data = unsafe {
+            cairo::cairo_surface_flush(self.surface);
+            cairo::cairo_image_surface_get_data(self.surface)
+        };
+        if left >= right || top >= bottom || data.is_null() {
+            return;
+        }
+        let data = unsafe { std::slice::from_raw_parts(data, self.bytes) };
+        let light = |Rgb(r, g, b): Rgb| {
+            (54 * usize::from(r) + 183 * usize::from(g) + 19 * usize::from(b)) / 256
+        };
+        let lights: Vec<usize> = data
+            .chunks_exact(self.bytes / self.height)
+            .take(bottom)
+            .skip(top)
+            .flat_map(|row| &row.as_chunks::<4>().0[left..right])
+            .map(|&pixel| {
+                let [_, r, g, b] = u32::from_ne_bytes(pixel).to_be_bytes();
+                light(Rgb(r, g, b))
+            })
+            .collect();
+        let mut counts = [0_usize; 256];
+        for &value in &lights {
+            counts[value] += 1;
+        }
+        let blank = (0..256).max_by_key(|&value| counts[value]).unwrap_or(0) as f64;
+        let reach = (0..256)
+            .filter(|&value| counts[value] > 0)
+            .map(|value| value as f64 - blank)
+            .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap_or(0.);
+        let reach = if reach.abs() < 48. {
+            light(colors::ink(theme)) as f64 - light(colors::paper(theme)) as f64
+        } else {
+            reach
+        };
+        let rgba = lights
+            .into_iter()
+            .flat_map(|value| {
+                let Rgb(r, g, b) = back.mix(fore, (value as f64 - blank) / reach);
+                [r, g, b, 255]
+            })
+            .collect();
+        if let Some(image) = Image::new(Raster {
+            width: right - left,
+            height: bottom - top,
+            rgba,
+        }) {
+            let at = PageRect {
+                x: frame.x + left as f64 / sx,
+                y: frame.y + top as f64 / sy,
+                width: (right - left) as f64 / sx,
+                height: (bottom - top) as f64 / sy,
+            };
+            unsafe {
+                cairo::cairo_save(cr);
+                cairo::cairo_rectangle(cr, at.x, at.y, at.width, at.height);
+                cairo::cairo_clip(cr);
+                image.draw(cr, at);
+                cairo::cairo_restore(cr);
+            }
+        }
+    }
+
     pub unsafe fn draw(&self, cr: *mut cairo::cairo_t, frame: PageRect) {
         unsafe {
             cairo::cairo_save(cr);
@@ -258,55 +341,60 @@ impl Pdf {
         Some(self.layout.source_y(slot, rect.y))
     }
 
+    /// Paints selected text and matches over the page, with the letters in their own color.
     unsafe fn marks(
         &self,
         cr: *mut cairo::cairo_t,
         slot: usize,
-        top: f64,
-        accent: colors::Rgb,
-        select: colors::Rgb,
+        image: &Image,
+        frame: PageRect,
+        theme: Theme,
+        marks: &colors::Marks,
     ) {
-        unsafe {
-            let page = self.layout.page(slot);
-            let frame = self.layout.image_frame(slot, true);
-            let scale = frame.width / page.width;
-            let rectangle = |rect: PageRect| {
-                cairo::cairo_rectangle(
-                    cr,
-                    frame.x + rect.x * scale,
-                    frame.y + rect.y * scale - top,
-                    rect.width * scale,
-                    rect.height * scale,
-                );
-            };
-            if let Some(find) = &self.find {
-                for (index, hit) in find.on_page(page.index).iter().enumerate() {
-                    let current = find.current == Some((page.index, index));
-                    for &rect in &hit.rects {
-                        rectangle(rect);
-                    }
-                    source(cr, select, 0.66);
-                    if current {
-                        cairo::cairo_fill_preserve(cr);
-                        source(cr, accent, 1.);
-                        cairo::cairo_set_line_width(cr, 1.);
+        let page = self.layout.page(slot);
+        let scale = frame.width / page.width;
+        let recolor = |rects: &[PageRect], back, fore, outline: bool| {
+            for rect in rects {
+                let at = PageRect {
+                    x: frame.x + rect.x * scale,
+                    y: frame.y + rect.y * scale,
+                    width: rect.width * scale,
+                    height: rect.height * scale,
+                };
+                unsafe {
+                    image.repaint(cr, frame, at, theme, back, fore);
+                    if outline {
+                        source(cr, colors::ink(theme));
+                        cairo::cairo_set_line_width(cr, 2.);
+                        cairo::cairo_rectangle(cr, at.x, at.y, at.width, at.height);
                         cairo::cairo_stroke(cr);
-                    } else {
-                        cairo::cairo_fill(cr);
                     }
                 }
             }
-            if let Some(glyphs) = self.selected(slot) {
-                for line in selection::line_rects(glyphs.iter().map(|glyph| PageRect {
-                    x: glyph.x,
-                    y: glyph.y,
-                    width: glyph.width,
-                    height: glyph.height,
-                })) {
-                    rectangle(line);
+        };
+        if let Some(glyphs) = self.selected(slot) {
+            let lines = selection::line_rects(glyphs.iter().map(|glyph| PageRect {
+                x: glyph.x,
+                y: glyph.y,
+                width: glyph.width,
+                height: glyph.height,
+            }));
+            recolor(&lines, marks.select, marks.select_ink, false);
+        }
+        if let Some(find) = &self.find {
+            for (index, hit) in find.on_page(page.index).iter().enumerate() {
+                if find.current != Some((page.index, index)) {
+                    let lines = selection::line_rects(hit.rects.iter().copied());
+                    recolor(&lines, marks.select, marks.select_ink, false);
                 }
-                source(cr, select, 0.66);
-                cairo::cairo_fill(cr);
+            }
+            if let Some((current, _)) = find.current
+                && current == page.index
+                && let Some(hit) = find.current_hit()
+            {
+                let lines = selection::line_rects(hit.rects.iter().copied());
+                let paper = colors::paper(theme);
+                recolor(&lines, marks.accent, paper, marks.outline_current);
             }
         }
     }
@@ -478,19 +566,11 @@ impl Pdf {
                     let mut image_frame = self.layout.image_frame(slot, safe);
                     image_frame.y -= top;
                     image.draw(cr, image_frame);
-                    if safe {
-                        self.marks(cr, slot, top, marks.accent, marks.select);
-                    }
+                    self.marks(cr, slot, image, image_frame, theme, &marks);
                 } else if self.failed.contains(&key) {
-                    let colors::Rgb(r, g, b) = colors::ink(theme);
-                    cairo::cairo_set_source_rgb(
-                        cr,
-                        f64::from(r) / 255.,
-                        f64::from(g) / 255.,
-                        f64::from(b) / 255.,
-                    );
+                    source(cr, colors::ink(theme));
                     cairo::cairo_move_to(cr, 56., frame.y - top + 56.);
-                    cairo::cairo_show_text(cr, c"This page could not be read.".as_ptr());
+                    cairo::cairo_show_text(cr, c"This page can’t be read.".as_ptr());
                 }
                 cairo::cairo_restore(cr);
                 if slot + 1 < self.layout.len() {
@@ -515,14 +595,13 @@ impl Pdf {
     }
 }
 
-unsafe fn source(cr: *mut cairo::cairo_t, colors::Rgb(r, g, b): colors::Rgb, alpha: f64) {
+unsafe fn source(cr: *mut cairo::cairo_t, Rgb(r, g, b): Rgb) {
     unsafe {
-        cairo::cairo_set_source_rgba(
+        cairo::cairo_set_source_rgb(
             cr,
             f64::from(r) / 255.,
             f64::from(g) / 255.,
             f64::from(b) / 255.,
-            alpha,
         )
     }
 }
