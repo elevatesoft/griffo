@@ -300,3 +300,4 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
 .griffo .scene .flow-paper text selection { background: #d4d4d4; color: #000; }
 .griffo .scene.dark .flow-paper text selection { background: #4f4f4f; color: #e6e6e6; }
 .griffo .still.still * { transition: none; }
+.griffo .scene:drop(active) { box-shadow: none; }
