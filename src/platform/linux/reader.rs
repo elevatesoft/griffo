@@ -68,6 +68,7 @@ impl Reader {
             let sidebar = sidebar::Sidebar::new(row);
             let position = gtk::gtk_label_new(ptr::null());
             let findbar = findbar::FindBar::new();
+            css(position, c"position");
             gtk::gtk_widget_set_opacity(position, 0.);
             let viewport = gtk::gtk_overlay_new();
             gtk::gtk_widget_set_hexpand(viewport, 1);
@@ -90,6 +91,8 @@ impl Reader {
             css(bar, c"page-scroll");
             gtk::gtk_widget_set_halign(bar, gtk::GTK_ALIGN_END);
             gtk::gtk_widget_set_visible(bar, 0);
+            gtk::gtk_widget_set_opacity(bar, 0.);
+            gtk::gtk_widget_set_can_target(bar, 0);
             gtk::gtk_overlay_add_overlay(viewport.cast(), bar);
             let (pipe, mut wake) = UnixStream::pair().expect("could not create reader wakeup");
             pipe.set_nonblocking(true)
@@ -480,7 +483,6 @@ impl Reader {
                     gio::g_action_map_lookup_action(shell.window.cast(), c"show-folder".as_ptr());
                 gio::g_simple_action_set_enabled(action.cast(), 1);
             }
-            shell.show_title();
         }
     }
 

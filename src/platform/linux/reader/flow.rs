@@ -39,6 +39,9 @@ pub(super) struct Flow {
     paper: Cell<f64>,
 }
 
+/// Document lengths are points, 72 to an inch. The window has 96 pixels to an inch.
+const PX: f64 = 96. / 72.;
+
 #[derive(PartialEq, Eq, Hash)]
 struct Style {
     font: Option<std::sync::Arc<str>>,
@@ -154,15 +157,26 @@ impl Flow {
         unsafe {
             self.parts.borrow_mut().extend(doc.blocks);
             if gtk::gtk_widget_get_visible(self.scroll) == 0 {
-                self.paper.set(doc.width.unwrap_or(576.).clamp(360., 900.));
+                self.paper
+                    .set(doc.width.map_or(576., |width| width * PX).clamp(360., 900.));
                 gtk::gtk_widget_set_visible(self.scroll, 1);
                 self.resize();
+                self.show_position(shell);
             }
             if self.idle.get() == 0 {
                 self.idle.set(glib_sys::g_idle_add(
                     Some(append_blocks),
                     ptr::from_ref(shell).cast_mut().cast(),
                 ));
+            }
+        }
+    }
+
+    unsafe fn show_position(&self, shell: &Shell) {
+        unsafe {
+            if gtk::gtk_widget_get_visible(self.scroll) != 0 {
+                let text = CString::new(format!("{}%", self.position())).unwrap();
+                gtk::gtk_label_set_text(shell.reader.position.cast(), text.as_ptr());
             }
         }
     }
@@ -257,7 +271,8 @@ impl Flow {
                                 gtk::gtk_text_buffer_create_child_anchor(self.buffer, &mut iter);
                             let picture = gtk::gtk_picture_new_for_paintable(texture.cast());
                             gtk::gtk_picture_set_can_shrink(picture.cast(), 1);
-                            let factor = (self.paper.get() / image.width.max(1.)).min(1.);
+                            let factor =
+                                (self.paper.get() / (image.width * PX).max(1.)).min(1.) * PX;
                             gtk::gtk_widget_set_size_request(
                                 picture,
                                 (image.width * factor).clamp(1., 900.) as i32,
@@ -304,11 +319,11 @@ impl Flow {
                 };
                 let key = [
                     align,
-                    style.before.clamp(0., 160.) as i32,
-                    style.after.clamp(0., 160.) as i32,
-                    style.left.clamp(0., 240.) as i32,
-                    style.right.clamp(0., 240.) as i32,
-                    style.first.clamp(-160., 160.) as i32,
+                    (style.before * PX).clamp(0., 160.) as i32,
+                    (style.after * PX).clamp(0., 160.) as i32,
+                    (style.left * PX).clamp(0., 240.) as i32,
+                    (style.right * PX).clamp(0., 240.) as i32,
+                    (style.first * PX).clamp(-160., 160.) as i32,
                 ];
                 let mut tags = self.paragraphs.borrow_mut();
                 if tags.len() < 512 || tags.contains_key(&key) {
@@ -323,6 +338,8 @@ impl Flow {
                                 *before,
                                 c"pixels-below-lines".as_ptr(),
                                 *after,
+                                c"accumulative-margin".as_ptr(),
+                                1_i32,
                                 c"left-margin".as_ptr(),
                                 *left,
                                 c"right-margin".as_ptr(),
@@ -626,10 +643,7 @@ unsafe extern "C" fn append_blocks(data: *mut c_void) -> i32 {
 unsafe extern "C" fn scrolled(_: *mut gtk::GtkAdjustment, data: *mut c_void) {
     unsafe {
         let shell = &*data.cast::<Shell>();
-        if gtk::gtk_widget_get_visible(shell.reader.flow.scroll) != 0 {
-            let text = CString::new(format!("{}%", shell.reader.flow.position())).unwrap();
-            gtk::gtk_label_set_text(shell.reader.position.cast(), text.as_ptr());
-        }
+        shell.reader.flow.show_position(shell);
     }
 }
 

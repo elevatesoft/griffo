@@ -37,7 +37,6 @@ impl ErrorView {
             gtk::gtk_box_insert_child_after(body.cast(), file, open);
             let action = gtk::gtk_button_new();
             css(action, c"open");
-            css(action, c"error-action");
             gtk::gtk_widget_set_halign(action, gtk::GTK_ALIGN_START);
             gtk::gtk_widget_set_margin_top(action, 12);
             gtk::gtk_widget_set_visible(action, 0);
@@ -320,6 +319,25 @@ fn pdf_ends_early(path: &Path) -> bool {
     read().unwrap_or(false)
 }
 
+/// The torn edge of the damaged file design, every 4 px across 480, in half pixels.
+const TORN_TOP: i32 = 680;
+const TORN_FLAP: [u8; 121] = [
+    156, 154, 152, 152, 151, 149, 147, 145, 141, 139, 138, 137, 134, 132, 132, 131, 128, 125, 122,
+    119, 116, 113, 111, 109, 105, 103, 104, 104, 103, 103, 104, 103, 102, 101, 100, 99, 95, 93, 92,
+    92, 92, 91, 89, 91, 91, 92, 92, 92, 91, 92, 91, 91, 89, 87, 86, 85, 83, 85, 88, 88, 88, 89, 92,
+    93, 94, 94, 94, 96, 97, 99, 102, 103, 103, 105, 107, 110, 109, 107, 104, 103, 104, 104, 103,
+    101, 98, 96, 95, 92, 89, 86, 84, 82, 78, 75, 73, 70, 68, 66, 64, 61, 57, 53, 50, 46, 43, 41,
+    42, 40, 37, 35, 35, 36, 37, 37, 35, 33, 31, 31, 29, 26, 25,
+];
+const TORN_EDGE: [u8; 121] = [
+    173, 174, 172, 171, 169, 168, 167, 165, 161, 155, 153, 151, 150, 148, 145, 143, 142, 139, 138,
+    134, 130, 128, 127, 129, 125, 122, 123, 123, 122, 123, 124, 119, 116, 115, 113, 111, 104, 98,
+    94, 94, 93, 92, 90, 91, 92, 93, 93, 93, 92, 93, 93, 96, 97, 98, 98, 96, 97, 98, 99, 101, 99,
+    100, 102, 103, 104, 101, 103, 103, 103, 107, 113, 115, 117, 120, 122, 125, 126, 126, 126, 124,
+    126, 128, 128, 125, 122, 119, 116, 111, 106, 104, 99, 93, 87, 84, 82, 76, 74, 72, 68, 65, 63,
+    60, 55, 52, 50, 49, 50, 50, 48, 45, 42, 44, 46, 45, 41, 37, 33, 32, 30, 27, 26,
+];
+
 unsafe extern "C" fn draw_sheet(
     surface: *mut gtk::GtkDrawingArea,
     cr: *mut cairo::cairo_t,
@@ -338,25 +356,17 @@ unsafe extern "C" fn draw_sheet(
         let h = f64::from(height);
         let y = |y| (f64::from(y) - 92.) * h / 1242.;
         if shape == 1 {
-            for (offset, gray) in [(-12, flap), (0, paper)] {
+            for (edge, gray) in [(&TORN_FLAP, flap), (&TORN_EDGE, paper)] {
                 cairo::cairo_set_source_rgb(cr, gray, gray, gray);
-                cairo::cairo_move_to(cr, 0., y(853 + offset));
-                for (index, height) in [
-                    848, 832, 822, 810, 802, 804, 790, 773, 773, 773, 776, 779, 781, 792, 804, 806,
-                    799, 780, 756, 743, 729, 722, 717, 707,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let feather = if offset != 0 { index as i32 % 4 * 3 } else { 0 };
+                cairo::cairo_move_to(cr, 0., h);
+                for (index, height) in edge.iter().enumerate() {
                     cairo::cairo_line_to(
                         cr,
-                        w * (index + 1) as f64 / 24.,
-                        y(height + offset - feather),
+                        w * index as f64 / 120.,
+                        y(TORN_TOP + i32::from(*height)),
                     );
                 }
                 cairo::cairo_line_to(cr, w, h);
-                cairo::cairo_line_to(cr, 0., h);
                 cairo::cairo_close_path(cr);
                 cairo::cairo_fill(cr);
             }

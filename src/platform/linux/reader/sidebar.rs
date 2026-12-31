@@ -13,7 +13,7 @@ use crate::{
     reader::{render::THUMB_CACHE, sidebar::PagesSelection, worker::RenderKey},
 };
 
-use super::{Shell, connect, css, pdf::Image, theme};
+use super::{super::icons, Shell, connect, css, pdf::Image, theme};
 
 const WIDTH: i32 = 240;
 const ROW: i32 = 235;
@@ -47,7 +47,8 @@ impl Sidebar {
             gtk::gtk_widget_set_size_request(panel, WIDTH, -1);
             gtk::gtk_widget_set_visible(panel, 0);
             gtk::gtk_box_append(parent.cast(), panel);
-            let button = gtk::gtk_button_new_from_icon_name(c"sidebar-show-symbolic".as_ptr());
+            let button = gtk::gtk_button_new();
+            gtk::gtk_button_set_child(button.cast(), icons::new(icons::Icon::Sidebar, 24, 24));
             css(button, c"theme");
             super::super::label(button, c"Show sidebar");
             gtk::gtk_actionable_set_action_name(button.cast(), c"win.sidebar".as_ptr());
@@ -175,15 +176,6 @@ impl Sidebar {
                 );
             }
             gtk::gtk_widget_set_visible(self.panel, i32::from(open));
-            gtk::gtk_button_set_icon_name(
-                self.button.cast(),
-                if open {
-                    c"sidebar-hide-symbolic"
-                } else {
-                    c"sidebar-show-symbolic"
-                }
-                .as_ptr(),
-            );
             super::super::label(
                 self.button,
                 if open {
