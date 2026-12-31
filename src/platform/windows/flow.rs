@@ -9,6 +9,8 @@ const DIP_PER_POINT: f32 = 4.0 / 3.0;
 
 pub(super) struct Paragraph {
     pub layout: IDWriteTextLayout,
+    pub text: Vec<u16>,
+    pub heading: Option<u8>,
     pub x: f32,
     pub y: f32,
     pub height: f32,
@@ -109,6 +111,8 @@ fn append(
         output.height += style.before.max(0.0) as f32 * DIP_PER_POINT;
         output.paragraphs.push(Paragraph {
             layout: paragraph_layout,
+            text,
+            heading: paragraph.heading,
             x,
             y: output.height,
             height: metrics.height,
