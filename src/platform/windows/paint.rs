@@ -1750,14 +1750,25 @@ mod tests {
                     panic!("expected an open failure");
                 };
                 assert!(failure.paper == expected && failure.action.is_some());
-                let link_y = if name == "damaged-open" { 168.0 } else { 148.0 };
-                assert!(state.open_link(
-                    grid,
-                    windows::Win32::Foundation::POINT {
-                        x: grid.px(60.0),
-                        y: grid.px(link_y)
-                    },
-                ));
+                let hit = |y| {
+                    state.open_link(
+                        grid,
+                        windows::Win32::Foundation::POINT {
+                            x: grid.px(60.0),
+                            y: grid.px(y),
+                        },
+                    )
+                };
+                assert!(!hit(112.0));
+                let first = (140..=180)
+                    .find(|y| hit(*y as f32))
+                    .unwrap_or_else(|| panic!("{name} has no action hit target"));
+                assert_eq!(
+                    first,
+                    if name == "damaged-open" { 160 } else { 140 },
+                    "{name} text rows"
+                );
+                assert!(hit(first as f32 + 10.0));
             }
             for theme in [Theme::Light, Theme::Dark] {
                 capture(name, theme);
