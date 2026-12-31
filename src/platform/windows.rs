@@ -1,6 +1,8 @@
 mod clipboard;
 mod find;
 mod flow;
+mod menu;
+mod opening;
 mod paint;
 mod pdf;
 mod selection;
@@ -47,13 +49,19 @@ use windows::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
                 GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
             },
-            Input::KeyboardAndMouse::{
-                GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
-                TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F3,
-                VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-                VK_SPACE, VK_TAB, VK_UP,
+            Input::{
+                KeyboardAndMouse::{
+                    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT,
+                    TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE,
+                    VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_COMMA,
+                    VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+                    VK_SUBTRACT, VK_TAB, VK_UP,
+                },
+                Touch::{
+                    CloseGestureInfoHandle, GESTUREINFO, GID_ZOOM, GetGestureInfo, HGESTUREINFO,
+                },
             },
-            Shell::ShellExecuteW,
+            Shell::{HDROP, ShellExecuteW},
             WindowsAndMessaging::*,
         },
     },
@@ -62,7 +70,7 @@ use windows::{
 
 use crate::{
     colors::Appearance,
-    document::{OutlineEntry, Theme, flow::FlowDoc},
+    document::{OpenError, OutlineEntry, Theme, flow::FlowDoc},
     find::Find,
     reader::{
         margins::Mode as MarginMode,
@@ -180,7 +188,7 @@ enum Sheet {
     Loading,
     Pdf(Pdf),
     Flow(FlowDoc, bool),
-    Unreadable,
+    Unreadable(opening::Failure),
     Panel(Panel),
 }
 
@@ -190,6 +198,7 @@ struct State {
     sidebar: Sidebar,
     document_token: u64,
     find: Option<find::Bar>,
+    menu: Option<menu::Menu>,
     search_token: u64,
     selection: Option<selection::Selection>,
     drag_origin: Option<POINT>,
@@ -199,6 +208,8 @@ struct State {
     persist: bool,
     sheet: Sheet,
     name: String,
+    path: Option<PathBuf>,
+    unlock: Option<OpenError>,
     theme: Theme,
     follow_system: bool,
     reduce_motion: bool,
@@ -214,6 +225,7 @@ struct State {
     open_hover: bool,
     scroll: f32,
     scroll_max: f32,
+    pinch: Option<u64>,
 }
 
 impl State {
@@ -224,6 +236,7 @@ impl State {
             sidebar: Sidebar::default(),
             document_token: 0,
             find: None,
+            menu: None,
             search_token: 0,
             selection: None,
             drag_origin: None,
@@ -233,6 +246,8 @@ impl State {
             persist: false,
             sheet: Sheet::Empty,
             name: String::new(),
+            path: None,
+            unlock: None,
             theme: if system_dark() {
                 Theme::Dark
             } else {
@@ -252,6 +267,7 @@ impl State {
             open_hover: false,
             scroll: 0.0,
             scroll_max: 0.0,
+            pinch: None,
         })
     }
 
@@ -260,6 +276,11 @@ impl State {
     }
 
     fn load(&mut self, hwnd: HWND, path: PathBuf) {
+        self.load_with_password(hwnd, path, None);
+    }
+
+    fn load_with_password(&mut self, hwnd: HWND, path: PathBuf, password: Option<String>) {
+        let path = std::path::absolute(&path).unwrap_or(path);
         let reader = self.reader.get_or_insert_with(|| {
             let (send, responses) = mpsc::channel();
             let hwnd = hwnd.0 as usize;
@@ -281,18 +302,23 @@ impl State {
                 queue: Queue::default(),
             }
         });
-        if !reader.queue.queue_open(path, None) {
+        if !reader.queue.queue_open(path, password) {
             return;
         }
         reader.queue.outline_wanted = false;
         self.document_token = self.document_token.wrapping_add(1);
         self.sidebar = Sidebar::default();
         self.find = None;
+        self.menu = None;
         self.selection = None;
         self.drag_origin = None;
         self.margin_live = false;
         self.sheet = Sheet::Loading;
         self.name.clear();
+        self.path = None;
+        self.unlock = None;
+        self.open_hover = false;
+        self.pinch = None;
         self.reveal = None;
         self.toggle_waiting = false;
         unsafe {
@@ -362,7 +388,7 @@ impl State {
         if let Some(request) = request {
             reader.queue.working = reader.requests.send(request).is_ok();
             if !reader.queue.working && matches!(self.sheet, Sheet::Loading) {
-                self.sheet = Sheet::Unreadable;
+                self.sheet = Sheet::Unreadable(opening::Failure::unavailable());
             }
         }
     }
@@ -376,11 +402,7 @@ impl State {
                 reader.queue.working = false;
                 reader.queue.opened();
                 if !reader.queue.pending() {
-                    self.name = path
-                        .file_name()
-                        .unwrap_or(path.as_os_str())
-                        .to_string_lossy()
-                        .into_owned();
+                    self.name = opening::file_name(&path);
                     let grid = Grid::read(hwnd);
                     self.sheet = match opened {
                         Ok(Opened::Pdf(pages)) => {
@@ -393,8 +415,14 @@ impl State {
                             });
                             Sheet::Flow(doc, headings)
                         }
-                        Err(_) => Sheet::Unreadable,
+                        Err(error @ (OpenError::Password | OpenError::WrongPassword)) => {
+                            self.unlock = Some(error);
+                            self.name.clear();
+                            Sheet::Empty
+                        }
+                        Err(error) => Sheet::Unreadable(opening::Failure::new(&path, error)),
                     };
+                    self.path = Some(path);
                     if !unsafe { IsZoomed(hwnd).as_bool() } {
                         let (width, height) = self.initial_size();
                         resize_window(hwnd, grid, width, height);
@@ -471,6 +499,47 @@ impl State {
             Sheet::Flow(..) => (760.0, 912.0),
             _ => (480.0, 653.0),
         }
+    }
+
+    fn open_link(&self, grid: Grid, at: POINT) -> bool {
+        match &self.sheet {
+            Sheet::Empty => in_open_link(grid, at),
+            Sheet::Unreadable(failure) => self.painter.failure_link(failure, &self.name, grid, at),
+            _ => false,
+        }
+    }
+
+    fn title_left(&self, grid: Grid) -> f32 {
+        paint::title_left(self.center(), self.sidebar.width(grid))
+    }
+
+    fn in_find(&self, grid: Grid, point: POINT) -> bool {
+        let (left, right) = find::field(grid, self.sidebar.width(grid));
+        self.find.is_some()
+            && (6.0..26.0).contains(&grid.dip(point.y))
+            && (left..right).contains(&grid.dip(point.x))
+    }
+
+    fn title_hit(&self, grid: Grid, at: POINT) -> bool {
+        if self.owner.is_some()
+            || self.find.is_some()
+            || !(grid.px(4.0)..grid.px(28.0)).contains(&at.y)
+        {
+            return false;
+        }
+        let x = grid.dip(at.x);
+        let left = self.title_left(grid);
+        if x < left {
+            return false;
+        }
+        let document = matches!(self.sheet, Sheet::Pdf(_) | Sheet::Flow(..));
+        let right = paint::title_right(grid, document);
+        let name = if self.name.is_empty() {
+            "Griffo"
+        } else {
+            &self.name
+        };
+        x < right && x < left + self.painter.title_width(name, right - left) + 4.0
     }
 
     fn toggle(&mut self, hwnd: HWND) {
@@ -603,6 +672,7 @@ impl State {
             scroll: self.scroll,
             sidebar: &self.sidebar,
             find: self.find.as_ref(),
+            menu: self.menu.as_ref(),
             selection: self.selection.as_ref(),
             colors: self.values.colors,
         };
@@ -653,6 +723,7 @@ impl State {
             scroll: self.scroll,
             sidebar: &self.sidebar,
             find: self.find.as_ref(),
+            menu: self.menu.as_ref(),
             selection: self.selection.as_ref(),
             colors: self.values.colors,
         };
@@ -670,6 +741,28 @@ impl State {
             SetTimer(Some(hwnd), TITLE_TIMER, 1500, None);
         }
         invalidate(hwnd);
+    }
+
+    fn zoom(&mut self, hwnd: HWND, factor: Option<f64>, at: Option<POINT>) {
+        let grid = Grid::read(hwnd);
+        let body = self.sidebar.body_grid(grid);
+        let width = body.dip(body.width);
+        let height = (body.dip(body.height) - 32.0).max(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let (x, y) = at.map_or((width * 0.5, height * 0.5), |point| {
+            (
+                (grid.dip(point.x) - self.sidebar.width(grid)).clamp(0.0, width),
+                (grid.dip(point.y) - 32.0).clamp(0.0, height),
+            )
+        });
+        if let Sheet::Pdf(pdf) = &mut self.sheet {
+            self.scroll = pdf.change_zoom(body, self.scroll, factor, x, y);
+            self.relayout(grid);
+            self.schedule_reader(grid);
+            invalidate(hwnd);
+        }
     }
 
     fn relayout(&mut self, grid: Grid) {
@@ -1019,9 +1112,16 @@ impl State {
                 } else {
                     pdf.layout.page_at(f64::from(y))
                 }?;
+                let x = x - pdf.horizontal_offset(self.sidebar.body_grid(grid));
+                if !dragging && !(0.0..pdf.layout.width as f32).contains(&x) {
+                    return None;
+                }
                 Some(selection::Point::Pdf(
                     pdf.layout.page(slot).index,
-                    pdf.layout.page_point(slot, (f64::from(x), f64::from(y))),
+                    pdf.layout.page_point(
+                        slot,
+                        (f64::from(x).clamp(0.0, pdf.layout.width), f64::from(y)),
+                    ),
                 ))
             }
             Sheet::Flow(..) => {
@@ -1143,7 +1243,11 @@ fn create_hwnd(state: &RefCell<State>, owner: Option<HWND>) -> Result<HWND> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            if owner.is_none() {
+                WS_EX_ACCEPTFILES
+            } else {
+                WINDOW_EX_STYLE::default()
+            },
             CLASS,
             if owner.is_some() {
                 w!("Settings")
@@ -1204,6 +1308,9 @@ fn dispatch(
     {
         return Some(result);
     }
+    if let Some(result) = menu::input(hwnd, msg, wp, lp, state) {
+        return Some(result);
+    }
     if msg == WM_KEYDOWN
         && let Ok(mut state) = state.try_borrow_mut()
         && state.owner.is_none()
@@ -1259,7 +1366,10 @@ fn dispatch(
                 };
                 return Some(LRESULT(code as isize));
             }
-            if state.try_borrow().is_ok_and(|state| state.find.is_some()) && in_find(grid, point) {
+            if state
+                .try_borrow()
+                .is_ok_and(|state| state.in_find(grid, point) || state.title_hit(grid, point))
+            {
                 return Some(LRESULT(HTCLIENT as isize));
             }
             let center = state.try_borrow().map_or(28.0, |state| state.center());
@@ -1288,9 +1398,7 @@ fn dispatch(
                         panel.hover = hover;
                     }
                 }
-                state.open_hover = msg == WM_MOUSEMOVE
-                    && matches!(state.sheet, Sheet::Empty)
-                    && in_open_link(grid, coords(lp));
+                state.open_hover = msg == WM_MOUSEMOVE && state.open_link(grid, coords(lp));
                 state.sidebar.hover = if msg == WM_MOUSEMOVE {
                     state.drag_document(hwnd, grid, coords(lp));
                     state.sidebar_hit(grid, coords(lp))
@@ -1407,6 +1515,8 @@ fn dispatch(
             let point = coords(lp);
             let grid = Grid::read(hwnd);
             let mut open = false;
+            let mut popup = false;
+            let mut failure_action = None;
             if let Ok(mut state) = state.try_borrow_mut() {
                 if state.drag_origin.is_some() {
                     state.drag_document(hwnd, grid, point);
@@ -1418,10 +1528,11 @@ fn dispatch(
                         let _ = ReleaseCapture();
                     }
                     invalidate(hwnd);
-                } else if in_find(grid, point) && state.find.is_some() {
+                } else if state.in_find(grid, point) {
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
                     let bar = state.find.as_ref().unwrap();
-                    let caret = state.painter.find_caret(bar, grid, grid.dip(point.x));
+                    let field = find::field(grid, state.sidebar.width(grid));
+                    let caret = state.painter.find_caret(bar, field, grid.dip(point.x));
                     let bar = state.find.as_mut().unwrap();
                     bar.focused = true;
                     bar.set_caret(caret, shift);
@@ -1432,18 +1543,67 @@ fn dispatch(
                     state.toggle_sidebar(hwnd);
                 } else if let Some(hit) = state.sidebar_hit(grid, point) {
                     state.follow_sidebar(hwnd, hit);
+                } else if state.title_hit(grid, point) {
+                    popup = true;
                 } else {
                     state.sidebar.focused = false;
                     if let Some(bar) = &mut state.find {
                         bar.focused = false;
                         invalidate(hwnd);
                     }
-                    open = matches!(state.sheet, Sheet::Empty) && in_open_link(grid, point);
+                    if state.open_link(grid, point) {
+                        match &state.sheet {
+                            Sheet::Empty => open = true,
+                            Sheet::Unreadable(failure) => {
+                                failure_action = failure.action.clone().zip(state.path.clone());
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             if open {
                 open_document(hwnd, state);
             }
+            if popup {
+                menu::show(hwnd, state, None, false);
+            }
+            if let Some((action, path)) = failure_action {
+                action.run(hwnd, &path);
+            }
+        }
+        WM_DROPFILES => {
+            let path = opening::dropped_file(HDROP(wp.0 as *mut _));
+            if let Some(path) = path
+                && let Ok(mut state) = state.try_borrow_mut()
+                && state.owner.is_none()
+            {
+                state.load(hwnd, path);
+            }
+        }
+        WM_CONTEXTMENU if state.try_borrow().is_ok_and(|state| state.owner.is_none()) => {
+            let screen = coords(lp);
+            if screen.x == -1 && screen.y == -1 {
+                menu::show(hwnd, state, None, true);
+            } else {
+                let mut client = screen;
+                let grid = Grid::read(hwnd);
+                if unsafe { ScreenToClient(hwnd, &mut client).as_bool() }
+                    && (0..grid.width).contains(&client.x)
+                    && (grid.px(32.0)..grid.height).contains(&client.y)
+                {
+                    menu::show(hwnd, state, Some(client), false);
+                } else {
+                    return None;
+                }
+            }
+        }
+        WM_SYSCOMMAND
+            if wp.0 & 0xFFF0 == SC_KEYMENU as usize
+                && lp.0 == 0
+                && state.try_borrow().is_ok_and(|state| state.owner.is_none()) =>
+        {
+            menu::show(hwnd, state, None, true);
         }
         WM_KEYDOWN if (wp.0 == b'O' as usize && ctrl()) || wp.0 == VK_RETURN.0 as usize => {
             open_document(hwnd, state);
@@ -1454,6 +1614,29 @@ fn dispatch(
         WM_KEYDOWN if wp.0 == b'B' as usize && ctrl() => {
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.toggle_sidebar(hwnd);
+            }
+        }
+        WM_KEYDOWN
+            if ctrl()
+                && [
+                    VK_OEM_PLUS.0,
+                    VK_ADD.0,
+                    VK_OEM_MINUS.0,
+                    VK_SUBTRACT.0,
+                    u16::from(b'0'),
+                ]
+                .contains(&(wp.0 as u16)) =>
+        {
+            let key = wp.0 as u16;
+            let factor = if key == VK_OEM_PLUS.0 || key == VK_ADD.0 {
+                Some(1.25)
+            } else if key == VK_OEM_MINUS.0 || key == VK_SUBTRACT.0 {
+                Some(0.8)
+            } else {
+                None
+            };
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.zoom(hwnd, factor, None);
             }
         }
         PREFERENCES_CHANGED => {
@@ -1467,7 +1650,7 @@ fn dispatch(
             }
         }
         READER_READY => {
-            if let Ok(mut state) = state.try_borrow_mut() {
+            let unlock = if let Ok(mut state) = state.try_borrow_mut() {
                 while let Some(response) = state
                     .reader
                     .as_ref()
@@ -1475,6 +1658,19 @@ fn dispatch(
                 {
                     state.receive(hwnd, response);
                 }
+                state
+                    .unlock
+                    .take()
+                    .and_then(|error| Some((error, state.path.clone()?, state.document_token)))
+            } else {
+                None
+            };
+            if let Some((error, path, token)) = unlock
+                && let Some(password) = opening::password(hwnd, &path, &error)
+                && let Ok(mut state) = state.try_borrow_mut()
+                && state.document_token == token
+            {
+                state.load_with_password(hwnd, path, Some(password));
             }
         }
         WM_KEYDOWN => {
@@ -1507,6 +1703,51 @@ fn dispatch(
                 state.scroll_by(hwnd, amount);
             }
         }
+        WM_GESTURE => {
+            let handle = HGESTUREINFO(lp.0 as *mut _);
+            let mut gesture = GESTUREINFO {
+                cbSize: size_of::<GESTUREINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetGestureInfo(handle, &mut gesture) }.is_err()
+                || gesture.dwID != GID_ZOOM.0
+                || !state
+                    .try_borrow()
+                    .is_ok_and(|state| matches!(state.sheet, Sheet::Pdf(_)))
+            {
+                return None;
+            }
+            let _ = unsafe { CloseGestureInfoHandle(handle) };
+            if let Ok(mut state) = state.try_borrow_mut() {
+                let distance = gesture.ullArguments;
+                let previous = if gesture.dwFlags & GF_BEGIN != 0 {
+                    None
+                } else {
+                    state.pinch
+                };
+                state.pinch = (gesture.dwFlags & GF_END == 0 && distance != 0).then_some(distance);
+                if let Some(previous) = previous
+                    && distance > 0
+                {
+                    let mut at = POINT {
+                        x: i32::from(gesture.ptsLocation.x),
+                        y: i32::from(gesture.ptsLocation.y),
+                    };
+                    let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+                    state.zoom(hwnd, Some(distance as f64 / previous as f64), Some(at));
+                }
+            }
+        }
+        WM_MOUSEHWHEEL => {
+            let grid = Grid::read(hwnd);
+            if let Ok(mut state) = state.try_borrow_mut() {
+                let body = state.sidebar.body_grid(grid);
+                if let Sheet::Pdf(pdf) = &mut state.sheet {
+                    pdf.pan_by(body, f64::from((wp.0 >> 16) as i16));
+                    invalidate(hwnd);
+                }
+            }
+        }
         WM_MOUSEWHEEL => {
             if let Ok(mut state) = state.try_borrow_mut() {
                 let delta = (wp.0 >> 16) as i16;
@@ -1515,7 +1756,13 @@ fn dispatch(
                 unsafe {
                     let _ = ScreenToClient(hwnd, &mut point);
                 }
-                if grid.dip(point.x) < state.sidebar.width(grid) {
+                if wp.0 & 0x0008 != 0 && matches!(state.sheet, Sheet::Pdf(_)) {
+                    state.zoom(
+                        hwnd,
+                        Some(1.25_f64.powf(f64::from(delta) / 120.0)),
+                        Some(point),
+                    );
+                } else if grid.dip(point.x) < state.sidebar.width(grid) {
                     let count = state.pdf_count();
                     state
                         .sidebar
@@ -1578,11 +1825,6 @@ fn dispatch(
         _ => return None,
     }
     Some(LRESULT(0))
-}
-
-fn in_find(grid: Grid, point: POINT) -> bool {
-    (6.0..26.0).contains(&grid.dip(point.y))
-        && (find::LEFT..find::Bar::field_right(grid.dip(grid.width))).contains(&grid.dip(point.x))
 }
 
 fn hit_test(hwnd: HWND, grid: Grid, point: POINT, center: f32) -> i32 {

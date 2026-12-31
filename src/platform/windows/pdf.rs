@@ -18,6 +18,8 @@ use super::{Grid, opposite};
 pub(super) struct Pdf {
     pages: Vec<Page>,
     pub layout: Layout,
+    zoom: f64,
+    pan: f64,
     margins: Margins,
     refused_crops: HashSet<usize>,
     rasters: VecDeque<(RenderKey, Raster)>,
@@ -38,6 +40,8 @@ impl Pdf {
         Self {
             pages,
             layout,
+            zoom: 1.0,
+            pan: 0.0,
             margins,
             refused_crops: HashSet::new(),
             rasters: VecDeque::new(),
@@ -46,17 +50,53 @@ impl Pdf {
         }
     }
 
+    pub fn zoom(&self) -> f64 {
+        self.zoom
+    }
+
     pub fn initial_height(&self) -> f32 {
         let first = self.pages[0];
         (680.0 * (first.height / first.width) as f32).round() + 32.0
     }
 
     pub fn resize(&mut self, grid: Grid, scroll: f32) -> f32 {
-        let width = f64::from(grid.dip(grid.width).max(1.0));
+        let viewport = f64::from(grid.dip(grid.width).max(1.0));
+        let width = viewport * self.zoom;
         if self.layout.width == width {
             return scroll;
         }
+        self.pan = (self.pan * width / self.layout.width).clamp(0.0, (width - viewport).max(0.0));
         self.rebuild(width, scroll)
+    }
+
+    pub fn change_zoom(
+        &mut self,
+        grid: Grid,
+        scroll: f32,
+        factor: Option<f64>,
+        x: f32,
+        y: f32,
+    ) -> f32 {
+        let next = factor.map_or(1.0, |factor| (self.zoom * factor).clamp(0.5, 4.0));
+        if !next.is_finite() || next == self.zoom {
+            return scroll;
+        }
+        let viewport = f64::from(grid.dip(grid.width).max(1.0));
+        let width = viewport * next;
+        let anchor = f64::from(x - self.horizontal_offset(grid)) / self.layout.width;
+        self.zoom = next;
+        self.pan = (width * anchor - f64::from(x)).clamp(0.0, (width - viewport).max(0.0));
+        (self.rebuild(width, scroll + y) - y).max(0.0)
+    }
+
+    pub fn horizontal_offset(&self, grid: Grid) -> f32 {
+        let viewport = f64::from(grid.dip(grid.width));
+        ((viewport - self.layout.width).max(0.0) * 0.5 - self.pan) as f32
+    }
+
+    pub fn pan_by(&mut self, grid: Grid, amount: f64) {
+        let viewport = f64::from(grid.dip(grid.width));
+        self.pan = (self.pan + amount).clamp(0.0, (self.layout.width - viewport).max(0.0));
     }
 
     pub fn change_margins(&mut self, mode: Mode, grid: Grid, scroll: f32) -> f32 {
@@ -273,5 +313,53 @@ impl Pdf {
             .iter()
             .find(|(candidate, _)| *candidate == key)
             .map(|(_, raster)| raster)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_preserves_the_source_point_under_the_focal_pixel() {
+        let grid = Grid {
+            width: 680,
+            height: 912,
+            dpi: 96,
+        };
+        let pages = vec![Page {
+            index: 0,
+            width: 500.0,
+            height: 700.0,
+        }];
+        let mut pdf = Pdf::new(pages, grid, Mode::Original);
+        let (x, y, scroll) = (170.0, 244.0, 200.0);
+        let point = |pdf: &Pdf, scroll| {
+            pdf.layout.page_point(
+                0,
+                (
+                    f64::from(x - pdf.horizontal_offset(grid)),
+                    f64::from(scroll + y),
+                ),
+            )
+        };
+        let before = point(&pdf, scroll);
+        let zoomed = pdf.change_zoom(grid, scroll, Some(1.25), x, y);
+        assert_eq!(pdf.layout.width, 850.0);
+        let after = point(&pdf, zoomed);
+        assert!((before.0 - after.0).abs() < 0.001 && (before.1 - after.1).abs() < 0.001);
+
+        let restored = pdf.change_zoom(grid, zoomed, None, x, y);
+        assert_eq!(pdf.layout.width, 680.0);
+        assert_eq!(pdf.horizontal_offset(grid), 0.0);
+        assert!((restored - scroll).abs() < 0.001);
+
+        let _ = pdf.change_zoom(grid, restored, Some(0.01), x, y);
+        assert_eq!(pdf.layout.width, 340.0);
+        assert_eq!(pdf.horizontal_offset(grid), 170.0);
+        let _ = pdf.change_zoom(grid, 0.0, Some(100.0), x, y);
+        assert_eq!(pdf.layout.width, 2720.0);
+        pdf.pan_by(grid, f64::MAX);
+        assert_eq!(pdf.horizontal_offset(grid), -2040.0);
     }
 }
