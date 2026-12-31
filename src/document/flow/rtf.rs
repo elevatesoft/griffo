@@ -962,7 +962,38 @@ fn decode(bytes: &[u8], cp: i32) -> String {
     {
         return text;
     }
+    #[cfg(windows)]
+    if cp != 1252
+        && let Some(text) = windows_decode(bytes, cp)
+    {
+        return text;
+    }
     bytes.iter().copied().map(text::latin).collect()
+}
+
+#[cfg(windows)]
+fn windows_decode(bytes: &[u8], cp: i32) -> Option<String> {
+    use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+
+    if cp == 1200 {
+        let (pairs, tail) = bytes.as_chunks::<2>();
+        let text = char::decode_utf16(pairs.iter().copied().map(u16::from_le_bytes))
+            .map(|unit| unit.unwrap_or('\u{fffd}'))
+            .chain((!tail.is_empty()).then_some('\u{fffd}'))
+            .collect();
+        return Some(text);
+    }
+    if !(1..=65535).contains(&cp) {
+        return None;
+    }
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS::default();
+    let length = unsafe { MultiByteToWideChar(cp as u32, flags, bytes, None) };
+    if length <= 0 {
+        return None;
+    }
+    let mut wide = vec![0; length as usize];
+    let written = unsafe { MultiByteToWideChar(cp as u32, flags, bytes, Some(&mut wide)) };
+    (written > 0).then(|| String::from_utf16_lossy(&wide[..written as usize]))
 }
 
 #[cfg(unix)]
