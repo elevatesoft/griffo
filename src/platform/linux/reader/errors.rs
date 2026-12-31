@@ -89,7 +89,7 @@ impl ErrorView {
                 .to_string_lossy();
             let filename = CString::new(basename.as_bytes()).unwrap_or_default();
             shell.reader.show_empty(&detail);
-            gtk::gtk_window_set_default_size(shell.window, 480, shell.desktop.strip() + 621);
+            shell.resize(480, 621);
             gtk::gtk_widget_set_visible(self.open, 0);
             gtk::gtk_label_set_text(self.file, filename.as_ptr());
             gtk::gtk_widget_set_visible(self.file.cast(), 1);

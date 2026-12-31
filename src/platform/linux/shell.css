@@ -85,13 +85,17 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
 .griffo .scene.dark .reader-message { color: #9a9a9a; }
 
 .griffo .scene button:focus-visible,
+.griffo .scene .reader-sidebar row:focus-visible,
 .griffo .scene checkbutton:focus-visible {
     outline: 2px solid currentColor;
     outline-offset: -2px;
     border-radius: 6px;
 }
 
-.griffo.plasma .scene button:focus-visible { border-radius: 4px; }
+.griffo .scene .reader-sidebar row:focus-visible { outline-color: #000; }
+.griffo .scene.dark .reader-sidebar row:focus-visible { outline-color: #e6e6e6; }
+.griffo.plasma .scene button:focus-visible,
+.griffo.plasma .scene .reader-sidebar row:focus-visible { border-radius: 4px; }
 .griffo .scene popover > contents {
     padding: 6px;
     border: 1px solid #dcdcdc;
@@ -188,7 +192,10 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
 }
 .griffo .settings-panel.dark .thin-scroll scrollbar slider { background: #9a9a9a; }
 
-.griffo .scene .reader-sidebar { border-right: 1px solid #dadada; }
+.griffo .scene .reader-sidebar { background: #fff; border-right: 1px solid #dadada; }
+.griffo .scene.dark .reader-sidebar { background: #1a1a1a; }
+.griffo .strip .divider { background: #dadada; }
+.griffo .dark .strip .divider { background: #3d3d3d; }
 .griffo .scene.dark .reader-sidebar { border-color: #3d3d3d; }
 .griffo .scene .reader-sidebar listview,
 .griffo .scene .reader-sidebar row,
@@ -199,13 +206,33 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
     border: 0;
     box-shadow: none;
 }
-.griffo .scene .reader-sidebar row:hover { background: #ebebeb; }
-.griffo .scene.dark .reader-sidebar row:hover { background: #333; }
-.griffo .scene .reader-tabs { padding: 8px 20px 0; }
-.griffo .scene .reader-tabs button { min-height: 28px; min-width: 0; }
-.griffo .scene .reader-tabs button.current { font-weight: 600; }
-.griffo .scene .outline-heading { margin: 3px 20px 3px 0; }
-.griffo .scene .page-number { font-size: 12px; line-height: 16px; margin-top: 5px; }
+.griffo .scene .reader-sidebar listview { padding-top: 8px; }
+.griffo .scene .reader-sidebar.tabbed listview { padding-top: 0; }
+.griffo .scene .reader-sidebar list { background: transparent; padding: 13px 0 12px; }
+.griffo .scene .reader-sidebar.tabbed list { padding-top: 5px; }
+.griffo .scene .reader-tabs { padding: 4px 20px 0; }
+.griffo .scene .reader-tabs button { min-height: 28px; min-width: 0; font-weight: 400; }
+.griffo .scene .outline-heading { margin: 3px 19px 3px 0; }
+.griffo .scene .page-number { font-size: 12px; line-height: 16px; margin: 5px 0 0 1px; }
+.griffo .scene .reader-tabs button,
+.griffo .scene .reader-sidebar list > row,
+.griffo .scene .page-number { color: #6b6b6b; transition: color 0.1s; }
+.griffo .scene.dark .reader-tabs button,
+.griffo .scene.dark .reader-sidebar list > row,
+.griffo .scene.dark .page-number { color: #9a9a9a; }
+.griffo .scene .reader-tabs button:hover,
+.griffo .scene .reader-sidebar list > row.activatable:hover,
+.griffo .scene .reader-tabs button.current,
+.griffo .scene .reader-sidebar list > row.current,
+.griffo .scene .page-number.current { color: #000; }
+.griffo .scene.dark .reader-tabs button:hover,
+.griffo .scene.dark .reader-sidebar list > row.activatable:hover,
+.griffo .scene.dark .reader-tabs button.current,
+.griffo .scene.dark .reader-sidebar list > row.current,
+.griffo .scene.dark .page-number.current { color: #e6e6e6; }
+.griffo .scene .reader-tabs button.current,
+.griffo .scene .reader-sidebar list > row.current,
+.griffo .scene .page-number.current { font-weight: 600; }
 .griffo .scene scrollbar,
 .griffo .scene scrollbar > range > trough {
     min-width: 8px;
