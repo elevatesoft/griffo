@@ -21,7 +21,7 @@ use windows::{
 };
 use windows_core::implement;
 
-use super::{Grid, Sheet, State, find, opening, settings, sidebar};
+use super::{Grid, Sheet, State, find, menu, opening, settings, sidebar};
 
 pub(super) const FOCUS: u32 = super::WM_APP + 3;
 pub(super) const INVOKE: u32 = super::WM_APP + 4;
@@ -39,6 +39,8 @@ pub(super) const MAXIMIZE: i32 = 9;
 pub(super) const CLOSE: i32 = 10;
 pub(super) const PAGES: i32 = 11;
 pub(super) const CONTENTS: i32 = 12;
+pub(super) const MENU_BASE: i32 = 20;
+pub(super) const ZOOM_BASE: i32 = 30;
 const PAGE_BASE: i32 = 100;
 const OUTLINE_BASE: i32 = 1_000_000;
 const PANEL_BASE: i32 = 2_000_000;
@@ -68,6 +70,7 @@ struct Node {
     bounds: UiaRect,
     focusable: bool,
     invoke: bool,
+    enabled: bool,
 }
 
 #[derive(Default)]
@@ -145,12 +148,14 @@ pub(super) fn refresh(hwnd: HWND, state: &RefCell<State>) {
             panel
                 .focus
                 .and_then(|control| {
-                    panel_nodes(state, Grid::read(hwnd))
+                    panel_nodes(&state, Grid::read(hwnd))
                         .into_iter()
                         .find(|node| node.control == control)
                         .map(|node| node.id)
                 })
                 .unwrap_or(ROOT)
+        } else if let Some(menu) = &state.menu {
+            menu.selected.map_or(ROOT, |row| MENU_BASE + row as i32)
         } else if state.find.as_ref().is_some_and(|bar| bar.focused) {
             FIND
         } else {
@@ -192,6 +197,7 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
         },
         focusable: true,
         invoke: false,
+        enabled: true,
     }];
     let mut add =
         |id, name: &str, kind, (x, y, right, bottom): (f32, f32, f32, f32), focusable, invoke| {
@@ -208,6 +214,7 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                     },
                     focusable,
                     invoke,
+                    enabled: focusable || kind != UIA_MenuItemControlTypeId,
                 });
             }
         };
@@ -215,6 +222,8 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
     if state.owner.is_none() {
         let document = matches!(&state.sheet, Sheet::Pdf(_) | Sheet::Flow(..));
         let center = state.center();
+        let title_left = state.title_left(grid);
+        let field = find::field(grid, state.sidebar.width(grid));
         if state.sheet.has_sidebar() {
             add(
                 SIDEBAR,
@@ -238,7 +247,7 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                 FIND,
                 "Find",
                 UIA_EditControlTypeId,
-                (find::LEFT, 6.0, find::Bar::field_right(width), 26.0),
+                (field.0, 6.0, field.1, 26.0),
                 true,
                 false,
             );
@@ -253,7 +262,7 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                 &label,
                 button,
                 (
-                    center + 28.0,
+                    title_left,
                     4.0,
                     super::paint::title_right(grid, document),
                     28.0,
@@ -387,6 +396,39 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
             true,
             true,
         );
+        if let Some(menu) = &state.menu {
+            let (x, y) = menu.origin(grid, title_left);
+            let left = x + menu::INSET;
+            for (index, (label, shortcut, top)) in menu::ROWS.into_iter().enumerate() {
+                let on = menu::enabled(index, &state.sheet);
+                let name = if shortcut.is_empty() {
+                    label.into()
+                } else {
+                    format!("{label} {shortcut}")
+                };
+                let right = x + menu::WIDTH - menu::INSET;
+                add(
+                    MENU_BASE + index as i32,
+                    &name,
+                    UIA_MenuItemControlTypeId,
+                    (left, y + top, right, y + top + menu::ROW),
+                    on,
+                    on && index != menu::ZOOM,
+                );
+                if index == menu::ZOOM {
+                    for (index, (label, _, start, end)) in menu::ZOOMS.into_iter().enumerate() {
+                        add(
+                            ZOOM_BASE + index as i32,
+                            label,
+                            button,
+                            (left + start, y + top, left + end, y + top + menu::ROW),
+                            on,
+                            on,
+                        );
+                    }
+                }
+            }
+        }
     } else {
         for node in panel_nodes(state, grid) {
             add(node.id, &node.name, node.kind, node.rect, true, true);
@@ -605,7 +647,7 @@ pub(super) fn tab(hwnd: HWND, state: &State, backwards: bool) -> i32 {
 
 pub(super) fn focus_rect(hwnd: HWND, state: &State, grid: Grid) -> Option<[f32; 4]> {
     let id = state.access.focus;
-    if id == ROOT || id == DOCUMENT || id == FIND || !state.active {
+    if [ROOT, DOCUMENT, FIND].contains(&id) || !state.active || state.menu.is_some() {
         return None;
     }
     let snapshot = snapshot(hwnd, state);
@@ -707,9 +749,8 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 UIA_ControlTypePropertyId => node.kind.0.into(),
                 UIA_IsKeyboardFocusablePropertyId => node.focusable.into(),
                 UIA_HasKeyboardFocusPropertyId => (tree.focus == node.id).into(),
-                UIA_IsEnabledPropertyId
-                | UIA_IsControlElementPropertyId
-                | UIA_IsContentElementPropertyId => true.into(),
+                UIA_IsEnabledPropertyId => node.enabled.into(),
+                UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => true.into(),
                 _ => VARIANT::default(),
             })
         })

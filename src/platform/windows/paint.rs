@@ -25,11 +25,13 @@ use crate::{
 use super::{
     Grid, Sheet, find,
     flow::{self, FlowLayout},
+    menu::Menu,
     opposite,
     sidebar::{Sidebar, Tab},
     text_hit,
 };
 
+mod commands;
 mod open_error;
 
 pub(super) struct Scene<'a> {
@@ -44,6 +46,7 @@ pub(super) struct Scene<'a> {
     pub scroll: f32,
     pub sidebar: &'a Sidebar,
     pub find: Option<&'a find::Bar>,
+    pub menu: Option<&'a Menu>,
     pub selection: Option<&'a super::selection::Selection>,
     pub colors: Prefs,
     pub keyboard_focus: Option<[f32; 4]>,
@@ -112,25 +115,12 @@ impl Painter {
     }
 
     pub fn title_width(&self, name: &str, available: f32) -> f32 {
-        unsafe {
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if let Ok(layout) = self.text.CreateTextLayout(
-                &name.encode_utf16().collect::<Vec<_>>(),
-                &self.label,
-                available.max(1.0),
-                16.0,
-            ) {
-                let _ = layout.GetMetrics(&mut metrics);
-            }
-            metrics.width
-        }
+        shorten(&self.text, &self.label, name, available - ARROW).1 + ARROW
     }
 
-    pub fn find_ime_x(&self, bar: &find::Bar, grid: Grid) -> i32 {
-        let width = find::Bar::field_right(grid.dip(grid.width)) - find::LEFT;
-        let x = find_layout(&self.text, &self.body, bar, width)
-            .map_or(find::LEFT, |(_, offset, x)| find::LEFT + x - offset);
-        grid.px(x)
+    pub fn find_ime_x(&self, bar: &find::Bar, (left, right): (f32, f32)) -> f32 {
+        find_layout(&self.text, &self.body, bar, right - left)
+            .map_or(left, |(_, offset, x)| left + x - offset)
     }
 
     pub fn choice_words(&self, panel: &super::settings::Panel) -> Vec<super::settings::ChoiceWord> {
@@ -254,9 +244,8 @@ impl Painter {
         self.flow.as_ref().map(|(_, flow)| flow)
     }
 
-    pub fn find_caret(&self, bar: &find::Bar, grid: Grid, x: f32) -> usize {
-        let width = find::Bar::field_right(grid.dip(grid.width)) - find::LEFT;
-        let Ok((layout, offset, _)) = find_layout(&self.text, &self.body, bar, width) else {
+    pub fn find_caret(&self, bar: &find::Bar, (left, right): (f32, f32), x: f32) -> usize {
+        let Ok((layout, offset, _)) = find_layout(&self.text, &self.body, bar, right - left) else {
             return bar.query.len();
         };
         let mut metric = DWRITE_HIT_TEST_METRICS::default();
@@ -264,7 +253,7 @@ impl Painter {
         let mut inside = windows::core::BOOL(0);
         unsafe {
             let _ = layout.HitTestPoint(
-                x - find::LEFT + offset,
+                x - left + offset,
                 10.0,
                 &mut trailing,
                 &mut inside,
@@ -860,31 +849,40 @@ impl SheetPaint<'_> {
             self.theme_icon(scene.center, theme, icons);
             self.caption(scene, theme, false);
             if let Some(bar) = scene.find {
-                self.draw_find(bar, scene.active, theme, marks);
+                let field = find::field(self.grid, body_left);
+                self.draw_find(bar, field, scene.active, theme, marks);
             } else if scene.title_alpha > 0.0 {
                 let name = if scene.name.is_empty() {
                     "Griffo"
                 } else {
                     scene.name
                 };
-                let left = if scene.center == 56.0 { 84.0 } else { 56.0 };
+                let left = title_left(scene.center, body_left);
                 let position_right = self.bounds.right - self.grid.snap(166.0);
                 let right = title_right(
                     self.grid,
                     matches!(scene.sheet, Sheet::Pdf(_) | Sheet::Flow(..)),
                 );
-                if right > left {
+                if right - left > ARROW {
+                    let (name, width) = shorten(self.text, self.label, name, right - left - ARROW);
+                    let left = self.grid.snap(left);
                     self.text(
-                        name,
+                        &name,
                         self.label,
-                        rect(
-                            self.grid.snap(left),
-                            self.grid.snap(8.0),
-                            right,
-                            self.grid.snap(24.0),
-                        ),
+                        rect(left, self.grid.snap(8.0), right, self.grid.snap(24.0)),
                         blend(paper(theme), ink(theme), scene.title_alpha),
                     );
+                    let x = left + width + 6.0;
+                    let y = self.grid.snap(12.0);
+                    for start in [point(x + 1.0, y + 2.5), point(x + 7.0, y + 2.5)] {
+                        self.device.DrawLine(
+                            start,
+                            point(x + 4.0, y + 5.5),
+                            self.brush,
+                            1.2,
+                            self.rounded,
+                        );
+                    }
                 }
                 if let Sheet::Pdf(pdf) = scene.sheet {
                     let page = pdf
@@ -910,13 +908,14 @@ impl SheetPaint<'_> {
                 }
             }
             if let Some([l, t, r, b]) = scene.keyboard_focus {
-                self.set(ink(theme));
-                let bounds = rect(l + 1.0, t + 1.0, r - 1.0, b - 1.0);
-                self.device.DrawRectangle(
-                    &bounds,
-                    self.brush,
-                    self.grid.stroke(1.0),
-                    None::<&ID2D1StrokeStyle>,
+                self.focus(rect(l + 1.0, t + 1.0, r - 1.0, b - 1.0), ink(theme));
+            }
+            if let Some(menu) = scene.menu {
+                self.draw_menu(
+                    menu,
+                    scene.sheet,
+                    title_left(scene.center, body_left),
+                    theme,
                 );
             }
         }
@@ -1007,10 +1006,17 @@ impl SheetPaint<'_> {
         }
     }
 
-    unsafe fn draw_find(&self, bar: &find::Bar, active: bool, theme: Theme, marks: Marks) {
+    unsafe fn draw_find(
+        &self,
+        bar: &find::Bar,
+        field: (f32, f32),
+        active: bool,
+        theme: Theme,
+        marks: Marks,
+    ) {
         unsafe {
-            let left = self.grid.snap(find::LEFT);
-            let right = self.grid.snap(find::Bar::field_right(self.bounds.right));
+            let left = self.grid.snap(field.0);
+            let right = self.grid.snap(field.1);
             let top = self.grid.snap(6.0);
             let bottom = self.grid.snap(26.0);
             let secondary = gray(theme, 0x6B, 0x9A);
@@ -1423,6 +1429,48 @@ impl SheetPaint<'_> {
                 .DrawLine(start, end, self.brush, weight, None::<&ID2D1StrokeStyle>);
         }
     }
+}
+
+const ARROW: f32 = 14.0;
+
+pub(super) fn title_left(center: f32, sidebar: f32) -> f32 {
+    (center + 28.0).max(sidebar + 20.0)
+}
+
+fn shorten(
+    factory: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+    name: &str,
+    available: f32,
+) -> (String, f32) {
+    let measure = |text: &str| {
+        word_layout(factory, format, text, available, false).map_or(0.0, |(_, width)| width)
+    };
+    let width = measure(name);
+    if width <= available {
+        return (name.into(), width);
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let cut = |keep: usize| {
+        let head = keep.div_ceil(2);
+        chars[..head]
+            .iter()
+            .chain(&['…'])
+            .chain(&chars[chars.len() - (keep - head)..])
+            .collect::<String>()
+    };
+    let (mut low, mut high) = (0, chars.len());
+    while low < high {
+        let keep = (low + high).div_ceil(2);
+        if measure(&cut(keep)) <= available {
+            low = keep;
+        } else {
+            high = keep - 1;
+        }
+    }
+    let name = cut(low);
+    let width = measure(&name);
+    (name, width)
 }
 
 pub(super) fn title_right(grid: Grid, document: bool) -> f32 {
@@ -1840,6 +1888,67 @@ mod tests {
             .load(hwnd, directory.join("hott-reference.pdf"));
         wait_for_reader(&state, hwnd);
         resize_window(hwnd, Grid::read(hwnd), 680.0, 912.0);
+        {
+            use super::super::dispatch;
+            use windows::Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+            };
+            let grid = Grid::read(hwnd);
+            {
+                let mut state = state.borrow_mut();
+                state.paint(hwnd, grid, false);
+                state.jump_to(hwnd, 28);
+            }
+            let send = |msg, wp: usize, lp: isize| {
+                let _ = dispatch(hwnd, msg, WPARAM(wp), LPARAM(lp), &state);
+            };
+            let click = |x: f32, y: f32| {
+                let lp = (grid.px(y) << 16 | grid.px(x)) as isize;
+                send(WM_LBUTTONDOWN, 1, lp);
+                send(WM_LBUTTONUP, 0, lp);
+            };
+            let selected = || state.borrow().menu.as_ref().and_then(|menu| menu.selected);
+            let zoom = || {
+                let state = state.borrow();
+                let Sheet::Pdf(pdf) = &state.sheet else {
+                    panic!("the menu replaced the PDF");
+                };
+                pdf.zoom()
+            };
+            send(WM_SYSCOMMAND, SC_KEYMENU as usize, 0);
+            assert_eq!(selected(), Some(0));
+            for theme in [Theme::Light, Theme::Dark] {
+                state.borrow_mut().theme = theme;
+                state.borrow_mut().paint(hwnd, grid, false);
+                wait_for_reader(&state, hwnd);
+                capture("commands", theme);
+            }
+            for expected in [4, 5, 6, 7, 0] {
+                send(WM_KEYDOWN, VK_DOWN.0 as usize, 0);
+                assert_eq!(selected(), Some(expected));
+            }
+            click(308.0, 254.0);
+            assert_eq!(zoom(), 1.25);
+            click(262.0, 254.0);
+            assert_eq!(zoom(), 1.0);
+            click(150.0, 85.0);
+            assert!(state.borrow().menu.is_some());
+            send(WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+            assert!(state.borrow().menu.is_none());
+            click(90.0, 16.0);
+            assert!(state.borrow().menu.is_some() && selected().is_none());
+            click(500.0, 600.0);
+            assert!(state.borrow().menu.is_none() && state.borrow().selection.is_none());
+            click(90.0, 16.0);
+            click(150.0, 222.0);
+            assert!(state.borrow().menu.is_none() && state.borrow().find.is_some());
+            state.borrow_mut().find = None;
+            let before = zoom();
+            send(WM_MOUSEWHEEL, 120 << 16 | 0x0008, 0);
+            assert_eq!(zoom(), before * 1.25);
+            state.borrow_mut().zoom(hwnd, None, None);
+        }
         let mut window_before = RECT::default();
         let mut window_after = RECT::default();
         unsafe {
@@ -2434,6 +2543,7 @@ mod tests {
                 scroll: 0.0,
                 sidebar: &Sidebar::default(),
                 find: None,
+                menu: None,
                 selection: None,
                 colors: Prefs::default(),
             };

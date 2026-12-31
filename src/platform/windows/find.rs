@@ -10,10 +10,14 @@ use windows::{
 
 use crate::find::{Find, FlowFind};
 
-use super::flow::FlowLayout;
+use super::{Grid, flow::FlowLayout};
 
 const MAX_QUERY: usize = 2048;
-pub(super) const LEFT: f32 = 84.0;
+
+pub(super) fn field(grid: Grid, sidebar: f32) -> (f32, f32) {
+    let left = (sidebar + 20.0).max(84.0);
+    (left, (grid.dip(grid.width) - 302.0).max(left + 8.0))
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct FlowHit {
@@ -37,10 +41,6 @@ pub(super) struct Bar {
 }
 
 impl Bar {
-    pub fn field_right(width: f32) -> f32 {
-        (width - 302.0).max(LEFT + 8.0)
-    }
-
     pub fn selection(&self) -> Range<usize> {
         self.caret.min(self.anchor)..self.caret.max(self.anchor)
     }

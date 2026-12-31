@@ -452,7 +452,7 @@ impl SheetPaint<'_> {
         }
     }
 
-    unsafe fn focus(&self, bounds: D2D_RECT_F, rgb: Rgb) {
+    pub(super) unsafe fn focus(&self, bounds: D2D_RECT_F, rgb: Rgb) {
         unsafe {
             self.set(rgb);
             self.device.DrawRoundedRectangle(

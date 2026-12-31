@@ -50,6 +50,10 @@ impl Pdf {
         }
     }
 
+    pub fn zoom(&self) -> f64 {
+        self.zoom
+    }
+
     pub fn initial_height(&self) -> f32 {
         let first = self.pages[0];
         (680.0 * (first.height / first.width) as f32).round() + 32.0
