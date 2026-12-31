@@ -2,7 +2,7 @@
 
 Changes in each public release of Griffo.
 
-## 1.0.1 - 2026-12-30
+## [1.0.1] - 2026-12-30
 
 - Fixed a thin strip at the window edge that could switch themes before the reveal reached it.
 
@@ -29,4 +29,5 @@ The first release, for Macs with Apple silicon and macOS 14 or later.
 - Appearance, Reduce motion, Page margins, accent and selection colors, and the interface font.
 - About shows the version and the licenses of the libraries Griffo uses.
 
+[1.0.1]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.1
 [1.0.0]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.0
