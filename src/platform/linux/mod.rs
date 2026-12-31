@@ -1,6 +1,7 @@
 mod chrome;
 mod client;
 mod dialogs;
+mod icons;
 mod portal;
 mod prefs;
 mod reader;
@@ -20,6 +21,7 @@ use gtk4_sys as gtk;
 
 use chrome::{Button, Desktop};
 use client::ClientArea;
+use icons::Icon;
 use prefs::{Appearance, Prefs};
 
 const APP_ID: &CStr = c"com.elevatesoft.Griffo";
@@ -68,9 +70,10 @@ struct Shell {
     portal_signal: Cell<c_ulong>,
     portal_scheme_seen: Cell<bool>,
     system_dark: Cell<Option<bool>>,
-    start: *mut gtk::GtkWidget,
-    end: *mut gtk::GtkWidget,
+    strip: *mut gtk::GtkWidget,
+    captions: RefCell<[Vec<*mut gtk::GtkWidget>; 2]>,
     theme: *mut gtk::GtkWidget,
+    theme_icon: *mut gtk::GtkWidget,
     menu: *mut gtk::GtkWidget,
     title: *mut gtk::GtkLabel,
     message: *mut gtk::GtkLabel,
@@ -226,9 +229,11 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         gtk::gtk_overlay_add_overlay(overlay.cast(), cover);
         gtk::gtk_overlay_set_clip_overlay(overlay.cast(), cover, 0);
 
-        let strip = gtk::gtk_center_box_new();
+        let strip = gtk::gtk_overlay_new();
         css(strip, c"strip");
-        gtk::gtk_widget_set_size_request(strip, -1, desktop.strip());
+        let space = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk::gtk_widget_set_size_request(space, -1, desktop.strip());
+        gtk::gtk_overlay_set_child(strip.cast(), space);
         if desktop == Desktop::Server {
             gtk::gtk_box_append(scene.cast(), strip);
         } else {
@@ -236,50 +241,54 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             gtk::gtk_window_handle_set_child(handle.cast(), strip);
             gtk::gtk_box_append(scene.cast(), handle);
         }
-        let start = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
-        let end = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
-        gtk::gtk_widget_set_halign(end, gtk::GTK_ALIGN_END);
-        gtk::gtk_center_box_set_start_widget(strip.cast(), start);
-        gtk::gtk_center_box_set_end_widget(strip.cast(), end);
         let theme = gtk::gtk_button_new();
+        let theme_icon = icons::new(Icon::Moon, 24, 24);
+        gtk::gtk_button_set_child(theme.cast(), theme_icon);
         css(theme, c"theme");
         gtk::gtk_actionable_set_action_name(theme.cast(), c"win.theme".as_ptr());
 
         let menu = gtk::gtk_menu_button_new();
-        let title_box = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 4);
+        css(menu, c"commands");
+        let title_box = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 6);
         let title = gtk::gtk_label_new(c"Griffo".as_ptr());
         gtk::gtk_label_set_ellipsize(title.cast(), pango_sys::PANGO_ELLIPSIZE_MIDDLE);
-        gtk::gtk_label_set_max_width_chars(title.cast(), 44);
         gtk::gtk_box_append(title_box.cast(), title);
-        gtk::gtk_box_append(
-            title_box.cast(),
-            gtk::gtk_image_new_from_icon_name(c"pan-down-symbolic".as_ptr()),
-        );
+        gtk::gtk_box_append(title_box.cast(), icons::new(Icon::Chevron, 8, 20));
         gtk::gtk_menu_button_set_child(menu.cast(), title_box);
         gtk::gtk_menu_button_set_has_frame(menu.cast(), 0);
         gtk::gtk_widget_set_opacity(menu, 0.0);
         gtk::gtk_widget_set_can_target(menu, 0);
 
-        let body = gtk::gtk_box_new(gtk::GTK_ORIENTATION_VERTICAL, 4);
+        let body = gtk::gtk_box_new(gtk::GTK_ORIENTATION_VERTICAL, 0);
         gtk::gtk_widget_set_vexpand(body, 1);
         gtk::gtk_widget_set_margin_start(body, 56);
         gtk::gtk_widget_set_margin_end(body, 56);
         gtk::gtk_widget_set_margin_top(body, 56);
         let open = gtk::gtk_button_new_with_label(c"Open a document".as_ptr());
         css(open, c"open");
-        gtk::gtk_widget_set_halign(open, gtk::GTK_ALIGN_START);
         gtk::gtk_actionable_set_action_name(open.cast(), c"win.open".as_ptr());
-        gtk::gtk_box_append(body.cast(), open);
+        let hint = gtk::gtk_label_new(c"Ctrl+O".as_ptr());
+        css(hint, c"reader-message");
+        let offer = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 10);
+        gtk::gtk_box_append(offer.cast(), open);
+        gtk::gtk_box_append(offer.cast(), hint);
+        gtk::gtk_box_append(body.cast(), offer);
         let message = gtk::gtk_label_new(ptr::null());
         css(message, c"reader-message");
         gtk::gtk_label_set_xalign(message.cast(), 0.0);
         gtk::gtk_label_set_wrap(message.cast(), 1);
         gtk::gtk_box_append(body.cast(), message);
-        let reader = reader::Reader::new(scene, body, message.cast(), open);
-        let center = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
-        gtk::gtk_box_append(center.cast(), menu);
-        gtk::gtk_box_append(center.cast(), reader.findbar.widget);
-        gtk::gtk_center_box_set_center_widget(strip.cast(), center);
+        let reader = reader::Reader::new(scene, body, message.cast(), offer);
+        for child in [
+            reader.sidebar.button,
+            theme,
+            menu,
+            reader.findbar.entry,
+            reader.position,
+            reader.findbar.status,
+        ] {
+            gtk::gtk_overlay_add_overlay(strip.cast(), child);
+        }
         let snapshot = gtk::gtk_widget_paintable_new(scene);
 
         let shell = Box::into_raw(Box::new(Shell {
@@ -295,9 +304,10 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             portal_signal: Cell::new(0),
             portal_scheme_seen: Cell::new(false),
             system_dark: Cell::new(None),
-            start,
-            end,
+            strip,
+            captions: RefCell::default(),
             theme,
+            theme_icon,
             menu,
             title: title.cast(),
             message: message.cast(),
@@ -374,27 +384,44 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         let commands = gio::g_menu_new();
         for items in [
             &[
-                (c"Open…", c"win.open"),
-                (c"Save", c"win.save"),
-                (c"Save As…", c"win.save-as"),
-                (c"Print…", c"win.print"),
-                (c"Show in Folder", c"win.show-folder"),
+                (c"Open…", c"win.open", c"<Control>o"),
+                (c"Save", c"win.save", c"<Control>s"),
+                (c"Save As…", c"win.save-as", c"<Control><Shift>s"),
+                (c"Print…", c"win.print", c"<Control>p"),
+                (c"Show in Folder", c"win.show-folder", c""),
             ][..],
-            &[(c"Find…", c"win.find"), (c"Zoom", c"win.zoom")][..],
-            &[(c"Preferences", c"win.preferences")][..],
+            &[
+                (c"Find…", c"win.find", c"<Control>f"),
+                (c"Zoom", c"win.zoom", c""),
+            ][..],
+            &[(c"Preferences", c"win.preferences", c"<Control>comma")][..],
         ] {
             let section = gio::g_menu_new();
-            for (label, action) in items {
-                gio::g_menu_append(section, label.as_ptr(), action.as_ptr());
+            for (label, action, key) in items {
+                let item = gio::g_menu_item_new(label.as_ptr(), action.as_ptr());
+                if !key.is_empty() {
+                    let key = glib_sys::g_variant_new_string(key.as_ptr());
+                    gio::g_menu_item_set_attribute_value(item, c"accel".as_ptr(), key);
+                }
+                if *label == c"Zoom" {
+                    let id = glib_sys::g_variant_new_string(c"zoom".as_ptr());
+                    gio::g_menu_item_set_attribute_value(item, c"custom".as_ptr(), id);
+                }
+                gio::g_menu_append_item(section, item);
+                gobject_sys::g_object_unref(item.cast());
             }
             gio::g_menu_append_section(commands, ptr::null(), section.cast());
             gobject_sys::g_object_unref(section.cast());
         }
         let popup = gtk::gtk_popover_menu_new_from_model(commands.cast());
         gtk::gtk_popover_set_has_arrow(popup.cast(), 0);
+        gtk::gtk_popover_set_offset(popup.cast(), 0, (desktop.strip() - 28) / 2);
+        order_shortcuts(popup);
+        gtk::gtk_popover_menu_add_child(popup.cast(), zoom_row(), c"zoom".as_ptr());
         gtk::gtk_menu_button_set_popover(menu.cast(), popup.cast());
         connect!(popup, c"closed", popup_closed, shell);
         connect!(overlay, c"get-child-position", cover_position, shell);
+        connect!(strip, c"get-child-position", strip_position, shell);
         connect!(window, c"notify::focus-widget", focus_changed, shell);
         connect!(window, c"unrealize", unrealized, shell);
         gobject_sys::g_object_unref(commands.cast());
@@ -473,6 +500,43 @@ unsafe fn string_property(object: *mut gobject_sys::GObject, name: &CStr) -> Opt
     }
 }
 
+/// GTK names Shift before Ctrl. The approved menu names Ctrl first.
+unsafe fn order_shortcuts(widget: *mut gtk::GtkWidget) {
+    unsafe {
+        if gobject_sys::g_type_check_instance_is_a(widget.cast(), gtk::gtk_label_get_type()) != 0
+            && let Some(rest) = CStr::from_ptr(gtk::gtk_label_get_text(widget.cast()))
+                .to_string_lossy()
+                .strip_prefix("Shift+Ctrl+")
+        {
+            let text = std::ffi::CString::new(format!("Ctrl+Shift+{rest}")).unwrap();
+            gtk::gtk_label_set_text(widget.cast(), text.as_ptr());
+        }
+        let mut child = gtk::gtk_widget_get_first_child(widget);
+        while !child.is_null() {
+            order_shortcuts(child);
+            child = gtk::gtk_widget_get_next_sibling(child);
+        }
+    }
+}
+
+unsafe fn zoom_row() -> *mut gtk::GtkWidget {
+    unsafe {
+        let row = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
+        css(row, c"zoom-row");
+        gtk::gtk_widget_set_sensitive(row, 0);
+        let name = gtk::gtk_label_new(c"Zoom".as_ptr());
+        gtk::gtk_widget_set_hexpand(name, 1);
+        gtk::gtk_label_set_xalign(name.cast(), 0.0);
+        gtk::gtk_box_append(row.cast(), name);
+        gtk::gtk_box_append(row.cast(), icons::new(Icon::Less, 9, 20));
+        let value = gtk::gtk_label_new(c"100%".as_ptr());
+        gtk::gtk_widget_set_size_request(value, 82, -1);
+        gtk::gtk_box_append(row.cast(), value);
+        gtk::gtk_box_append(row.cast(), icons::new(Icon::More, 9, 20));
+        row
+    }
+}
+
 impl Shell {
     unsafe fn disconnect_scale(&self) {
         let (surface, id) = self.scale_signal.replace((ptr::null_mut(), 0));
@@ -486,17 +550,8 @@ impl Shell {
 
     unsafe fn rebuild_buttons(&self) {
         unsafe {
-            gobject_sys::g_object_ref(self.theme.cast());
-            gobject_sys::g_object_ref(self.reader.sidebar.button.cast());
-            gobject_sys::g_object_ref(self.reader.position.cast());
-            for group in [self.start, self.end] {
-                loop {
-                    let child = gtk::gtk_widget_get_first_child(group);
-                    if child.is_null() {
-                        break;
-                    }
-                    gtk::gtk_box_remove(group.cast(), child);
-                }
+            for widget in self.captions.take().into_iter().flatten() {
+                gtk::gtk_overlay_remove_overlay(self.strip.cast(), widget);
             }
             let (left, right) = if self.desktop == Desktop::Server {
                 (vec![], vec![])
@@ -509,70 +564,55 @@ impl Shell {
                 let layout = string_property(self.settings.cast(), c"gtk-decoration-layout");
                 chrome::button_order(layout.as_deref().unwrap_or(fallback))
             };
-            let has_left = !left.is_empty();
-            let space = if self.desktop == Desktop::Gnome {
-                37
-            } else {
-                24
-            };
-            let left_width = 72 + left.len() as i32 * space;
-            let right_width = 12 + right.len() as i32 * space;
-            for (group, buttons) in [(self.start, left), (self.end, right)] {
-                gtk::gtk_box_set_spacing(
-                    group.cast(),
-                    if self.desktop == Desktop::Gnome {
-                        13
-                    } else {
-                        6
-                    },
-                );
-                for button in buttons {
-                    let (icon, action, title) = match button {
-                        Button::Close => (c"window-close-symbolic", c"win.close", c"Close"),
-                        Button::Minimize => {
-                            (c"window-minimize-symbolic", c"win.minimize", c"Minimize")
+            let plasma = self.desktop == Desktop::Plasma;
+            let size = if plasma { 18 } else { 24 };
+            self.captions.replace([left, right].map(|buttons| {
+                buttons
+                    .into_iter()
+                    .map(|button| {
+                        let (icon, action, title) = match button {
+                            Button::Close => (
+                                if plasma {
+                                    Icon::PlasmaClose
+                                } else {
+                                    Icon::Close
+                                },
+                                c"win.close",
+                                c"Close",
+                            ),
+                            Button::Minimize => (
+                                if plasma {
+                                    Icon::PlasmaMinimize
+                                } else {
+                                    Icon::Minimize
+                                },
+                                c"win.minimize",
+                                c"Minimize",
+                            ),
+                            Button::Maximize => (
+                                if plasma {
+                                    Icon::PlasmaMaximize
+                                } else {
+                                    Icon::Maximize
+                                },
+                                c"win.maximize",
+                                c"Maximize or restore",
+                            ),
+                        };
+                        let widget = gtk::gtk_button_new();
+                        gtk::gtk_button_set_child(widget.cast(), icons::new(icon, size, size));
+                        gtk::gtk_actionable_set_action_name(widget.cast(), action.as_ptr());
+                        css(widget, c"caption");
+                        if button == Button::Close {
+                            css(widget, c"close");
                         }
-                        Button::Maximize => (
-                            c"window-maximize-symbolic",
-                            c"win.maximize",
-                            c"Maximize or restore",
-                        ),
-                    };
-                    let widget = gtk::gtk_button_new_from_icon_name(icon.as_ptr());
-                    gtk::gtk_actionable_set_action_name(widget.cast(), action.as_ptr());
-                    css(widget, c"caption");
-                    if button == Button::Close {
-                        css(widget, c"close");
-                    }
-                    label(widget, title);
-                    gtk::gtk_widget_set_valign(widget, gtk::GTK_ALIGN_CENTER);
-                    gtk::gtk_box_append(group.cast(), widget);
-                }
-            }
-            let start_margin = if has_left { 12 } else { 16 };
-            let end_margin = if self.desktop == Desktop::Gnome {
-                12
-            } else {
-                5
-            };
-            gtk::gtk_widget_set_margin_start(self.start, start_margin);
-            gtk::gtk_widget_set_margin_end(self.end, end_margin);
-            gtk::gtk_widget_set_halign(self.start, gtk::GTK_ALIGN_START);
-            gtk::gtk_widget_set_margin_start(
-                self.reader.sidebar.button,
-                if has_left { 11 } else { 0 },
-            );
-            gtk::gtk_widget_set_valign(self.reader.sidebar.button, gtk::GTK_ALIGN_CENTER);
-            gtk::gtk_box_append(self.start.cast(), self.reader.sidebar.button);
-            gtk::gtk_widget_set_valign(self.theme, gtk::GTK_ALIGN_CENTER);
-            gtk::gtk_box_append(self.start.cast(), self.theme);
-            gtk::gtk_box_prepend(self.end.cast(), self.reader.position);
-            gobject_sys::g_object_unref(self.theme.cast());
-            gobject_sys::g_object_unref(self.reader.sidebar.button.cast());
-            gobject_sys::g_object_unref(self.reader.position.cast());
-            let flank = left_width.max(right_width);
-            gtk::gtk_widget_set_size_request(self.start, flank - start_margin, -1);
-            gtk::gtk_widget_set_size_request(self.end, flank - end_margin, -1);
+                        label(widget, title);
+                        gtk::gtk_overlay_add_overlay(self.strip.cast(), widget);
+                        widget
+                    })
+                    .collect()
+            }));
+            gtk::gtk_widget_queue_allocate(self.strip);
         }
     }
 
@@ -653,11 +693,11 @@ impl Shell {
                 .cast_mut(),
             );
             let (icon, name) = if dark {
-                (c"weather-clear-symbolic", c"Switch to light")
+                (Icon::Sun, c"Switch to light")
             } else {
-                (c"weather-clear-night-symbolic", c"Switch to dark")
+                (Icon::Moon, c"Switch to dark")
             };
-            gtk::gtk_button_set_icon_name(self.theme.cast(), icon.as_ptr());
+            icons::set(self.theme_icon, icon);
             label(self.theme, name);
             if changed {
                 self.reader.refresh(self);
@@ -946,6 +986,100 @@ unsafe extern "C" fn cover_position(
             y: -pad,
             width: gtk::gtk_widget_get_width(overlay.cast()) + 2 * pad,
             height: gtk::gtk_widget_get_height(overlay.cast()) + 2 * pad,
+        };
+        1
+    }
+}
+
+unsafe extern "C" fn strip_position(
+    strip: *mut gtk::GtkOverlay,
+    widget: *mut gtk::GtkWidget,
+    allocation: *mut gtk::GtkAllocation,
+    data: *mut c_void,
+) -> i32 {
+    unsafe {
+        let shell = &*data.cast::<Shell>();
+        let (width, height) = (
+            gtk::gtk_widget_get_width(strip.cast()),
+            shell.desktop.strip(),
+        );
+        let natural = |widget| {
+            let (mut width, mut height) = (0, 0);
+            gtk::gtk_widget_measure(
+                widget,
+                gtk::GTK_ORIENTATION_HORIZONTAL,
+                -1,
+                ptr::null_mut(),
+                &mut width,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            gtk::gtk_widget_measure(
+                widget,
+                gtk::GTK_ORIENTATION_VERTICAL,
+                -1,
+                ptr::null_mut(),
+                &mut height,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            (width, height)
+        };
+        let (first, step, size, gap) = match shell.desktop {
+            Desktop::Gnome => (12, 37, 24, 28),
+            Desktop::Plasma => (5, 24, 18, 29),
+            Desktop::Server => (0, 0, 0, 0),
+        };
+        let captions = shell.captions.borrow();
+        let edge = |count: usize| match count as i32 {
+            0 => 0,
+            count => first + (count - 1) * step + size,
+        };
+        let (left, right) = (edge(captions[0].len()), edge(captions[1].len()));
+        let icons = if left == 0 { 16 } else { left + 30 };
+        let sidebar = gtk::gtk_widget_get_visible(shell.reader.sidebar.button) != 0;
+        let theme = icons + if sidebar { 28 } else { 0 };
+        let inset = match (shell.desktop, right) {
+            (Desktop::Server, _) => 36,
+            (_, 0) => 20,
+            _ => right + gap,
+        };
+        let caption = |side: usize| captions[side].iter().position(|&item| item == widget);
+        let (x, w, h) = if let Some(index) = caption(0) {
+            (first + index as i32 * step, size, size)
+        } else if let Some(index) = caption(1) {
+            let back = captions[1].len() - 1 - index;
+            (width - first - size - back as i32 * step, size, size)
+        } else if widget == shell.theme {
+            (theme, 24, 24)
+        } else if widget == shell.reader.sidebar.button {
+            (icons, 24, 24)
+        } else if widget == shell.menu {
+            let (w, _) = natural(widget);
+            let (position, _) = natural(shell.reader.position);
+            let after = if position > 0 {
+                inset + position + 20
+            } else {
+                right + 12
+            };
+            let w = w.min(width - 2 * after.max(theme + 24 + 12)).max(0);
+            let w = w + (width - w) % 2;
+            ((width - w) / 2, w, 28)
+        } else if widget == shell.reader.findbar.entry {
+            let (status, _) = natural(shell.reader.findbar.status);
+            let w = 360
+                .min(width - 2 * (inset + status + 12).max(theme + 24 + 12))
+                .max(0);
+            ((width - w) / 2, w, 20)
+        } else {
+            let (w, _) = natural(widget);
+            (width - inset - w, w, 20)
+        };
+        *allocation = gtk::GtkAllocation {
+            x,
+            y: (height - h) / 2,
+            width: w,
+            height: h,
         };
         1
     }

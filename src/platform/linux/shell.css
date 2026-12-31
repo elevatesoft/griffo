@@ -1,3 +1,12 @@
+window.griffo { background: transparent; }
+window.griffo.gnome.csd { border-radius: 15px; }
+window.griffo.plasma.csd { border-radius: 5px; }
+window.griffo.maximized,
+window.griffo.fullscreen,
+window.griffo.tiled,
+window.griffo.solid-csd { border-radius: 0; }
+window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
+
 .griffo .scene {
     color: #000;
     background: #fff;
@@ -9,6 +18,8 @@
     color: #e6e6e6;
     background: #1a1a1a;
 }
+.griffo.csd:not(.maximized):not(.fullscreen):not(.tiled) .scene.dark { outline: 1px solid #2a2a2a; outline-offset: -1px; border-radius: 15px; }
+.griffo.plasma.csd:not(.maximized):not(.fullscreen):not(.tiled) .scene.dark { border-radius: 5px; }
 
 .griffo .strip menubutton > button,
 .griffo .strip .theme,
@@ -22,24 +33,56 @@
     box-shadow: none;
     background: transparent;
     color: inherit;
+    transition: background-color 0.1s, color 0.1s;
 }
 
-.griffo:not(.plasma) .strip menubutton { font-weight: bold; }
-.griffo .strip menubutton > button { min-height: 28px; }
-.griffo .strip .theme { min-width: 24px; min-height: 24px; }
-.griffo .strip .caption { min-width: 24px; min-height: 24px; border-radius: 50%; }
-.griffo.plasma .strip .caption { min-width: 18px; min-height: 18px; }
-.griffo.plasma .strip .caption image { -gtk-icon-size: 12px; }
+.griffo .strip .commands > button { padding: 0 8px; font-weight: 400; }
+.griffo:not(.plasma) .strip .commands > button label { font-weight: 700; }
+.griffo .strip .position { color: #6b6b6b; }
+.griffo .dark .strip .position { color: #9a9a9a; }
+.griffo .strip .glyph { color: #484848; outline-color: currentColor; transition: color 0.1s, outline-color 0.1s; }
+.griffo .dark .strip .glyph { color: #c0c0c0; }
+.griffo .strip .theme:hover .glyph { color: #000; }
+.griffo .dark .strip .theme:hover .glyph { color: #e6e6e6; }
+.griffo .strip .theme:active .glyph,
+.griffo .strip .commands > button .glyph { color: #6b6b6b; }
+.griffo .dark .strip .theme:active .glyph,
+.griffo .dark .strip .commands > button .glyph { color: #9a9a9a; }
+.griffo .strip .commands > button:hover .glyph,
+.griffo .strip .commands > button:checked .glyph { color: #000; }
+.griffo .dark .strip .commands > button:hover .glyph,
+.griffo .dark .strip .commands > button:checked .glyph { color: #e6e6e6; }
+.griffo .strip .caption { border-radius: 50%; }
 .griffo.gnome .strip .caption { background: #ebebeb; }
-.griffo.gnome .dark .strip .caption { background: #333; }
-.griffo.gnome .strip .caption:hover { background: #d4d4d4; }
-.griffo.gnome .dark .strip .caption:hover { background: #4f4f4f; }
-.griffo.plasma .strip .caption.close:hover { background: #da4453; color: #fff; }
-.griffo .open { font-weight: 600; }
+.griffo.gnome .dark .strip .caption { background: #313131; }
+.griffo.gnome .strip .caption:hover { background: #e0e0e0; }
+.griffo.gnome .dark .strip .caption:hover { background: #3c3c3c; }
+.griffo.gnome .strip .caption:active { background: #d4d4d4; }
+.griffo.gnome .dark .strip .caption:active { background: #4f4f4f; }
+.griffo.plasma .strip .caption .glyph { color: #000; }
+.griffo.plasma .dark .strip .caption .glyph { color: #e6e6e6; }
+.griffo.plasma .strip .caption.close:hover { background: #da4453; }
+.griffo.plasma .strip .caption.close:hover .glyph { color: #fff; }
+.griffo .strip .find {
+    min-width: 0;
+    min-height: 20px;
+    padding: 0;
+    border: 0;
+    outline: 0;
+    box-shadow: none;
+    background: transparent;
+    color: inherit;
+    caret-color: currentColor;
+}
+.griffo .strip .find > text { caret-color: #000; }
+.griffo .dark .strip .find > text { caret-color: #e6e6e6; }
+.griffo .strip .find selection { background: #d4d4d4; color: #000; }
+.griffo .dark .strip .find selection { background: #4f4f4f; color: #e6e6e6; }
+.griffo .scene .open { font-weight: 400; border-radius: 0; }
+.griffo .scene .open > label { text-decoration: underline; }
 .griffo .scene .error-file { font-weight: 600; }
 .griffo .scene .reader-message { color: #6b6b6b; }
 .griffo .scene.dark .reader-message { color: #9a9a9a; }
-.griffo .scene .error-action { font-weight: 400; border-radius: 0; border-bottom: 1px solid currentColor; }
 
 .griffo .scene button:focus-visible,
 .griffo .scene checkbutton:focus-visible {
@@ -49,13 +92,53 @@
 }
 
 .griffo.plasma .scene button:focus-visible { border-radius: 4px; }
-.griffo .scene popover > contents { background: #fff; color: #000; border-radius: 15px; }
-.griffo .scene.dark popover > contents { background: #1a1a1a; color: #e6e6e6; }
+.griffo .scene popover > contents {
+    padding: 6px;
+    border: 1px solid #dcdcdc;
+    border-radius: 15px;
+    background: #fff;
+    color: #000;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+}
+.griffo .scene.dark popover > contents {
+    border-color: #474747;
+    background: #262626;
+    color: #e6e6e6;
+}
 .griffo.plasma .scene popover > contents { border-radius: 5px; }
-.griffo .scene popover modelbutton { min-width: 262px; min-height: 32px; padding: 0; }
-.griffo.plasma .scene popover modelbutton { min-height: 28px; }
-.griffo .scene popover modelbutton:hover { background: #ebebeb; }
-.griffo .scene.dark popover modelbutton:hover { background: #333; }
+.griffo .scene popover modelbutton,
+.griffo .scene popover .zoom-row {
+    min-width: 238px;
+    min-height: 32px;
+    margin: 0;
+    padding: 0 12px;
+    border-radius: 9px;
+    font-weight: 400;
+}
+.griffo.plasma .scene popover modelbutton,
+.griffo.plasma .scene popover .zoom-row { min-height: 28px; border-radius: 4px; }
+.griffo .scene popover modelbutton:hover,
+.griffo .scene popover modelbutton:selected { background: #ededed; }
+.griffo .scene.dark popover modelbutton:hover,
+.griffo .scene.dark popover modelbutton:selected { background: #383838; }
+.griffo .scene popover accelerator { margin: 0; color: #6b6b6b; }
+.griffo .scene.dark popover accelerator { color: #9a9a9a; }
+.griffo .scene popover modelbutton:disabled,
+.griffo .scene popover modelbutton:disabled *,
+.griffo .scene popover .zoom-row,
+.griffo .scene popover .zoom-row *,
+.griffo .strip popover .zoom-row .glyph { color: #a3a3a3; opacity: 1; filter: none; }
+.griffo .scene.dark popover modelbutton:disabled,
+.griffo .scene.dark popover modelbutton:disabled *,
+.griffo .scene.dark popover .zoom-row,
+.griffo .scene.dark popover .zoom-row *,
+.griffo .dark .strip popover .zoom-row .glyph { color: #6a6a6a; }
+.griffo .scene popover separator {
+    min-height: 1px;
+    margin: 4px 0;
+    background: #dadada;
+}
+.griffo .scene.dark popover separator { background: #3d3d3d; }
 
 .griffo .settings-panel .quiet-button,
 .griffo .settings-panel .font-field {
@@ -123,20 +206,25 @@
 .griffo .scene .reader-tabs button.current { font-weight: 600; }
 .griffo .scene .outline-heading { margin: 3px 20px 3px 0; }
 .griffo .scene .page-number { font-size: 12px; line-height: 16px; margin-top: 5px; }
-.griffo .scene .page-scroll { min-width: 8px; background: transparent; }
-.griffo .scene .page-scroll slider { min-width: 3px; min-height: 32px; background: #6b6b6b; margin: 0 2px; }
-.griffo .scene.dark .page-scroll slider { background: #9a9a9a; }
-.griffo .scene .find-bar entry,
-.griffo .scene .find-bar button {
-    min-width: 0;
-    min-height: 20px;
+.griffo .scene scrollbar,
+.griffo .scene scrollbar > range > trough {
+    min-width: 8px;
+    margin: 0;
     padding: 0;
-    background: transparent;
-    color: inherit;
-    box-shadow: none;
     border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
 }
-.griffo .scene .find-bar button { min-width: 20px; }
+.griffo .scene scrollbar > range > trough > slider {
+    min-width: 3px;
+    min-height: 40px;
+    margin: 8px 4px 8px 1px;
+    border: 0;
+    border-radius: 1.5px;
+    background: #8a8a8a;
+}
+.griffo .scene.dark scrollbar > range > trough > slider { background: #8c8c8c; }
 .griffo .scene .flow-paper,
 .griffo .scene .flow-paper text { background: #fff; color: #000; font-family: serif; font-size: 16px; }
 .griffo .scene.dark .flow-paper,
