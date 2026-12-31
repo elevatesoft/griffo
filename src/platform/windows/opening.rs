@@ -23,7 +23,7 @@ use windows::{
             WindowsAndMessaging::{
                 DialogBoxParamW, EndDialog, GetDlgItem, GetDlgItemTextW, GetWindowLongPtrW,
                 GetWindowTextLengthW, IDCANCEL, IDOK, SW_SHOWNORMAL, SetDlgItemTextW,
-                SetWindowLongPtrW, WM_COMMAND, WM_INITDIALOG,
+                SetWindowLongPtrW, WINDOW_LONG_PTR_INDEX, WM_COMMAND, WM_INITDIALOG,
             },
         },
     },
@@ -242,7 +242,7 @@ unsafe extern "system" fn password_dialog(
     wp: WPARAM,
     lp: LPARAM,
 ) -> isize {
-    const USER: i32 = 2 * size_of::<isize>() as i32;
+    const USER: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(2 * size_of::<isize>() as i32);
     const DETAIL: i32 = 1001;
     const EDIT: i32 = 1002;
     unsafe {
