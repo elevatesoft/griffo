@@ -73,7 +73,7 @@ Griffo has no analytics and no update checks, and it contains no code for sendin
 
 Griffo requires a Mac with Apple silicon and macOS 14 Sonoma or later.
 
-Download [`Griffo-1.0.0-macos-arm64.zip`](https://github.com/elevatesoft/griffo/releases/download/v1.0.0/Griffo-1.0.0-macos-arm64.zip). Unzip it and move `Griffo.app` to Applications.
+Download [`Griffo-1.0.1-macos-arm64.zip`](https://github.com/elevatesoft/griffo/releases/download/v1.0.1/Griffo-1.0.1-macos-arm64.zip). Unzip it and move `Griffo.app` to Applications.
 
 ### First open
 
