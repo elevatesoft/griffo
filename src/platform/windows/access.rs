@@ -131,7 +131,7 @@ pub(super) fn answer(
     };
     {
         let state = state.try_borrow().ok()?;
-        state.access.refresh(hwnd, &state, state.access.focus);
+        state.access.refresh(hwnd, &state, focused(hwnd, &state));
     }
     let provider: IRawElementProviderSimple = Provider {
         hwnd: hwnd.0 as usize,
@@ -142,27 +142,31 @@ pub(super) fn answer(
     Some(unsafe { UiaReturnRawElementProvider(hwnd, wp, lp, &provider) })
 }
 
+fn focused(hwnd: HWND, state: &State) -> i32 {
+    if let Sheet::Panel(panel) = &state.sheet {
+        panel
+            .focus
+            .and_then(|control| {
+                panel_nodes(state, Grid::read(hwnd))
+                    .into_iter()
+                    .find(|node| node.control == control)
+                    .map(|node| node.id)
+            })
+            .unwrap_or(ROOT)
+    } else if let Some(menu) = &state.menu {
+        menu.selected.map_or(ROOT, |row| MENU_BASE + row as i32)
+    } else if state.find.as_ref().is_some_and(|bar| bar.focused) {
+        FIND
+    } else {
+        state.access.focus
+    }
+}
+
 pub(super) fn refresh(hwnd: HWND, state: &RefCell<State>) {
-    let notification = state.try_borrow().ok().and_then(|state| {
-        let focus = if let Sheet::Panel(panel) = &state.sheet {
-            panel
-                .focus
-                .and_then(|control| {
-                    panel_nodes(&state, Grid::read(hwnd))
-                        .into_iter()
-                        .find(|node| node.control == control)
-                        .map(|node| node.id)
-                })
-                .unwrap_or(ROOT)
-        } else if let Some(menu) = &state.menu {
-            menu.selected.map_or(ROOT, |row| MENU_BASE + row as i32)
-        } else if state.find.as_ref().is_some_and(|bar| bar.focused) {
-            FIND
-        } else {
-            state.access.focus
-        };
-        state.access.refresh(hwnd, &state, focus)
-    });
+    let notification = state
+        .try_borrow()
+        .ok()
+        .and_then(|state| state.access.refresh(hwnd, &state, focused(hwnd, &state)));
     if let Some(provider) = notification {
         let provider: IRawElementProviderSimple = provider.into();
         unsafe {
@@ -401,7 +405,11 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
             let left = x + menu::INSET;
             for (index, (label, shortcut, top)) in menu::ROWS.into_iter().enumerate() {
                 let on = menu::enabled(index, &state.sheet);
-                let name = if shortcut.is_empty() {
+                let name = if index == menu::ZOOM
+                    && let Sheet::Pdf(pdf) = &state.sheet
+                {
+                    format!("{label}, {:.0}%", pdf.zoom() * 100.0)
+                } else if shortcut.is_empty() {
                     label.into()
                 } else {
                     format!("{label} {shortcut}")

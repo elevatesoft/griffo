@@ -2027,17 +2027,12 @@ fn dispatch(
             invalidate(hwnd);
         }
         WM_TIMER if wp.0 == CHROME_TIMER => {
-            if let Ok(mut state) = state.try_borrow_mut() {
-                let now = Instant::now();
-                let mut seconds = state
-                    .chrome_tick
-                    .replace(now)
-                    .map_or(0.0, |then| now.duration_since(then).as_secs_f64());
-                if !animations_enabled() {
-                    seconds = f64::INFINITY;
-                }
-                state.advance_chrome(hwnd, seconds);
+            if unsafe { IsIconic(hwnd).as_bool() }
+                && let Ok(mut state) = state.try_borrow_mut()
+            {
+                state.advance_chrome(hwnd, f64::INFINITY);
             }
+            invalidate(hwnd);
         }
         WM_TIMER if matches!(wp.0, ANIMATION_TIMER | TITLE_TIMER) => {
             if wp.0 == TITLE_TIMER {
@@ -2053,12 +2048,30 @@ fn dispatch(
         }
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_PAINT => unsafe {
+            if let Ok(mut state) = state.try_borrow_mut()
+                && let Some(then) = state.chrome_tick
+            {
+                let now = Instant::now();
+                state.chrome_tick = Some(now);
+                let seconds = if animations_enabled() {
+                    now.duration_since(then).as_secs_f64().min(0.05)
+                } else {
+                    f64::INFINITY
+                };
+                state.advance_chrome(hwnd, seconds);
+            }
             let mut paint = PAINTSTRUCT::default();
             BeginPaint(hwnd, &mut paint);
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.paint(hwnd, Grid::read(hwnd), IsZoomed(hwnd).as_bool());
             }
             let _ = EndPaint(hwnd, &paint);
+            if state
+                .try_borrow()
+                .is_ok_and(|state| state.chrome_tick.is_some() || state.reveal.is_some())
+            {
+                invalidate(hwnd);
+            }
         },
         WM_DESTROY if state.try_borrow().is_ok_and(|state| state.owner.is_none()) => {
             if let Ok(mut state) = state.try_borrow_mut() {
