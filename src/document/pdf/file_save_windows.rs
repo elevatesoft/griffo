@@ -13,7 +13,7 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE},
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_READONLY, FILE_SHARE_DELETE,
             FILE_SHARE_READ, GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -71,9 +71,14 @@ impl Source {
     }
 
     pub(super) fn check(&self) -> Result<(), SaveError> {
-        let same = resolve(&self.requested) == self.resolved
-            && Stamp::at(&self.resolved).is_ok_and(|stamp| stamp == self.stamp);
-        same.then_some(()).ok_or(SaveError::SourceChanged)
+        if resolve(&self.requested) != self.resolved {
+            return Err(SaveError::SourceChanged);
+        }
+        match Stamp::at(&self.resolved) {
+            Ok(stamp) if stamp == self.stamp => Ok(()),
+            Err(error) if in_use(&error) => Err(SaveError::Io(error)),
+            _ => Err(SaveError::SourceChanged),
+        }
     }
 
     pub(super) fn replace(&self, copy: &VerifiedCopy) -> Result<(), SaveError> {
@@ -152,20 +157,36 @@ fn exchange(target: &Path, staged: &Path, expected: Stamp) -> Result<(), SaveErr
         }
         return Err(SaveError::Io(error));
     }
-    if Stamp::at(&backup)
-        .is_ok_and(|found| (found.len, found.modified) != (expected.len, expected.modified))
-    {
+    settle(target, &backup, expected)
+}
+
+fn settle(target: &Path, backup: &Path, expected: Stamp) -> Result<(), SaveError> {
+    let Some(found) = retry(|| Stamp::at(backup)) else {
+        return Ok(());
+    };
+    if (found.len, found.modified) != (expected.len, expected.modified) {
         let discarded = TempFile(spare(target));
-        replace_file(target, &backup, &discarded.0).map_err(|_| set_aside(&backup))?;
+        replace_file(target, backup, &discarded.0).map_err(|_| set_aside(backup))?;
         return Err(SaveError::SourceChanged);
     }
+    retry(|| fs::remove_file(backup));
+    Ok(())
+}
+
+fn retry<T>(mut attempt: impl FnMut() -> io::Result<T>) -> Option<T> {
     for _ in 0..5 {
-        if fs::remove_file(&backup).is_ok() {
-            break;
+        if let Ok(value) = attempt() {
+            return Some(value);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(())
+    None
+}
+
+fn in_use(error: &io::Error) -> bool {
+    [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION]
+        .iter()
+        .any(|code| error.raw_os_error() == Some(code.0 as i32))
 }
 
 fn set_aside(backup: &Path) -> SaveError {
@@ -444,7 +465,10 @@ mod tests {
                 .share_mode(share)
                 .open(&path)
                 .unwrap();
-            assert!(document.save_in_place(&[0]).is_err());
+            assert!(matches!(
+                document.save_in_place(&[0]),
+                Err(SaveError::Io(error)) if in_use(&error)
+            ));
             drop(other);
             assert_eq!(fs::read(&path).unwrap(), bytes);
             assert_eq!(folder.names(), ["made up.pdf"]);
@@ -491,6 +515,28 @@ mod tests {
         ));
         drop(staged);
         assert_eq!(fs::read(&path).unwrap(), b"written by another program");
+        assert_eq!(folder.names(), ["made up.pdf"]);
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_read_is_kept() {
+        let folder = Folder::new("backup");
+        let (path, bytes) = folder.pdf();
+        let stamp = Stamp::at(&path).unwrap();
+        let backup = spare(&path);
+        fs::rename(&path, &backup).unwrap();
+        fs::write(&path, b"new").unwrap();
+        let blocked = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_DELETE.0)
+            .open(&backup)
+            .unwrap();
+        settle(&path, &backup, stamp).unwrap();
+        drop(blocked);
+        assert_eq!(fs::read(&backup).unwrap(), bytes);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        settle(&path, &backup, stamp).unwrap();
         assert_eq!(folder.names(), ["made up.pdf"]);
     }
 
