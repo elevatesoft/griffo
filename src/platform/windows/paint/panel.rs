@@ -1,7 +1,13 @@
 use std::io::Cursor;
 
 use super::*;
-use crate::platform::windows::settings::{Control, Page, Panel, choice_words};
+use crate::{
+    colors::{Choice, by_theme},
+    platform::windows::settings::{
+        ColorRow, Control, FONT_ROW, FONT_TOP, HUES, Page, Panel, SYSTEM_FONT, choice_words,
+        field_point,
+    },
+};
 
 impl SheetPaint<'_> {
     pub(super) unsafe fn draw_panel(&self, scene: &Scene<'_>, panel: &Panel, theme: Theme) {
@@ -29,42 +35,7 @@ impl SheetPaint<'_> {
                 );
             }
             match panel.page {
-                Page::Settings => {
-                    for (name, y) in [
-                        ("Appearance", 58.0),
-                        ("Reduce motion", 98.0),
-                        ("Page margins", 138.0),
-                        ("Accent color", 178.0),
-                        ("Select color", 218.0),
-                        ("Interface font", 258.0),
-                    ] {
-                        self.word(name, 24.0, y, if y < 120.0 { ink } else { sub });
-                    }
-                    for word in choice_words(panel, |label, selected| {
-                        word_layout(self.text, self.body, label, 464.0, selected)
-                            .map_or(0.0, |(_, width)| width)
-                    }) {
-                        let color = if word.selected || panel.hover == Some(word.control) {
-                            ink
-                        } else {
-                            sub
-                        };
-                        self.write(word.label, word.x, word.y, color, word.selected);
-                        if panel.focus == Some(word.control) {
-                            self.focus(
-                                rect(
-                                    word.x - 4.0,
-                                    word.y - 2.0,
-                                    word.x + word.width + 4.0,
-                                    word.y + 22.0,
-                                ),
-                                ink,
-                            );
-                        }
-                    }
-                    self.word("Original", 152.0, 138.0, sub);
-                    self.word("System font", 152.0, 258.0, sub);
-                }
+                Page::Settings => self.draw_settings(panel, theme),
                 Page::About => {
                     if let Ok(icon) = about_icon(self.device, theme, self.grid.dpi) {
                         let size = icon.GetSize();
@@ -104,7 +75,7 @@ impl SheetPaint<'_> {
                         let color = if panel.pressed == Some(action) {
                             sub
                         } else {
-                            ink
+                            panel.values.colors.marks(theme).accent
                         };
                         let width = self.write(text, 152.0, top, color, false);
                         let weight = self.grid.stroke(if panel.hover == Some(action) {
@@ -151,7 +122,7 @@ impl SheetPaint<'_> {
                             && row.index == index
                         {
                             if let Some((start, end)) = row.selection {
-                                for mark in super::super::text_hit::rects(
+                                for mark in text_hit::rects(
                                     &row.layout,
                                     start.min(end)..start.max(end),
                                     24.0,
@@ -164,7 +135,7 @@ impl SheetPaint<'_> {
                                             mark.left + mark.width,
                                             mark.top + mark.height,
                                         ),
-                                        gray(theme, 0xD4, 0x4F),
+                                        panel.values.colors.marks(theme).select,
                                     );
                                 }
                             }
@@ -177,29 +148,269 @@ impl SheetPaint<'_> {
                             );
                         }
                     }
-                    let view = self.bounds.bottom - 48.0;
                     let max = panel.max_scroll(self.bounds.bottom);
-                    if max > 0.0 && view > 0.0 {
-                        let height = (if panel.expanded.is_some() {
-                            104.0_f32
+                    self.scroll_thumb(
+                        40.0,
+                        self.bounds.bottom - 8.0,
+                        if panel.expanded.is_some() {
+                            104.0
                         } else {
                             112.0
-                        })
-                        .min(view);
-                        let top = 40.0 + (view - height) * panel.scroll / max;
-                        self.set(gray(theme, 0x8A, 0x8C));
+                        },
+                        panel.scroll,
+                        max,
+                        theme,
+                    );
+                    self.device.PopAxisAlignedClip();
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_settings(&self, panel: &Panel, theme: Theme) {
+        let ink = ink(theme);
+        let sub = gray(theme, 0x6B, 0x9A);
+        let line = gray(theme, 0xC8, 0x3D);
+        let marks = panel.values.colors.marks(theme);
+        unsafe {
+            for (label, y) in [
+                ("Appearance", 58.0),
+                ("Reduce motion", 98.0),
+                ("Page margins", 138.0),
+                ("Accent color", panel.color_top(ColorRow::Accent)),
+                ("Select color", panel.color_top(ColorRow::Select)),
+                ("Interface font", panel.font_top()),
+            ] {
+                self.word(label, 24.0, y, ink);
+            }
+            for word in choice_words(panel, |label, selected| {
+                word_layout(self.text, self.body, label, 464.0, selected)
+                    .map_or(0.0, |(_, width)| width)
+            }) {
+                let rgb = if word.selected || panel.hover == Some(word.control) {
+                    ink
+                } else {
+                    sub
+                };
+                self.write(word.label, word.left, word.top, rgb, word.selected);
+                if panel.focus == Some(word.control) {
+                    self.focus(
+                        rect(
+                            word.left - 4.0,
+                            word.top - 2.0,
+                            word.right + 4.0,
+                            word.top + 22.0,
+                        ),
+                        marks.accent,
+                    );
+                }
+            }
+            for row in [ColorRow::Accent, ColorRow::Select] {
+                let top = panel.color_top(row);
+                let pick = row.pick(&panel.values.colors);
+                let palette = row.presets();
+                for (index, &pair) in palette.iter().enumerate() {
+                    let center = 160.0 + 32.0 * index as f32;
+                    let control = Control::Color(row, Choice::Preset(index));
+                    self.set(by_theme(pair, theme));
+                    self.device
+                        .FillEllipse(&ellipse(center, top + 10.0, 8.0), self.brush);
+                    if pick.choice == Choice::Preset(index) || panel.focus == Some(control) {
+                        self.ring(center, top + 10.0, 11.0, ink, 2.0);
+                    }
+                }
+                if let Some(custom) = pick.custom {
+                    self.set(custom);
+                    self.device
+                        .FillEllipse(&ellipse(364.0, top + 10.0, 8.0), self.brush);
+                } else {
+                    self.ring(364.0, top + 10.0, 7.5, sub, 1.0);
+                }
+                if pick.choice == Choice::Custom
+                    || panel.focus == Some(Control::Color(row, Choice::Custom))
+                {
+                    self.ring(364.0, top + 10.0, 11.0, ink, 2.0);
+                }
+                let edit = panel.hex_input.as_ref().filter(|(kind, _)| *kind == row);
+                let value = edit.map_or_else(
+                    || pick.typed(palette, theme).to_string(),
+                    |(_, text)| text.clone(),
+                );
+                self.word(&value, 392.0, top, ink);
+                let focused = edit.is_some() || panel.focus == Some(Control::Hex(row));
+                self.fill(
+                    rect(
+                        392.0,
+                        top + 21.0,
+                        468.0,
+                        top + if focused { 23.0 } else { 22.0 },
+                    ),
+                    if focused { marks.accent } else { line },
+                );
+                if panel.picker == Some(row) {
+                    self.color_field(
+                        top + 34.0,
+                        pick.custom.unwrap_or_else(|| pick.typed(palette, theme)),
+                    );
+                }
+            }
+            let top = panel.font_top();
+            let family = if panel.values.font.is_empty() {
+                SYSTEM_FONT
+            } else {
+                &panel.values.font
+            };
+            let query = panel
+                .font_menu
+                .as_ref()
+                .map(|menu| menu.query.as_str())
+                .filter(|query| !query.is_empty())
+                .unwrap_or(family);
+            self.word(query, 152.0, top, ink);
+            let expanded = panel.font_menu.is_some();
+            self.fill(
+                rect(
+                    152.0,
+                    top + 21.0,
+                    468.0,
+                    top + if expanded { 23.0 } else { 22.0 },
+                ),
+                if expanded || panel.focus == Some(Control::FontField) {
+                    marks.accent
+                } else {
+                    line
+                },
+            );
+            if let Some(menu) = &panel.font_menu {
+                self.device.PushAxisAlignedClip(
+                    &rect(144.0, FONT_TOP, 476.0, 512.0),
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+                for (index, name) in menu
+                    .visible
+                    .iter()
+                    .enumerate()
+                    .skip((menu.scroll / FONT_ROW) as usize)
+                {
+                    let top = FONT_TOP + index as f32 * FONT_ROW - menu.scroll;
+                    if top >= 512.0 {
+                        break;
+                    }
+                    let selected =
+                        index == menu.active || panel.hover == Some(Control::FontItem(index));
+                    if selected {
+                        self.set(marks.select);
                         self.device.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: rect(482.0, top, 488.0, top + height),
-                                radiusX: 3.0,
-                                radiusY: 3.0,
+                                rect: rect(144.0, top, 476.0, top + FONT_ROW),
+                                radiusX: 4.0,
+                                radiusY: 4.0,
                             },
                             self.brush,
                         );
                     }
-                    self.device.PopAxisAlignedClip();
+                    let preview = if name == SYSTEM_FONT {
+                        Ok(self.body.clone())
+                    } else {
+                        font_format(self.text, 14.0, name)
+                    };
+                    if let Ok(preview) = preview {
+                        self.text(
+                            name,
+                            &preview,
+                            rect(152.0, top + 4.0, 468.0, top + 24.0),
+                            if selected { marks.select_ink } else { ink },
+                        );
+                    }
                 }
+                self.device.PopAxisAlignedClip();
+                self.scroll_thumb(318.0, 512.0, 32.0, menu.scroll, menu.limit(), theme);
             }
+        }
+    }
+
+    unsafe fn color_field(&self, y: f32, rgb: Rgb) {
+        unsafe {
+            let fill = |stops: &[D2D1_GRADIENT_STOP], start, end| {
+                if let Ok(stops) = self.device.CreateGradientStopCollection(
+                    stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) && let Ok(brush) = self.device.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: start,
+                        endPoint: end,
+                    },
+                    None,
+                    &stops,
+                ) {
+                    self.device
+                        .FillRectangle(&rect(152.0, y, 468.0, y + 80.0), &brush);
+                }
+            };
+            let hue = std::array::from_fn::<_, 7, _>(|i| D2D1_GRADIENT_STOP {
+                position: i as f32 / 6.0,
+                color: color(HUES[i]),
+            });
+            fill(&hue, point(152.0, y), point(468.0, y));
+            let shade = [
+                (0.0, 1.0, 1.0),
+                (0.5, 1.0, 0.0),
+                (0.5, 0.0, 0.0),
+                (1.0, 0.0, 1.0),
+            ]
+            .map(|(position, level, a)| D2D1_GRADIENT_STOP {
+                position,
+                color: D2D1_COLOR_F {
+                    r: level,
+                    g: level,
+                    b: level,
+                    a,
+                },
+            });
+            fill(&shade, point(152.0, y), point(152.0, y + 80.0));
+            let (x, dy) = field_point(rgb);
+            let (x, y) = (152.0 + 316.0 * x, y + 80.0 * dy);
+            self.ring(x, y, 7.5, Rgb(0, 0, 0), 1.0);
+            self.ring(x, y, 6.0, Rgb(255, 255, 255), 2.0);
+        }
+    }
+
+    unsafe fn ring(&self, x: f32, y: f32, radius: f32, rgb: Rgb, stroke: f32) {
+        unsafe {
+            self.set(rgb);
+            self.device.DrawEllipse(
+                &ellipse(x, y, radius),
+                self.brush,
+                self.grid.stroke(stroke),
+                None::<&ID2D1StrokeStyle>,
+            );
+        }
+    }
+
+    unsafe fn scroll_thumb(
+        &self,
+        top: f32,
+        bottom: f32,
+        length: f32,
+        scroll: f32,
+        max: f32,
+        theme: Theme,
+    ) {
+        if max <= 0.0 || bottom - top < length {
+            return;
+        }
+        let y = top + (bottom - top - length) * scroll / max;
+        unsafe {
+            self.set(gray(theme, 0x8A, 0x8C));
+            self.device.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(482.0, y, 488.0, y + length),
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                },
+                self.brush,
+            );
         }
     }
 
@@ -219,7 +430,7 @@ impl SheetPaint<'_> {
         }
     }
 
-    unsafe fn write(&self, text: &str, x: f32, y: f32, rgb: Rgb, bold: bool) -> f32 {
+    pub(super) unsafe fn write(&self, text: &str, x: f32, y: f32, rgb: Rgb, bold: bool) -> f32 {
         unsafe {
             let Ok((layout, width)) = word_layout(
                 self.text,

@@ -12,19 +12,22 @@ use windows::{
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         UI::WindowsAndMessaging::{HTCLOSE, HTMAXBUTTON, HTMINBUTTON},
     },
-    core::{Interface, Result, w},
+    core::{Interface, PCWSTR, Result, w},
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{
-    colors::{Rgb, ink, paper},
-    document::{Raster, Theme},
+    colors::{Marks, Prefs, Rgb, ink, paper},
+    document::{PageRect, Raster, Theme},
+    reader::{selection::line_rects, worker::RenderKey},
 };
 
 use super::{
-    Grid, Sheet,
+    Grid, Sheet, find,
     flow::{self, FlowLayout},
     opposite,
+    sidebar::{Sidebar, Tab},
+    text_hit,
 };
 
 pub(super) struct Scene<'a> {
@@ -38,6 +41,10 @@ pub(super) struct Scene<'a> {
     pub open_hover: bool,
     pub maximized: bool,
     pub scroll: f32,
+    pub sidebar: &'a Sidebar,
+    pub find: Option<&'a find::Bar>,
+    pub selection: Option<&'a super::selection::Selection>,
+    pub colors: Prefs,
 }
 
 pub(super) struct Painter {
@@ -55,7 +62,8 @@ struct Target {
     hwnd: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     layer: ID2D1Layer,
-    pdf: Option<[ID2D1Bitmap; 2]>,
+    pdf: Vec<(RenderKey, ID2D1Bitmap)>,
+    thumbs: Vec<(RenderKey, ID2D1Bitmap)>,
     size: D2D_SIZE_U,
 }
 
@@ -90,12 +98,81 @@ impl Painter {
     pub fn reset_document(&mut self) {
         self.flow = None;
         if let Some(target) = self.target.as_mut() {
-            target.pdf = None;
+            target.pdf.clear();
+            target.thumbs.clear();
         }
     }
 
     pub fn reset_target(&mut self) {
         self.target = None;
+    }
+
+    pub fn choice_words(&self, panel: &super::settings::Panel) -> Vec<super::settings::ChoiceWord> {
+        super::settings::choice_words(panel, |label, selected| {
+            word_layout(&self.text, &self.body, label, 464.0, selected)
+                .map_or(0.0, |(_, width)| width)
+        })
+    }
+
+    pub fn set_ui_font(&mut self, family: &str) {
+        let (label, body) = unsafe {
+            (
+                font_format(&self.text, 12.0, family),
+                font_format(&self.text, 14.0, family),
+            )
+        };
+        if let (Ok(label), Ok(body)) = (label, body) {
+            self.label = label;
+            self.body = body;
+        }
+    }
+
+    pub fn font_names(&self) -> Vec<String> {
+        unsafe {
+            let mut collection = None;
+            if self
+                .text
+                .GetSystemFontCollection(&mut collection, false)
+                .is_err()
+            {
+                return Vec::new();
+            }
+            let Some(collection) = collection else {
+                return Vec::new();
+            };
+            let mut names = (0..collection.GetFontFamilyCount())
+                .filter_map(|index| {
+                    let family = collection.GetFontFamily(index).ok()?;
+                    let font = family
+                        .GetFirstMatchingFont(
+                            DWRITE_FONT_WEIGHT_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            DWRITE_FONT_STYLE_NORMAL,
+                        )
+                        .ok()?;
+                    if !crate::fonts::needed().all(|ch| {
+                        font.HasCharacter(ch as u32)
+                            .is_ok_and(|result| result.as_bool())
+                    }) {
+                        return None;
+                    }
+                    let names = family.GetFamilyNames().ok()?;
+                    let mut preferred = 0;
+                    let mut exists = windows::core::BOOL(0);
+                    let _ = names.FindLocaleName(w!("en-us"), &mut preferred, &mut exists);
+                    if !exists.as_bool() {
+                        preferred = 0;
+                    }
+                    let len = names.GetStringLength(preferred).ok()? as usize;
+                    let mut name = vec![0; len + 1];
+                    names.GetString(preferred, &mut name).ok()?;
+                    String::from_utf16(&name[..len]).ok()
+                })
+                .collect::<Vec<_>>();
+            names.sort_unstable_by_key(|name| name.to_lowercase());
+            names.dedup();
+            names
+        }
     }
 
     pub fn notice(&self, index: usize, content: &str) -> Result<super::settings::Expanded> {
@@ -133,14 +210,46 @@ impl Painter {
         }
     }
 
-    pub fn settings_choices(
-        &self,
-        panel: &super::settings::Panel,
-    ) -> Vec<super::settings::SettingWord> {
-        super::settings::choice_words(panel, |label, selected| {
-            word_layout(&self.text, &self.body, label, 464.0, selected)
-                .map_or(0.0, |(_, width)| width)
-        })
+    pub fn prepare_flow(&mut self, sheet: &Sheet, grid: Grid) -> Result<()> {
+        let width = grid.dip(grid.width);
+        let flow_width = (width - 2.0 * flow_margin(grid)).max(1.0);
+        if let Sheet::Flow(doc, _) = sheet
+            && self
+                .flow
+                .as_ref()
+                .is_none_or(|(width, _)| *width != flow_width)
+        {
+            self.flow = Some((flow_width, flow::layout(&self.text, doc, flow_width)?));
+        }
+        Ok(())
+    }
+
+    pub fn flow(&self) -> Option<&FlowLayout> {
+        self.flow.as_ref().map(|(_, flow)| flow)
+    }
+
+    pub fn find_caret(&self, bar: &find::Bar, grid: Grid, x: f32) -> usize {
+        let width = find::Bar::field_right(grid.dip(grid.width)) - find::LEFT;
+        let Ok((layout, offset, _)) = find_layout(&self.text, &self.body, bar, width) else {
+            return bar.query.len();
+        };
+        let mut metric = DWRITE_HIT_TEST_METRICS::default();
+        let mut trailing = windows::core::BOOL(0);
+        let mut inside = windows::core::BOOL(0);
+        unsafe {
+            let _ = layout.HitTestPoint(
+                x - find::LEFT + offset,
+                10.0,
+                &mut trailing,
+                &mut inside,
+                &mut metric,
+            );
+        }
+        (metric.textPosition + if trailing.as_bool() { metric.length } else { 0 }) as usize
+    }
+
+    pub fn prepare_outline(&self, sidebar: &mut Sidebar, grid: Grid, current: usize, pdf: bool) {
+        let _ = sidebar.prepare_outline(&self.text, &self.body, grid, current, pdf);
     }
 
     pub fn paint(
@@ -151,16 +260,6 @@ impl Painter {
         theme: Theme,
         phase: f32,
     ) -> Result<f32> {
-        let width = grid.dip(grid.width);
-        let flow_width = (width - 2.0 * flow_margin(grid)).max(1.0);
-        if let Sheet::Flow(doc, _) = scene.sheet
-            && self
-                .flow
-                .as_ref()
-                .is_none_or(|(width, _)| *width != flow_width)
-        {
-            self.flow = Some((flow_width, flow::layout(&self.text, doc, flow_width)?));
-        }
         unsafe {
             let size = D2D_SIZE_U {
                 width: grid.width as u32,
@@ -175,15 +274,20 @@ impl Painter {
                 target.size = size;
             }
             target.hwnd.SetDpi(grid.dpi as f32, grid.dpi as f32);
-            if target.pdf.is_none() {
-                target.pdf = bitmaps(&target.hwnd, scene.sheet)?;
-            }
+            bitmaps(
+                &target.hwnd,
+                &scene,
+                grid,
+                &mut target.pdf,
+                &mut target.thumbs,
+            )?;
             let target = self.target.as_ref().unwrap();
             let surface = Surface {
                 device: &target.hwnd,
                 brush: &target.brush,
                 layer: &target.layer,
-                pdf: target.pdf.as_ref(),
+                pdf: &target.pdf,
+                thumbs: &target.thumbs,
             };
             self.render(surface, grid, scene, theme, phase)
         }
@@ -221,13 +325,16 @@ impl Painter {
             )?;
             let brush = device.CreateSolidColorBrush(&color(paper(theme)), None)?;
             let layer = device.CreateLayer(None)?;
-            let pdf = bitmaps(&device, scene.sheet)?;
+            let mut pdf = Vec::new();
+            let mut thumbs = Vec::new();
+            bitmaps(&device, &scene, grid, &mut pdf, &mut thumbs)?;
             self.render(
                 Surface {
                     device: &device,
                     brush: &brush,
                     layer: &layer,
-                    pdf: pdf.as_ref(),
+                    pdf: &pdf,
+                    thumbs: &thumbs,
                 },
                 grid,
                 scene,
@@ -249,7 +356,7 @@ impl Painter {
         let bounds = rect(0.0, 0.0, grid.dip(grid.width), grid.dip(grid.height));
         let flow = self.flow.as_ref().map(|(_, flow)| flow);
         let content_height = match scene.sheet {
-            Sheet::Pdf(page) => grid.snap(bounds.right * page.ratio),
+            Sheet::Pdf(pdf) => grid.snap(pdf.layout.height as f32),
             Sheet::Flow(..) => flow.map_or(0.0, |flow| flow.height + 128.0),
             _ => 0.0,
         };
@@ -259,6 +366,7 @@ impl Painter {
             device: surface.device,
             brush: surface.brush,
             pdf: surface.pdf,
+            thumbs: surface.thumbs,
             text: &self.text,
             label: &self.label,
             body: &self.body,
@@ -267,7 +375,7 @@ impl Painter {
             grid,
             bounds,
             flow,
-            flow_margin: flow_margin(grid),
+            flow_margin: flow_margin(scene.sidebar.body_grid(grid)),
             max_scroll,
         };
         paper.frame(&self.factory, surface.layer, &scene, theme, phase)?;
@@ -296,25 +404,72 @@ impl Target {
                 brush: hwnd.CreateSolidColorBrush(&color(Rgb(0, 0, 0)), None)?,
                 layer: hwnd.CreateLayer(None)?,
                 hwnd,
-                pdf: None,
+                pdf: Vec::new(),
+                thumbs: Vec::new(),
                 size,
             })
         }
     }
 }
 
-fn flow_margin(grid: Grid) -> f32 {
+fn find_layout(
+    factory: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+    bar: &find::Bar,
+    width: f32,
+) -> Result<(IDWriteTextLayout, f32, f32)> {
+    unsafe {
+        let layout = factory.CreateTextLayout(&bar.query, format, width.max(1.0), 20.0)?;
+        layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let mut x = 0.0;
+        let mut y = 0.0;
+        let _ = layout.HitTestTextPosition(
+            bar.caret as u32,
+            false,
+            &mut x,
+            &mut y,
+            &mut DWRITE_HIT_TEST_METRICS::default(),
+        );
+        Ok((layout, (x + 3.0 - width).max(0.0), x))
+    }
+}
+
+pub(super) fn flow_margin(grid: Grid) -> f32 {
     grid.snap(((grid.dip(grid.width) - 576.0) * 0.5).clamp(24.0, 92.0))
 }
 
-fn bitmaps(device: &ID2D1RenderTarget, sheet: &Sheet) -> Result<Option<[ID2D1Bitmap; 2]>> {
-    match sheet {
-        Sheet::Pdf(page) => Ok(Some([
-            upload(device, &page.light)?,
-            upload(device, &page.dark)?,
-        ])),
-        _ => Ok(None),
+fn bitmaps(
+    device: &ID2D1RenderTarget,
+    scene: &Scene<'_>,
+    grid: Grid,
+    bitmaps: &mut Vec<(RenderKey, ID2D1Bitmap)>,
+    thumbs: &mut Vec<(RenderKey, ID2D1Bitmap)>,
+) -> Result<()> {
+    let Sheet::Pdf(pdf) = scene.sheet else {
+        bitmaps.clear();
+        thumbs.clear();
+        return Ok(());
+    };
+    let sources = pdf.sources(scene.sidebar.body_grid(grid), scene.scroll);
+    sync_bitmaps(device, sources, bitmaps)?;
+    let sources = scene
+        .sidebar
+        .thumbnails(grid, pdf.layout.len(), |slot| pdf.layout.page(slot));
+    sync_bitmaps(device, sources, thumbs)
+}
+
+fn sync_bitmaps(
+    device: &ID2D1RenderTarget,
+    sources: Vec<(RenderKey, &Raster)>,
+    bitmaps: &mut Vec<(RenderKey, ID2D1Bitmap)>,
+) -> Result<()> {
+    bitmaps.retain(|(key, _)| sources.iter().any(|(wanted, _)| key == wanted));
+    for (key, raster) in sources {
+        if !bitmaps.iter().any(|(existing, _)| *existing == key) {
+            bitmaps.push((key, upload(device, raster)?));
+        }
     }
+    Ok(())
 }
 
 fn upload(device: &ID2D1RenderTarget, raster: &Raster) -> Result<ID2D1Bitmap> {
@@ -322,14 +477,23 @@ fn upload(device: &ID2D1RenderTarget, raster: &Raster) -> Result<ID2D1Bitmap> {
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
+    upload_bgra(device, raster.width, raster.height, &bgra)
+}
+
+fn upload_bgra(
+    device: &ID2D1RenderTarget,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+) -> Result<ID2D1Bitmap> {
     unsafe {
         device.CreateBitmap(
             D2D_SIZE_U {
-                width: raster.width as u32,
-                height: raster.height as u32,
+                width: width as u32,
+                height: height as u32,
             },
-            Some(bgra.as_ptr().cast()),
-            raster.width as u32 * 4,
+            Some(pixels.as_ptr().cast()),
+            width as u32 * 4,
             &D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -346,13 +510,15 @@ struct Surface<'a> {
     device: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
     layer: &'a ID2D1Layer,
-    pdf: Option<&'a [ID2D1Bitmap; 2]>,
+    pdf: &'a [(RenderKey, ID2D1Bitmap)],
+    thumbs: &'a [(RenderKey, ID2D1Bitmap)],
 }
 
 struct SheetPaint<'a> {
     device: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
-    pdf: Option<&'a [ID2D1Bitmap; 2]>,
+    pdf: &'a [(RenderKey, ID2D1Bitmap)],
+    thumbs: &'a [(RenderKey, ID2D1Bitmap)],
     text: &'a IDWriteFactory,
     label: &'a IDWriteTextFormat,
     body: &'a IDWriteTextFormat,
@@ -425,6 +591,8 @@ impl SheetPaint<'_> {
                 gray(theme, 0x9A, 0x6E)
             };
             let strip = self.grid.snap(32.0);
+            let body_left = self.grid.snap(scene.sidebar.width(self.grid));
+            let marks = scene.colors.marks(theme);
             match scene.sheet {
                 Sheet::Empty => {
                     let label = "Open a document";
@@ -470,38 +638,152 @@ impl SheetPaint<'_> {
                         );
                     }
                 }
-                Sheet::Pdf(page) => {
-                    if let Some(bitmaps) = self.pdf {
-                        let top = strip - self.grid.snap(scene.scroll);
-                        let height = self.grid.snap(self.bounds.right * page.ratio);
-                        self.clip_paper(strip);
-                        self.device.DrawBitmap(
-                            &bitmaps[usize::from(theme == Theme::Dark)],
-                            Some(&rect(0.0, top, self.bounds.right, top + height)),
-                            1.0,
-                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                            None,
-                        );
-                        self.device.PopAxisAlignedClip();
+                Sheet::Pdf(pdf) => {
+                    self.clip_paper(strip);
+                    let offset = strip - scene.scroll;
+                    for slot in pdf.visible(scene.sidebar.body_grid(self.grid), scene.scroll) {
+                        let frame = pdf.layout.frame(slot);
+                        let top = self.grid.snap(offset + frame.y as f32);
+                        let bottom = self.grid.snap(offset + (frame.y + frame.height) as f32);
+                        let page = pdf.layout.page(slot).index;
+                        let image = pdf.layout.image_frame(slot, true);
+                        let scale = (image.width / pdf.layout.page(slot).width) as f32;
+                        if let Some((key, bitmap)) = self
+                            .pdf
+                            .iter()
+                            .find(|(key, _)| key.page == page && key.theme == theme)
+                        {
+                            let page_clip = rect(body_left, top, self.bounds.right, bottom);
+                            let destination = rect(
+                                self.grid.snap(body_left + image.x as f32),
+                                self.grid.snap(offset + image.y as f32),
+                                self.grid.snap(body_left + (image.x + image.width) as f32),
+                                self.grid.snap(offset + (image.y + image.height) as f32),
+                            );
+                            self.device
+                                .PushAxisAlignedClip(&page_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                            self.device.DrawBitmap(
+                                bitmap,
+                                Some(&destination),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                            if (scene.find.is_some() || scene.selection.is_some())
+                                && let Some(raster) = pdf.raster(*key)
+                            {
+                                let recolor = |mark: PageRect, active| {
+                                    let left = destination.left + mark.x as f32 * scale;
+                                    let y = destination.top + mark.y as f32 * scale;
+                                    self.recolor_pdf(
+                                        raster,
+                                        destination,
+                                        page_clip,
+                                        rect(
+                                            left - 1.0,
+                                            y - 1.0,
+                                            left + mark.width as f32 * scale + 1.0,
+                                            y + mark.height as f32 * scale + 1.0,
+                                        ),
+                                        theme,
+                                        marks,
+                                        active,
+                                    );
+                                };
+                                if let Some(selection) = scene.selection {
+                                    for mark in selection.pdf_rects(page) {
+                                        recolor(mark, false);
+                                    }
+                                }
+                                if let Some(find) = scene.find.and_then(|bar| bar.pdf.as_ref()) {
+                                    for (index, hit) in find.on_page(page).iter().enumerate() {
+                                        for mark in line_rects(hit.rects.iter().copied()) {
+                                            recolor(mark, find.current == Some((page, index)));
+                                        }
+                                    }
+                                }
+                            }
+                            self.device.PopAxisAlignedClip();
+                        }
+                        if slot + 1 < pdf.layout.len() {
+                            self.fill(
+                                rect(
+                                    body_left,
+                                    bottom,
+                                    self.bounds.right,
+                                    bottom + self.grid.stroke(1.0),
+                                ),
+                                gray(theme, 0xE6, 0x33),
+                            );
+                        }
                     }
+                    self.device.PopAxisAlignedClip();
                 }
                 Sheet::Flow(..) => {
                     if let Some(flow) = self.flow {
                         self.clip_paper(strip);
                         self.set(ink(theme));
                         let top = strip + 64.0 - self.grid.snap(scene.scroll);
-                        for paragraph in &flow.paragraphs {
+                        for (index, paragraph) in flow.paragraphs.iter().enumerate() {
                             let y = top + paragraph.y;
                             if y + paragraph.height >= strip && y < self.bounds.bottom {
+                                let x = self.grid.snap(body_left + self.flow_margin + paragraph.x);
+                                let y = self.grid.snap(y);
                                 self.device.DrawTextLayout(
-                                    point(
-                                        self.grid.snap(self.flow_margin + paragraph.x),
-                                        self.grid.snap(y),
-                                    ),
+                                    point(x, y),
                                     &paragraph.layout,
                                     self.brush,
                                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                                 );
+                                let recolor = |range, current| {
+                                    for mark in text_hit::rects(&paragraph.layout, range, x, y) {
+                                        let bounds = rect(
+                                            mark.left,
+                                            mark.top,
+                                            mark.left + mark.width,
+                                            mark.top + mark.height,
+                                        );
+                                        let back =
+                                            if current { marks.accent } else { marks.select };
+                                        let fore = if current {
+                                            paper(theme)
+                                        } else {
+                                            marks.select_ink
+                                        };
+                                        self.fill(bounds, back);
+                                        self.device.PushAxisAlignedClip(
+                                            &bounds,
+                                            D2D1_ANTIALIAS_MODE_ALIASED,
+                                        );
+                                        self.set(fore);
+                                        self.device.DrawTextLayout(
+                                            point(x, y),
+                                            &paragraph.layout,
+                                            self.brush,
+                                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                        );
+                                        self.device.PopAxisAlignedClip();
+                                    }
+                                    self.set(ink(theme));
+                                };
+                                if let Some(range) = scene.selection.and_then(|selection| {
+                                    selection.flow_range(index, paragraph.text.len())
+                                }) {
+                                    recolor(range, false);
+                                }
+                                if let Some(find) = scene.find.and_then(|bar| bar.flow.as_ref()) {
+                                    let first =
+                                        find.hits.partition_point(|hit| hit.paragraph < index);
+                                    for (hit_index, hit) in find
+                                        .hits
+                                        .iter()
+                                        .enumerate()
+                                        .skip(first)
+                                        .take_while(|(_, hit)| hit.paragraph == index)
+                                    {
+                                        recolor(hit.start..hit.end, hit_index == find.current);
+                                    }
+                                }
                             }
                         }
                         self.device.PopAxisAlignedClip();
@@ -513,14 +795,25 @@ impl SheetPaint<'_> {
                     rect(56.0, 88.0, self.bounds.right, 108.0),
                     ink(theme),
                 ),
+                Sheet::Loading => self.text(
+                    "Opening…",
+                    self.body,
+                    rect(56.0, 88.0, self.bounds.right, 108.0),
+                    secondary,
+                ),
                 Sheet::Panel(_) => unreachable!(),
+            }
+            if scene.sidebar.tab.is_some() {
+                self.draw_sidebar(scene, theme, body_left);
             }
             if scene.center == 56.0 {
                 self.sidebar_icon(icons, paper(theme));
             }
             self.theme_icon(scene.center, theme, icons);
             self.caption(scene, theme, false);
-            if scene.show_title {
+            if let Some(bar) = scene.find {
+                self.draw_find(bar, scene.active, theme, marks);
+            } else if scene.show_title {
                 let name = if scene.name.is_empty() {
                     "Griffo"
                 } else {
@@ -546,8 +839,16 @@ impl SheetPaint<'_> {
                         ink(theme),
                     );
                 }
-                if let Sheet::Pdf(page) = scene.sheet {
-                    self.status(&format!("1 of {}", page.count), position_right, secondary);
+                if let Sheet::Pdf(pdf) = scene.sheet {
+                    let page = pdf
+                        .layout
+                        .anchor(f64::from(scene.scroll))
+                        .map_or(1, |(slot, _)| slot + 1);
+                    self.status(
+                        &format!("{page} of {}", pdf.layout.len()),
+                        position_right,
+                        secondary,
+                    );
                 } else if matches!(scene.sheet, Sheet::Flow(..)) {
                     let percent = if self.max_scroll == 0.0 {
                         100.0
@@ -557,6 +858,278 @@ impl SheetPaint<'_> {
                     self.status(&format!("{percent:.0}%"), position_right, secondary);
                 }
             }
+        }
+    }
+
+    unsafe fn recolor_pdf(
+        &self,
+        raster: &Raster,
+        image: D2D_RECT_F,
+        clip: D2D_RECT_F,
+        mark: D2D_RECT_F,
+        theme: Theme,
+        colors: Marks,
+        current: bool,
+    ) {
+        let bounds = rect(
+            mark.left.max(clip.left),
+            mark.top.max(clip.top).max(32.0),
+            mark.right.min(clip.right),
+            mark.bottom.min(clip.bottom).min(self.bounds.bottom),
+        );
+        if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
+            return;
+        }
+        let sx = raster.width as f32 / (image.right - image.left).max(1.0);
+        let sy = raster.height as f32 / (image.bottom - image.top).max(1.0);
+        let edge = |at: f32, limit: usize| (at.round() as usize).min(limit);
+        let left = edge((bounds.left - image.left) * sx, raster.width);
+        let right = edge((bounds.right - image.left) * sx, raster.width);
+        let top = edge((bounds.top - image.top) * sy, raster.height);
+        let bottom = edge((bounds.bottom - image.top) * sy, raster.height);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let paper = paper(theme);
+        let back = if current {
+            colors.accent
+        } else {
+            colors.select
+        };
+        let fore = if current { paper } else { colors.select_ink };
+        let luminance = |r: u8, g: u8, b: u8| {
+            (54 * i32::from(r) + 183 * i32::from(g) + 19 * i32::from(b)) / 256
+        };
+        let blank = luminance(paper.0, paper.1, paper.2);
+        let ink = ink(theme);
+        let delta = luminance(ink.0, ink.1, ink.2) - blank;
+        let mut pixels = Vec::with_capacity((right - left) * (bottom - top) * 4);
+        for y in top..bottom {
+            let at = 4 * (y * raster.width + left);
+            for &[r, g, b, _] in raster.rgba[at..at + (right - left) * 4].as_chunks::<4>().0 {
+                let amount = ((luminance(r, g, b) - blank) * 256 / delta).clamp(0, 256);
+                let blend = |low, high| {
+                    (i32::from(low) + (i32::from(high) - i32::from(low)) * amount / 256) as u8
+                };
+                pixels.extend([
+                    blend(back.2, fore.2),
+                    blend(back.1, fore.1),
+                    blend(back.0, fore.0),
+                    255,
+                ]);
+            }
+        }
+        unsafe {
+            if let Ok(bitmap) = upload_bgra(self.device, right - left, bottom - top, &pixels) {
+                self.device.DrawBitmap(
+                    &bitmap,
+                    Some(&rect(
+                        image.left + left as f32 / sx,
+                        image.top + top as f32 / sy,
+                        image.left + right as f32 / sx,
+                        image.top + bottom as f32 / sy,
+                    )),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+                if current && colors.outline_current {
+                    self.set(ink);
+                    self.device.DrawRectangle(
+                        &bounds,
+                        self.brush,
+                        self.grid.stroke(2.0),
+                        None::<&ID2D1StrokeStyle>,
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_find(&self, bar: &find::Bar, active: bool, theme: Theme, marks: Marks) {
+        unsafe {
+            let left = self.grid.snap(find::LEFT);
+            let right = self.grid.snap(find::Bar::field_right(self.bounds.right));
+            let top = self.grid.snap(6.0);
+            let bottom = self.grid.snap(26.0);
+            let secondary = gray(theme, 0x6B, 0x9A);
+            self.device
+                .PushAxisAlignedClip(&rect(left, top, right, bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+            if let Ok((layout, offset, caret)) =
+                find_layout(self.text, self.body, bar, right - left)
+            {
+                if bar.focused && active {
+                    for mark in text_hit::rects(&layout, bar.selection(), left - offset, top) {
+                        self.fill(
+                            rect(
+                                mark.left,
+                                mark.top,
+                                mark.left + mark.width,
+                                mark.top + mark.height,
+                            ),
+                            marks.select,
+                        );
+                    }
+                }
+                if bar.query.is_empty() {
+                    self.text(
+                        "Find",
+                        self.body,
+                        rect(left + 2.0, top, right, bottom),
+                        secondary,
+                    );
+                } else {
+                    self.set(ink(theme));
+                    self.device.DrawTextLayout(
+                        point(left - offset, top),
+                        &layout,
+                        self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+                if bar.focused && active && bar.selection().is_empty() {
+                    let x = self.grid.snap(left - offset + caret) + self.grid.stroke(1.0);
+                    self.fill(
+                        rect(x, top + 1.0, x + self.grid.stroke(1.0), bottom - 1.0),
+                        ink(theme),
+                    );
+                }
+            }
+            self.device.PopAxisAlignedClip();
+            self.right_text(
+                &bar.status,
+                self.bounds.right - self.grid.snap(166.0),
+                secondary,
+                self.body,
+                6.0,
+                20.0,
+            );
+        }
+    }
+
+    unsafe fn draw_sidebar(&self, scene: &Scene<'_>, theme: Theme, width: f32) {
+        if width <= 0.0 {
+            return;
+        }
+        let sidebar = scene.sidebar;
+        let accent = scene.colors.marks(theme).accent;
+        let pdf = matches!(scene.sheet, Sheet::Pdf(_));
+        let ink = ink(theme);
+        let muted = gray(theme, 0x6B, 0x9A);
+        let divider = gray(theme, 0xD4, 0x3B);
+        unsafe {
+            let edge = self.grid.stroke(1.0);
+            self.fill(rect(width - edge, 0.0, width, self.bounds.bottom), divider);
+            self.device.PushAxisAlignedClip(
+                &rect(0.0, 32.0, width - edge, self.bounds.bottom),
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+            if pdf {
+                for (label, tab, x) in [
+                    ("Pages", Tab::Pages, 20.0),
+                    ("Contents", Tab::Contents, 74.0),
+                ] {
+                    if tab == Tab::Pages || sidebar.has_outline() {
+                        self.write(
+                            label,
+                            x,
+                            40.0,
+                            if sidebar.tab == Some(tab) { ink } else { muted },
+                            sidebar.tab == Some(tab),
+                        );
+                    }
+                }
+            }
+            match (sidebar.tab, scene.sheet) {
+                (Some(Tab::Pages), Sheet::Pdf(pdf)) => {
+                    self.device.PushAxisAlignedClip(
+                        &rect(0.0, 64.0, width - edge, self.bounds.bottom),
+                        D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                    for slot in sidebar.visible(self.grid, pdf.layout.len()) {
+                        let page = pdf.layout.page(slot);
+                        let (l, t, r, b) = sidebar.thumb_bounds(self.grid, slot, page);
+                        if let Some((_, bitmap)) = self
+                            .thumbs
+                            .iter()
+                            .find(|(key, _)| key.page == page.index && key.theme == theme)
+                        {
+                            self.device.DrawBitmap(
+                                bitmap,
+                                Some(&rect(l, t, r, b)),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        }
+                        let selected = sidebar.pages.selected.contains(&slot);
+                        let active = sidebar.pages.current == slot || selected;
+                        let hovered = sidebar.hover == Some(super::sidebar::Hit::Page(slot));
+                        self.set(if active {
+                            accent
+                        } else if hovered {
+                            muted
+                        } else {
+                            divider
+                        });
+                        let stroke = self.grid.stroke(if active { 2.0 } else { 1.0 });
+                        let half = stroke * 0.5;
+                        self.device.DrawRectangle(
+                            &rect(l + half, t + half, r - half, b - half),
+                            self.brush,
+                            stroke,
+                            None,
+                        );
+                        let number = (slot + 1).to_string();
+                        let count_width = word_layout(self.text, self.body, &number, 200.0, active)
+                            .map_or(0.0, |(_, width)| width);
+                        self.write(
+                            &number,
+                            (width - count_width) * 0.5,
+                            b + 5.0,
+                            if active { ink } else { muted },
+                            active,
+                        );
+                    }
+                    self.device.PopAxisAlignedClip();
+                }
+                (Some(Tab::Contents), _) => {
+                    let top = Sidebar::contents_top(pdf);
+                    self.device.PushAxisAlignedClip(
+                        &rect(0.0, top, width - edge, self.bounds.bottom),
+                        D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                    let start = sidebar
+                        .rows
+                        .partition_point(|row| row.y + row.height <= sidebar.outline_scroll);
+                    for (index, row) in sidebar.rows.iter().enumerate().skip(start) {
+                        let y = top + row.y - sidebar.outline_scroll + row.padding;
+                        if y >= self.bounds.bottom {
+                            break;
+                        }
+                        let color = if row.active
+                            || sidebar.hover == Some(super::sidebar::Hit::Outline(index))
+                        {
+                            ink
+                        } else {
+                            muted
+                        };
+                        if let Some(number) = &row.number {
+                            self.write(number, row.x, y, color, row.active);
+                        }
+                        self.set(color);
+                        self.device.DrawTextLayout(
+                            point(row.label_x, y),
+                            &row.title,
+                            self.brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                    }
+                    self.device.PopAxisAlignedClip();
+                }
+                _ => {}
+            }
+            self.device.PopAxisAlignedClip();
         }
     }
 
@@ -732,17 +1305,29 @@ impl SheetPaint<'_> {
     }
 
     unsafe fn status(&self, text: &str, right: f32, rgb: Rgb) {
+        unsafe { self.right_text(text, right, rgb, self.label, 8.0, 16.0) }
+    }
+
+    unsafe fn right_text(
+        &self,
+        text: &str,
+        right: f32,
+        rgb: Rgb,
+        format: &IDWriteTextFormat,
+        top: f32,
+        height: f32,
+    ) {
         unsafe {
             if let Ok(layout) = self.text.CreateTextLayout(
                 &text.encode_utf16().collect::<Vec<_>>(),
-                self.label,
+                format,
                 120.0,
-                16.0,
+                height,
             ) {
                 let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                 self.set(rgb);
                 self.device.DrawTextLayout(
-                    point(right - 120.0, self.grid.snap(8.0)),
+                    point(right - 120.0, self.grid.snap(top)),
                     &layout,
                     self.brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -824,35 +1409,23 @@ pub(super) fn system_dark() -> bool {
     light == 0
 }
 
-fn word_layout(
-    factory: &IDWriteFactory,
-    format: &IDWriteTextFormat,
-    text: &str,
-    width: f32,
-    bold: bool,
-) -> Result<(IDWriteTextLayout, f32)> {
-    let text: Vec<u16> = text.encode_utf16().collect();
-    unsafe {
-        let layout = factory.CreateTextLayout(&text, format, width.max(1.0), 20.0)?;
-        if bold {
-            layout.SetFontWeight(
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_RANGE {
-                    startPosition: 0,
-                    length: text.len() as u32,
-                },
-            )?;
-        }
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        layout.GetMetrics(&mut metrics)?;
-        Ok((layout, metrics.width))
-    }
+unsafe fn text_format(factory: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
+    unsafe { font_format(factory, size, "") }
 }
 
-unsafe fn text_format(factory: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
+unsafe fn font_format(
+    factory: &IDWriteFactory,
+    size: f32,
+    family: &str,
+) -> Result<IDWriteTextFormat> {
+    let name = family.encode_utf16().chain([0]).collect::<Vec<_>>();
     unsafe {
         let format = factory.CreateTextFormat(
-            w!("Segoe UI Variable Text"),
+            if family.is_empty() {
+                w!("Segoe UI Variable Text")
+            } else {
+                PCWSTR(name.as_ptr())
+            },
             None::<&IDWriteFontCollection>,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL,
@@ -868,6 +1441,31 @@ unsafe fn text_format(factory: &IDWriteFactory, size: f32) -> Result<IDWriteText
 fn gray(theme: Theme, light: u8, dark: u8) -> Rgb {
     let v = if theme == Theme::Light { light } else { dark };
     Rgb(v, v, v)
+}
+
+fn word_layout(
+    factory: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+    text: &str,
+    width: f32,
+    bold: bool,
+) -> Result<(IDWriteTextLayout, f32)> {
+    let word: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let layout = factory.CreateTextLayout(&word, format, width.max(1.0), 20.0)?;
+        if bold {
+            layout.SetFontWeight(
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: word.len() as u32,
+                },
+            )?;
+        }
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics)?;
+        Ok((layout, metrics.width))
+    }
 }
 
 fn color(Rgb(r, g, b): Rgb) -> D2D1_COLOR_F {
@@ -914,10 +1512,28 @@ mod tests {
     #[test]
     #[ignore = "requires a Windows desktop slot, locked notices, and synthetic fixtures"]
     fn windows_client_capture() {
+        use super::super::SideHit;
         use super::super::settings::{Control, Page, Panel};
         use super::super::{State, create_window, resize_window};
-        use std::{cell::RefCell, path::PathBuf};
+        use std::{cell::RefCell, io::Write, path::PathBuf};
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        fn wait_for_reader(state: &RefCell<State>, hwnd: HWND) {
+            loop {
+                let response = {
+                    let state = state.borrow();
+                    let reader = state.reader.as_ref().unwrap();
+                    if !reader.queue.working {
+                        return;
+                    }
+                    reader
+                        .responses
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap()
+                };
+                state.borrow_mut().receive(hwnd, response);
+            }
+        }
 
         let directory = PathBuf::from(
             std::env::var_os("GRIFFO_NATIVE_FIXTURES")
@@ -939,16 +1555,14 @@ mod tests {
             .unwrap();
         }
         for suffix in ["pdf", "docx", "rtf", "md", "txt"] {
-            let grid = Grid::read(hwnd);
             state
                 .borrow_mut()
-                .load(&directory.join(format!("Sample.{suffix}")), grid);
+                .load(hwnd, directory.join(format!("Sample.{suffix}")));
+            wait_for_reader(&state, hwnd);
             assert!(
                 matches!(state.borrow().sheet, Sheet::Pdf(_) | Sheet::Flow(..)),
                 "{suffix} did not load"
             );
-            let (w, h) = state.borrow().initial_size();
-            resize_window(hwnd, grid, w, h);
             let grid = Grid::read(hwnd);
             let canvas = Canvas::new(grid);
             let themes: &[Theme] = if matches!(suffix, "pdf" | "docx") {
@@ -1015,22 +1629,398 @@ mod tests {
                 );
             }
         }
-        let mut panel = Panel::new(0, false);
+        state.borrow_mut().load(hwnd, directory.join("Pages.pdf"));
+        wait_for_reader(&state, hwnd);
+        let grid = Grid::read(hwnd);
+        let first_height = {
+            let state = state.borrow();
+            let Sheet::Pdf(pdf) = &state.sheet else {
+                panic!("multi-page PDF did not load");
+            };
+            assert_eq!(pdf.layout.len(), 3);
+            pdf.layout.frame(1).y as f32
+        };
+        {
+            let mut state = state.borrow_mut();
+            state.paint(hwnd, grid, false);
+            state.scroll_by(hwnd, first_height);
+            assert_eq!(state.scroll, first_height);
+            state.paint(hwnd, grid, false);
+        }
+        wait_for_reader(&state, hwnd);
+        let canvas = Canvas::new(grid);
+        for (theme, expected) in [(Theme::Light, 0x000000), (Theme::Dark, 0xE6E6E6)] {
+            state.borrow_mut().theme = theme;
+            state.borrow().print(canvas.dc, grid, false).unwrap();
+            let pixels = canvas.pixels((grid.width * grid.height) as usize);
+            let point = (grid.px(180.0) * grid.width + grid.px(85.0)) as usize;
+            assert_eq!(pixels[point] & 0xFFFFFF, expected, "page 2 {theme:?}");
+            std::fs::write(
+                directory.join(format!("page-two-{theme:?}.bmp")),
+                path_bmp(pixels, grid),
+            )
+            .unwrap();
+        }
+        let anchor = |state: &State| {
+            let Sheet::Pdf(pdf) = &state.sheet else {
+                panic!("resize replaced the PDF");
+            };
+            pdf.layout.anchor(f64::from(state.scroll)).unwrap()
+        };
+        state.borrow_mut().scroll_by(hwnd, 140.0);
+        let before = anchor(&state.borrow());
+        resize_window(hwnd, grid, 760.0, grid.dip(grid.height));
+        state.borrow_mut().paint(hwnd, Grid::read(hwnd), false);
+        let after = anchor(&state.borrow());
+        assert_eq!((before.0, after.0), (1, 1));
+        assert!((before.1 - after.1).abs() < 0.002);
+
+        state.borrow_mut().load(hwnd, directory.join("Sample.pdf"));
+        state.borrow_mut().load(hwnd, directory.join("Sample.docx"));
+        wait_for_reader(&state, hwnd);
+        assert_eq!(state.borrow().name, "Sample.docx");
+        assert!(matches!(state.borrow().sheet, Sheet::Flow(..)));
+
+        let capture = |name: &str, theme: Theme| {
+            let grid = Grid::read(hwnd);
+            let canvas = Canvas::new(grid);
+            {
+                let mut state = state.borrow_mut();
+                state.theme = theme;
+                state.show_title = false;
+            }
+            state.borrow().print(canvas.dc, grid, false).unwrap();
+            let pixels = canvas.pixels((grid.width * grid.height) as usize);
+            std::fs::write(
+                directory.join(format!("{name}-{theme:?}.bmp")),
+                path_bmp(pixels, grid),
+            )
+            .unwrap();
+        };
+        state
+            .borrow_mut()
+            .load(hwnd, directory.join("hott-reference.pdf"));
+        wait_for_reader(&state, hwnd);
+        resize_window(hwnd, Grid::read(hwnd), 680.0, 912.0);
+        state.borrow_mut().toggle_sidebar(hwnd);
+        let grid = Grid::read(hwnd);
+        {
+            let mut state = state.borrow_mut();
+            state.paint(hwnd, grid, false);
+            assert_eq!(grid.dip(grid.width), 920.0);
+            assert_eq!(state.sidebar.width(grid), 240.0);
+            assert!(state.pdf_count() > 30);
+            println!("HoTT physical PDF pages: {}", state.pdf_count());
+            state.follow_sidebar(hwnd, SideHit::Page(28));
+            state.paint(hwnd, grid, false);
+        }
+        wait_for_reader(&state, hwnd);
+        {
+            let state = state.borrow();
+            assert_eq!(state.sidebar.pages.current, 28);
+            let Sheet::Pdf(pdf) = &state.sheet else {
+                unreachable!()
+            };
+            let thumbs = state
+                .sidebar
+                .thumbnails(grid, pdf.layout.len(), |slot| pdf.layout.page(slot));
+            assert_eq!(thumbs.iter().filter(|(key, _)| key.page == 28).count(), 2);
+        }
+        for theme in [Theme::Light, Theme::Dark] {
+            capture("sidebar-pages", theme);
+        }
+        let live_outline = {
+            let mut state = state.borrow_mut();
+            let live = state.sidebar.has_outline();
+            if !live {
+                assert!(std::env::var_os("GRIFFO_REQUIRE_NATIVE_OUTLINE").is_none());
+                println!(
+                    "HoTT native outline unavailable on this base; exercising the Windows outline UI with synthetic entries"
+                );
+                state.sidebar.set_outline(vec![
+                    crate::document::OutlineEntry {
+                        title: "1 First chapter".into(),
+                        page: Some(28),
+                        depth: 0,
+                    },
+                    crate::document::OutlineEntry {
+                        title: "1.1 A nested section".into(),
+                        page: Some(29),
+                        depth: 1,
+                    },
+                    crate::document::OutlineEntry {
+                        title: "2 Second chapter".into(),
+                        page: Some(31),
+                        depth: 0,
+                    },
+                ]);
+            }
+            state.follow_sidebar(hwnd, SideHit::Tab(Tab::Contents));
+            state.paint(hwnd, grid, false);
+            assert!(
+                state
+                    .sidebar
+                    .rows
+                    .iter()
+                    .any(|row| row.slot == Some(28) && row.active)
+            );
+            let index = state
+                .sidebar
+                .rows
+                .iter()
+                .position(|row| row.slot.is_some_and(|slot| slot > 28))
+                .unwrap();
+            let slot = state.sidebar.rows[index].slot.unwrap();
+            state.follow_sidebar(hwnd, SideHit::Outline(index));
+            assert!(
+                (state.scroll
+                    - match &state.sheet {
+                        Sheet::Pdf(pdf) => pdf.layout.frame(slot).y as f32,
+                        _ => unreachable!(),
+                    })
+                .abs()
+                    < 1.0
+            );
+            state.jump_to(hwnd, 28);
+            state.paint(hwnd, grid, false);
+            live
+        };
+        wait_for_reader(&state, hwnd);
+        for theme in [Theme::Light, Theme::Dark] {
+            capture(
+                if live_outline {
+                    "sidebar-pdf-contents"
+                } else {
+                    "sidebar-pdf-contents-synthetic"
+                },
+                theme,
+            );
+        }
+        {
+            let mut state = state.borrow_mut();
+            state.toggle_sidebar(hwnd);
+            state.open_find(hwnd);
+            state
+                .find
+                .as_mut()
+                .unwrap()
+                .replace("type theory".encode_utf16());
+            state.search(hwnd);
+        }
+        wait_for_reader(&state, hwnd);
+        {
+            let mut state = state.borrow_mut();
+            let bar = state.find.as_ref().unwrap();
+            let find = bar.pdf.as_ref().unwrap();
+            let first = find.current.unwrap();
+            assert_eq!(first.0, 28);
+            assert!(find.current_hit().is_some_and(|hit| !hit.rects.is_empty()));
+            assert!(find.done());
+            println!("HoTT search: {}", bar.status);
+            state.step_find(hwnd, true);
+            assert_ne!(
+                state.find.as_ref().unwrap().pdf.as_ref().unwrap().current,
+                Some(first)
+            );
+            state.step_find(hwnd, false);
+            assert_eq!(
+                state.find.as_ref().unwrap().pdf.as_ref().unwrap().current,
+                Some(first)
+            );
+        }
+        for theme in [Theme::Light, Theme::Dark] {
+            capture("find-hott", theme);
+        }
+        {
+            use super::super::selection::Selection;
+            let grid = Grid::read(hwnd);
+            let mut state = state.borrow_mut();
+            let marks = &state
+                .find
+                .as_ref()
+                .unwrap()
+                .pdf
+                .as_ref()
+                .unwrap()
+                .current_hit()
+                .unwrap()
+                .rects;
+            let Sheet::Pdf(pdf) = &state.sheet else {
+                unreachable!()
+            };
+            let image = pdf.layout.image_frame(28, true);
+            let scale = image.width / pdf.layout.page(28).width;
+            let point = |mark: &crate::document::PageRect| windows::Win32::Foundation::POINT {
+                x: grid.px((image.x + (mark.x + mark.width * 0.5) * scale) as f32),
+                y: grid.px(
+                    32.0 + (image.y + (mark.y + mark.height * 0.5) * scale) as f32 - state.scroll,
+                ),
+            };
+            let start = state
+                .document_point(grid, point(marks.first().unwrap()), false)
+                .unwrap();
+            let end = state
+                .document_point(grid, point(marks.last().unwrap()), true)
+                .unwrap();
+            let mut selection = Selection::new(end);
+            selection.extend(start);
+            state.selection = Some(selection);
+            state.schedule_reader(grid);
+        }
+        wait_for_reader(&state, hwnd);
+        {
+            let state = state.borrow();
+            let text = state.selection.as_ref().unwrap().payload(None).unwrap();
+            assert_eq!(
+                String::from_utf16(&text).unwrap().to_lowercase(),
+                "type theory"
+            );
+        }
+        state.borrow_mut().load(hwnd, directory.join("Sample.pdf"));
+        wait_for_reader(&state, hwnd);
+        let crop = |state: &State| {
+            let Sheet::Pdf(pdf) = &state.sheet else {
+                unreachable!()
+            };
+            pdf.layout.crop(0)
+        };
+        let original = crop(&state.borrow());
+        for mode in [
+            super::super::MarginMode::Vertical,
+            super::super::MarginMode::All,
+        ] {
+            state.borrow_mut().change_margins(hwnd, mode);
+            wait_for_reader(&state, hwnd);
+            let cropped = crop(&state.borrow());
+            assert!(cropped.height < original.height);
+            if mode == super::super::MarginMode::Vertical {
+                assert_eq!(cropped.width, original.width);
+            } else {
+                assert!(cropped.width < original.width);
+            }
+        }
+        state
+            .borrow_mut()
+            .change_margins(hwnd, super::super::MarginMode::Original);
+        wait_for_reader(&state, hwnd);
+        assert_eq!(crop(&state.borrow()), original);
+
+        let headed = directory.join("Headed.docx");
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&headed).unwrap());
+            zip.start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            write!(&mut zip, r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#).unwrap();
+            for (level, title) in [
+                (0, "Introduction"),
+                (1, "1.1 Purpose and applicability"),
+                (0, "2 The fundamentals"),
+            ] {
+                write!(&mut zip, r#"<w:p><w:pPr><w:outlineLvl w:val="{level}"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>{title}</w:t></w:r></w:p>"#).unwrap();
+                for _ in 0..34 {
+                    write!(&mut zip, r#"<w:p><w:pPr><w:spacing w:after="240"/></w:pPr><w:r><w:t>A reader paragraph about layout and headings.</w:t></w:r></w:p>"#).unwrap();
+                }
+            }
+            write!(&mut zip, "</w:body></w:document>").unwrap();
+            zip.finish().unwrap();
+        }
+        state.borrow_mut().load(hwnd, headed);
+        wait_for_reader(&state, hwnd);
+        state.borrow_mut().toggle_sidebar(hwnd);
+        let grid = Grid::read(hwnd);
+        {
+            let mut state = state.borrow_mut();
+            state.paint(hwnd, grid, false);
+            assert_eq!(grid.dip(grid.width), 1000.0);
+            assert_eq!(state.sidebar.rows.len(), 3);
+            assert!(state.sidebar.rows[1].x > state.sidebar.rows[0].x);
+            let before = state.scroll;
+            state.follow_sidebar(hwnd, SideHit::Outline(1));
+            assert!(state.scroll > before + 912.0);
+            state.paint(hwnd, grid, false);
+            assert!(state.sidebar.rows[1].active);
+            state.scroll = 0.0;
+            state.paint(hwnd, grid, false);
+        }
+        for theme in [Theme::Light, Theme::Dark] {
+            capture("sidebar-flow-contents", theme);
+        }
+        {
+            let mut state = state.borrow_mut();
+            state.open_find(hwnd);
+            state
+                .find
+                .as_mut()
+                .unwrap()
+                .replace("READER PARAGRAPH".encode_utf16());
+            state.search(hwnd);
+            let bar = state.find.as_ref().unwrap();
+            let find = bar.flow.as_ref().unwrap();
+            assert_eq!(find.hits.len(), 102);
+            let first = find.current;
+            state.step_find(hwnd, true);
+            assert_eq!(
+                state.find.as_ref().unwrap().flow.as_ref().unwrap().current,
+                (first + 1) % 102
+            );
+            state.step_find(hwnd, false);
+            assert_eq!(
+                state.find.as_ref().unwrap().flow.as_ref().unwrap().current,
+                first
+            );
+            let mut selection = super::super::selection::Selection::new(
+                super::super::selection::Point::Flow(0, 12),
+            );
+            selection.extend(super::super::selection::Point::Flow(0, 0));
+            let text = selection.payload(state.painter.flow()).unwrap();
+            assert_eq!(String::from_utf16(&text).unwrap(), "Introduction");
+        }
+
+        let mut panel = Panel::new(super::super::settings::Values::default());
         assert!(panel.notices.len() > 50);
         assert_eq!(panel.notices[0].name, "Griffo");
         assert!(panel.notices.iter().any(|notice| notice.name == "windows"));
         assert!(!panel.notices.iter().any(|notice| notice.name == "objc2"));
+        let fonts = state.borrow().painter.font_names();
+        assert!(fonts.iter().any(|name| name == "Arial"));
         for &theme in &[Theme::Light, Theme::Dark] {
             for (name, page) in [
                 ("settings", Page::Settings),
                 ("settings-motion", Page::Settings),
+                ("settings-margins-vertical", Page::Settings),
+                ("settings-margins-all", Page::Settings),
+                ("settings-color", Page::Settings),
+                ("settings-fonts", Page::Settings),
                 ("about", Page::About),
                 ("licenses", Page::Licenses),
                 ("license-open", Page::Licenses),
                 ("license-arrayvec", Page::Licenses),
             ] {
                 panel.page(page);
-                panel.reduce_motion = name == "settings-motion";
+                panel.values = super::super::settings::Values::default();
+                panel.values.colors.reduce_motion = name == "settings-motion";
+                if name == "settings-margins-vertical" {
+                    panel.values.margins = super::super::MarginMode::Vertical;
+                }
+                if name == "settings-margins-all" {
+                    panel.values.margins = super::super::MarginMode::All;
+                }
+                if name == "settings-color" {
+                    let row = super::super::settings::ColorRow::Accent;
+                    panel.picker = Some(row);
+                    panel
+                        .values
+                        .colors
+                        .accent
+                        .enter(Rgb(0, 133, 126), row.presets(), theme);
+                }
+                if name == "settings-fonts" {
+                    panel.font_menu =
+                        Some(super::super::settings::FontMenu::new(fonts.clone(), ""));
+                }
                 if name == "license-open" {
                     let content = panel.notice_text(0).unwrap();
                     assert!(content.contains("Permission is hereby granted"));
@@ -1062,12 +2052,124 @@ mod tests {
                 }
                 let pixels = canvas.pixels((grid.width * grid.height) as usize);
                 assert!(pixels.windows(2).any(|pair| pair[0] != pair[1]));
+                if name == "licenses" || name == "license-arrayvec" {
+                    let expected = if theme == Theme::Light {
+                        0x8A8A8A
+                    } else {
+                        0x8C8C8C
+                    };
+                    let length = if name == "licenses" { 112.0 } else { 104.0 };
+                    let sample =
+                        |x, y| pixels[(grid.px(y) * grid.width + grid.px(x)) as usize] & 0xFFFFFF;
+                    assert_eq!(sample(485.0, 41.0), expected);
+                    assert_eq!(sample(485.0, 40.0 + length - 2.0), expected);
+                    assert_ne!(sample(485.0, 40.0 + length + 1.0), expected);
+                }
                 std::fs::write(
                     directory.join(format!("{name}-{theme:?}.bmp")),
                     path_bmp(pixels, grid),
                 )
                 .unwrap();
             }
+        }
+        {
+            use super::super::settings::{self, ColorRow};
+            use windows::Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::{
+                    Input::KeyboardAndMouse::VK_RETURN,
+                    WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP},
+                },
+            };
+            let send = |message, key, param| {
+                settings::input(hwnd, message, WPARAM(key), LPARAM(param), &state)
+            };
+            let click = |x, y| {
+                let grid = Grid::read(hwnd);
+                let point = ((grid.px(y) << 16) | grid.px(x)) as isize;
+                send(WM_LBUTTONDOWN, 0, point);
+                send(WM_LBUTTONUP, 0, point);
+            };
+            panel.page(Page::Settings);
+            {
+                let words = state.borrow().painter.choice_words(&panel);
+                let appearance = &words[..3];
+                assert!((appearance[1].left - appearance[0].right - 20.0).abs() < 0.01);
+                assert!((appearance[2].left - appearance[1].right - 20.0).abs() < 0.01);
+                resize_window(hwnd, Grid::read(hwnd), 492.0, panel.height());
+                state.borrow_mut().sheet = Sheet::Panel(panel);
+                click((words[6].left + words[6].right) * 0.5, words[6].top + 10.0);
+            }
+            assert!(state.borrow().values.margins == super::super::MarginMode::Vertical);
+            click(364.0, 188.0);
+            assert_eq!(Grid::read(hwnd).dip(Grid::read(hwnd).height), 400.0);
+            click(307.0, 271.0);
+            click(405.0, 188.0);
+            for key in b"#00857E" {
+                send(WM_CHAR, usize::from(*key), 0);
+            }
+            send(WM_KEYDOWN, VK_RETURN.0.into(), 0);
+            assert_eq!(
+                state.borrow().values.colors.accent.custom,
+                Some(Rgb(0, 133, 126))
+            );
+            click(160.0, 320.0);
+            assert!(state.borrow().values.colors.select.choice == crate::colors::Choice::Preset(0));
+            click(170.0, 268.0);
+            assert_eq!(Grid::read(hwnd).dip(Grid::read(hwnd).height), 520.0);
+            for key in b"Arial" {
+                send(WM_CHAR, usize::from(*key), 0);
+            }
+            send(WM_KEYDOWN, VK_RETURN.0.into(), 0);
+            assert_eq!(state.borrow().values.font, "Arial");
+            {
+                let mut state = state.borrow_mut();
+                let Sheet::Panel(panel) = &mut state.sheet else {
+                    unreachable!()
+                };
+                panel.page(Page::Licenses);
+                assert_eq!(panel.color_top(ColorRow::Select), 218.0);
+                resize_window(hwnd, Grid::read(hwnd), 492.0, panel.height());
+            }
+            for key in b"arrayv" {
+                send(WM_CHAR, usize::from(*key), 0);
+            }
+            send(WM_KEYDOWN, VK_RETURN.0.into(), 0);
+            let (start, end) = {
+                let state = state.borrow();
+                let Sheet::Panel(panel) = &state.sheet else {
+                    unreachable!()
+                };
+                let notice = panel.expanded.as_ref().unwrap();
+                assert_eq!(panel.notices[notice.index].name, "arrayvec");
+                assert!(
+                    String::from_utf16(&notice.text)
+                        .unwrap()
+                        .contains("Permission is hereby granted")
+                );
+                let grid = Grid::read(hwnd);
+                let point = |offset| {
+                    let (mut x, mut y) = (0.0, 0.0);
+                    let mut metric = DWRITE_HIT_TEST_METRICS::default();
+                    unsafe {
+                        notice
+                            .layout
+                            .HitTestTextPosition(offset, false, &mut x, &mut y, &mut metric)
+                            .unwrap()
+                    };
+                    let y = panel.row_top(notice.index) + 36.0 + y + metric.height / 2.0;
+                    ((grid.px(y) << 16) | grid.px(24.0 + x)) as isize
+                };
+                (point(0), point(9))
+            };
+            send(WM_LBUTTONDOWN, 0, start);
+            send(WM_LBUTTONUP, 0, end);
+            let state = state.borrow();
+            let Sheet::Panel(panel) = &state.sheet else {
+                unreachable!()
+            };
+            let text = panel.expanded.as_ref().unwrap().selected().unwrap();
+            assert_eq!(String::from_utf16(text).unwrap(), "Copyright");
         }
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
@@ -1174,6 +2276,10 @@ mod tests {
                 open_hover: false,
                 maximized: false,
                 scroll: 0.0,
+                sidebar: &Sidebar::default(),
+                find: None,
+                selection: None,
+                colors: Prefs::default(),
             };
             let device = unsafe {
                 let device = painter
@@ -1212,7 +2318,8 @@ mod tests {
             let frame = SheetPaint {
                 device: &device,
                 brush: &brush,
-                pdf: None,
+                pdf: &[],
+                thumbs: &[],
                 text: &painter.text,
                 label: &painter.label,
                 body: &painter.body,
