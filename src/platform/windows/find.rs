@@ -26,6 +26,7 @@ pub(super) struct FlowHit {
 #[derive(Default)]
 pub(super) struct Bar {
     pub query: Vec<u16>,
+    pub composing: Vec<u16>,
     pub caret: usize,
     pub anchor: usize,
     pub focused: bool,

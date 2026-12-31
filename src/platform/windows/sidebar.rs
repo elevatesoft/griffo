@@ -20,7 +20,7 @@ use crate::{
 
 use super::Grid;
 
-const WIDTH: f32 = 240.0;
+pub(super) const WIDTH: f32 = 240.0;
 const PAGE_TOP: f32 = 72.0;
 const THUMB_WIDTH: f32 = 152.0;
 const THUMB_HEIGHT: f32 = 196.0;
@@ -56,7 +56,10 @@ pub(super) struct Sidebar {
     pub tab: Option<Tab>,
     pub remembered: Option<Tab>,
     pub pages: PagesSelection,
-    pub hover: Option<Hit>,
+    hover: Option<Hit>,
+    hover_amount: f64,
+    leaving: Option<(Hit, f64)>,
+    pub moving_width: Option<f32>,
     pub focused: bool,
     pub page_scroll: f32,
     pub outline_scroll: f32,
@@ -70,8 +73,15 @@ pub(super) struct Sidebar {
 
 impl Sidebar {
     pub fn width(&self, grid: Grid) -> f32 {
-        self.tab
-            .map_or(0.0, |_| WIDTH.min((grid.dip(grid.width) - 120.0).max(0.0)))
+        self.tab.map_or(0.0, |_| {
+            self.moving_width
+                .unwrap_or(WIDTH)
+                .min(self.content_width(grid))
+        })
+    }
+
+    pub fn content_width(&self, grid: Grid) -> f32 {
+        WIDTH.min((grid.dip(grid.width) - 120.0).max(0.0))
     }
 
     pub fn body_grid(&self, grid: Grid) -> Grid {
@@ -84,10 +94,53 @@ impl Sidebar {
     pub fn set_tab(&mut self, tab: Option<Tab>) {
         self.tab = tab;
         self.hover = None;
+        self.hover_amount = 0.0;
+        self.leaving = None;
         if let Some(tab) = tab {
             self.remembered = Some(tab);
         } else {
             self.focused = false;
+        }
+    }
+
+    pub fn set_hover(&mut self, hit: Option<Hit>) {
+        if self.hover == hit {
+            return;
+        }
+        let amount = self
+            .leaving
+            .filter(|(old, _)| Some(*old) == hit)
+            .map_or(0.0, |(_, amount)| amount);
+        self.leaving = self
+            .hover
+            .zip(Some(self.hover_amount))
+            .filter(|(_, amount)| *amount > 0.0);
+        self.hover = hit;
+        self.hover_amount = amount;
+    }
+
+    pub fn advance_hover(&mut self, seconds: f64) -> bool {
+        let delta = seconds / 0.1;
+        use crate::reader::motion::toward;
+        self.hover_amount = toward(
+            self.hover_amount,
+            if self.hover.is_some() { 1.0 } else { 0.0 },
+            delta,
+        );
+        self.leaving = self
+            .leaving
+            .map(|(hit, amount)| (hit, toward(amount, 0.0, delta)))
+            .filter(|(_, amount)| *amount > 0.0);
+        self.leaving.is_some() || self.hover.is_some() && self.hover_amount < 1.0
+    }
+
+    pub fn hover_alpha(&self, hit: Hit) -> f64 {
+        if self.hover == Some(hit) {
+            self.hover_amount
+        } else {
+            self.leaving
+                .filter(|(old, _)| *old == hit)
+                .map_or(0.0, |(_, amount)| amount)
         }
     }
 
@@ -131,7 +184,7 @@ impl Sidebar {
             return Ok(());
         };
         let current = outline.at_page(current, Some);
-        let size = (self.width(grid) - 40.0).max(1.0);
+        let size = (self.content_width(grid) - 40.0).max(1.0);
         if self.outline_current != Some(current) || self.outline_width != size {
             let mut top = 0.0;
             let mut rows = Vec::new();
@@ -248,11 +301,11 @@ impl Sidebar {
     }
 
     pub fn thumb_bounds(&self, grid: Grid, slot: usize, page: Page) -> (f32, f32, f32, f32) {
-        let wide = THUMB_WIDTH.min((self.width(grid) - 24.0).max(1.0));
+        let wide = THUMB_WIDTH.min((self.content_width(grid) - 24.0).max(1.0));
         let factor = (f64::from(wide) / page.width).min(f64::from(THUMB_HEIGHT) / page.height);
         let width = (page.width * factor) as f32;
         let height = (page.height * factor) as f32;
-        let left = (self.width(grid) - width) / 2.0;
+        let left = (self.content_width(grid) - width) / 2.0;
         let top = PAGE_TOP + slot as f32 * ROW_HEIGHT - self.page_scroll;
         (left, top, left + width, top + height)
     }
@@ -332,6 +385,7 @@ impl Sidebar {
         if x >= self.width(grid) || y < 32.0 {
             return None;
         }
+        let x = x + self.content_width(grid) - self.width(grid);
         let tab = self.tab?;
         if pdf && (36.0..60.0).contains(&y) {
             return if (14.0..68.0).contains(&x) {
@@ -348,7 +402,7 @@ impl Sidebar {
                 (row >= 0.0
                     && (row as usize) < count
                     && (row.fract() * ROW_HEIGHT) <= 217.0
-                    && (20.0..self.width(grid) - 20.0).contains(&x))
+                    && (20.0..self.content_width(grid) - 20.0).contains(&x))
                 .then_some(Hit::Page(row as usize))
             }
             Tab::Contents if y >= Self::contents_top(pdf) => {
