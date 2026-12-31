@@ -1,23 +1,25 @@
 use super::*;
-use crate::platform::windows::menu::{HEIGHT, INSET, Menu, ROW, ROWS, WIDTH, ZOOM, enabled};
+use crate::platform::windows::menu::{Commands, INSET, Menu, ROW, ZOOM};
 
 impl SheetPaint<'_> {
     pub(super) unsafe fn draw_menu(
         &self,
         menu: &Menu,
+        commands: &Commands,
         sheet: &Sheet,
         title_left: f32,
         theme: Theme,
     ) {
         let (x, y) = menu.origin(self.grid, title_left);
+        let (width, height) = menu.size();
         let snap = |value| self.grid.snap(value);
         let edge = self.grid.stroke(1.0);
         let shape = |inset: f32, drop: f32, radius: f32| D2D1_ROUNDED_RECT {
             rect: rect(
                 x + inset,
                 y + drop + inset,
-                snap(x + WIDTH) - inset,
-                snap(y + HEIGHT) + drop - inset,
+                snap(x + width) - inset,
+                snap(y + height) + drop - inset,
             ),
             radiusX: radius,
             radiusY: radius,
@@ -49,15 +51,15 @@ impl SheetPaint<'_> {
             self.set(self.tone(theme, Role::Paper, 0xFF, 0x26));
             self.device
                 .FillRoundedRectangle(&shape(edge, 0.0, 8.0 - edge), self.brush);
-            for top in [169.0, 242.0] {
+            for top in [169.0, 242.0].into_iter().filter(|_| menu.commands()) {
                 let top = snap(y + top);
                 self.fill(
-                    rect(x + edge, top, snap(x + WIDTH) - edge, top + edge),
+                    rect(x + edge, top, snap(x + width) - edge, top + edge),
                     self.tone(theme, Role::Text, 0xDA, 0x3D),
                 );
             }
-            for (index, (label, shortcut, top)) in ROWS.into_iter().enumerate() {
-                let on = enabled(index, sheet);
+            for (index, (label, shortcut, top)) in menu.rows().into_iter().enumerate() {
+                let on = menu.on(index, commands);
                 let top = y + top;
                 let left = x + INSET;
                 if menu.selected == Some(index) {
@@ -67,7 +69,7 @@ impl SheetPaint<'_> {
                             rect: rect(
                                 snap(left),
                                 snap(top),
-                                snap(x + WIDTH - INSET),
+                                snap(x + width - INSET),
                                 snap(top + ROW),
                             ),
                             radiusX: 4.0,

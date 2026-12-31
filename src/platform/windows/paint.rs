@@ -27,9 +27,9 @@ use super::{
     contrast::{Contrast, Role},
     find,
     flow::{self, FlowLayout},
-    menu::Menu,
+    menu::{Commands, Menu},
     opposite,
-    sidebar::{Sidebar, Tab},
+    sidebar::{Hit, Sidebar, Tab},
     text_hit,
 };
 
@@ -39,6 +39,9 @@ mod open_error;
 pub(super) struct Scene<'a> {
     pub sheet: &'a Sheet,
     pub name: &'a str,
+    pub note: &'a str,
+    pub unsaved: bool,
+    pub commands: Commands,
     pub center: f32,
     pub active: bool,
     pub hover: Option<i32>,
@@ -117,8 +120,13 @@ impl Painter {
         self.target = None;
     }
 
-    pub fn title_width(&self, name: &str, available: f32) -> f32 {
-        shorten(&self.text, &self.label, name, available - ARROW).1 + ARROW
+    pub fn title_width(&self, name: &str, note: &str, available: f32) -> f32 {
+        let note = measure(&self.text, &self.label, note, false);
+        shorten(&self.text, &self.label, name, available - ARROW - note).1 + ARROW + note
+    }
+
+    pub fn number_width(&self, slot: usize, bold: bool) -> f32 {
+        measure(&self.text, &self.label, &(slot + 1).to_string(), bold)
     }
 
     pub fn find_ime_x(&self, bar: &find::Bar, (left, right): (f32, f32)) -> f32 {
@@ -266,8 +274,15 @@ impl Painter {
         (metric.textPosition + if trailing.as_bool() { metric.length } else { 0 }) as usize
     }
 
-    pub fn prepare_outline(&self, sidebar: &mut Sidebar, grid: Grid, current: usize, pdf: bool) {
-        let _ = sidebar.prepare_outline(&self.text, &self.body, grid, current, pdf);
+    pub fn prepare_outline(
+        &self,
+        sidebar: &mut Sidebar,
+        grid: Grid,
+        current: usize,
+        pdf: bool,
+        slot_of: impl Fn(usize) -> Option<usize>,
+    ) {
+        let _ = sidebar.prepare_outline(&self.text, &self.body, grid, current, pdf, slot_of);
     }
 
     pub fn paint(
@@ -914,6 +929,17 @@ impl SheetPaint<'_> {
             }
             self.theme_icon(scene.center, theme, icons);
             self.caption(scene, theme, false);
+            if scene.unsaved {
+                self.set(self.ink(theme));
+                self.device.FillEllipse(
+                    &ellipse(
+                        self.bounds.right - self.grid.snap(153.0) + 3.0,
+                        self.grid.snap(13.0) + 3.0,
+                        3.0,
+                    ),
+                    self.brush,
+                );
+            }
             if let Some(bar) = scene.find {
                 let field = find::field(self.grid, body_left);
                 self.draw_find(bar, field, scene.active, theme, marks);
@@ -930,15 +956,32 @@ impl SheetPaint<'_> {
                     matches!(scene.sheet, Sheet::Pdf(_) | Sheet::Flow(..)),
                 );
                 if right - left > ARROW {
-                    let (name, width) = shorten(self.text, self.label, name, right - left - ARROW);
+                    let note_width = measure(self.text, self.label, scene.note, false);
+                    let (name, width) = shorten(
+                        self.text,
+                        self.label,
+                        name,
+                        right - left - ARROW - note_width,
+                    );
                     let left = self.grid.snap(left);
+                    self.text(
+                        scene.note,
+                        self.label,
+                        rect(
+                            left + width,
+                            self.grid.snap(8.0),
+                            right,
+                            self.grid.snap(24.0),
+                        ),
+                        blend(self.paper(theme), secondary, scene.title_alpha),
+                    );
                     self.text(
                         &name,
                         self.label,
                         rect(left, self.grid.snap(8.0), right, self.grid.snap(24.0)),
                         blend(self.paper(theme), self.ink(theme), scene.title_alpha),
                     );
-                    let x = left + width + 6.0;
+                    let x = left + width + note_width + 6.0;
                     let y = self.grid.snap(12.0);
                     for start in [point(x + 1.0, y + 2.5), point(x + 7.0, y + 2.5)] {
                         self.device.DrawLine(
@@ -979,6 +1022,7 @@ impl SheetPaint<'_> {
             if let Some(menu) = scene.menu {
                 self.draw_menu(
                     menu,
+                    &scene.commands,
                     scene.sheet,
                     title_left(scene.center, body_left),
                     theme,
@@ -1150,7 +1194,9 @@ impl SheetPaint<'_> {
         let pdf = matches!(scene.sheet, Sheet::Pdf(_));
         let ink = self.ink(theme);
         let muted = self.tone(theme, Role::Text, 0x6B, 0x9A);
-        let divider = self.tone(theme, Role::Text, 0xD4, 0x3B);
+        let divider = self.tone(theme, Role::Text, 0xDA, 0x3D);
+        let outline = self.tone(theme, Role::Text, 0xC8, 0x56);
+        let bottom = self.bounds.bottom - self.grid.snap(sidebar.footer_height());
         unsafe {
             let edge = self.grid.stroke(1.0);
             self.fill(
@@ -1182,12 +1228,35 @@ impl SheetPaint<'_> {
             match (sidebar.tab, scene.sheet) {
                 (Some(Tab::Pages), Sheet::Pdf(pdf)) => {
                     self.device.PushAxisAlignedClip(
-                        &rect(0.0, 64.0, width - edge, self.bounds.bottom),
+                        &rect(0.0, 64.0, width - edge, bottom.max(64.0)),
                         D2D1_ANTIALIAS_MODE_ALIASED,
                     );
                     for slot in sidebar.visible(self.grid, pdf.layout.len()) {
                         let page = pdf.layout.page(slot);
                         let (l, t, r, b) = sidebar.thumb_bounds(self.grid, slot, page);
+                        let selected = sidebar.pages.selected.contains(&slot);
+                        let current = sidebar.pages.current == slot;
+                        let backing = if selected {
+                            self.tone(theme, Role::Highlight, 0xD4, 0x4F)
+                        } else {
+                            self.paper(theme)
+                        };
+                        if selected {
+                            self.set(backing);
+                            self.device.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: rect(
+                                        self.grid.snap(l - 8.0),
+                                        self.grid.snap(t - 8.0),
+                                        self.grid.snap(r + 8.0),
+                                        self.grid.snap(b + 25.0),
+                                    ),
+                                    radiusX: 4.0,
+                                    radiusY: 4.0,
+                                },
+                                self.brush,
+                            );
+                        }
                         if let Some((_, bitmap)) = self
                             .thumbs
                             .iter()
@@ -1201,15 +1270,8 @@ impl SheetPaint<'_> {
                                 None,
                             );
                         }
-                        let selected = sidebar.pages.selected.contains(&slot);
-                        let active = sidebar.pages.current == slot || selected;
-                        let hover = sidebar.hover_alpha(super::sidebar::Hit::Page(slot));
-                        self.set(if active {
-                            accent
-                        } else {
-                            blend(divider, muted, hover)
-                        });
-                        let stroke = self.grid.stroke(if active { 2.0 } else { 1.0 });
+                        self.set(if current { accent } else { outline });
+                        let stroke = self.grid.stroke(if current { 2.0 } else { 1.0 });
                         let half = stroke * 0.5;
                         self.device.DrawRectangle(
                             &rect(l + half, t + half, r - half, b - half),
@@ -1218,22 +1280,31 @@ impl SheetPaint<'_> {
                             None,
                         );
                         let number = (slot + 1).to_string();
-                        let count_width = word_layout(self.text, self.body, &number, 200.0, active)
-                            .map_or(0.0, |(_, width)| width);
-                        self.write(
+                        let count_width = measure(self.text, self.label, &number, current);
+                        let shown = sidebar.icon_alpha(slot, pdf.layout.len()) as f32;
+                        self.write_as(
+                            self.label,
                             &number,
-                            (width - count_width) * 0.5,
+                            (width - count_width) * 0.5 - 13.0 * shown,
                             b + 5.0,
-                            if active { ink } else { muted },
-                            active,
+                            match (selected, current) {
+                                (true, _) => self.on_highlight(ink),
+                                (false, true) => ink,
+                                (false, false) => muted,
+                            },
+                            current,
                         );
+                        if shown > 0.0 {
+                            let center = sidebar.icon_center(self.grid, slot, page, count_width);
+                            self.draw_delete(sidebar, slot, center, backing, theme);
+                        }
                     }
                     self.device.PopAxisAlignedClip();
                 }
                 (Some(Tab::Contents), _) => {
                     let top = Sidebar::contents_top(pdf);
                     self.device.PushAxisAlignedClip(
-                        &rect(0.0, top, width - edge, self.bounds.bottom),
+                        &rect(0.0, top, width - edge, bottom.max(top)),
                         D2D1_ANTIALIAS_MODE_ALIASED,
                     );
                     let start = sidebar
@@ -1241,7 +1312,7 @@ impl SheetPaint<'_> {
                         .partition_point(|row| row.y + row.height <= sidebar.outline_scroll);
                     for (index, row) in sidebar.rows.iter().enumerate().skip(start) {
                         let y = top + row.y - sidebar.outline_scroll + row.padding;
-                        if y >= self.bounds.bottom {
+                        if y >= bottom {
                             break;
                         }
                         let hover = sidebar.hover_alpha(super::sidebar::Hit::Outline(index));
@@ -1284,8 +1355,57 @@ impl SheetPaint<'_> {
                 }
                 _ => {}
             }
+            if bottom < self.bounds.bottom {
+                self.write(
+                    &super::access::deleted_label(sidebar.deleted),
+                    20.0,
+                    bottom + 14.0,
+                    muted,
+                    false,
+                );
+                let undo = self.write("Undo", 20.0, bottom + 34.0, ink, false);
+                let line = self.grid.snap(bottom + 51.0);
+                self.fill(rect(20.0, line, 20.0 + undo, line + edge), ink);
+            }
             self.device.SetTransform(&Matrix3x2::identity());
             self.device.PopAxisAlignedClip();
+        }
+    }
+
+    unsafe fn draw_delete(
+        &self,
+        sidebar: &Sidebar,
+        slot: usize,
+        (x, y): (f32, f32),
+        backing: Rgb,
+        theme: Theme,
+    ) {
+        let hovered = sidebar.hover == Some(Hit::Page(slot));
+        let pressed = sidebar.pressed == Some((Some(slot), true));
+        let (circle, glyph) = if hovered && pressed {
+            (self.tone(theme, Role::Text, 0x6B, 0x9A), self.paper(theme))
+        } else if hovered && sidebar.over && sidebar.pressed.is_none() {
+            (self.ink(theme), self.paper(theme))
+        } else {
+            let circle = if sidebar.pages.selected.contains(&slot) {
+                self.paper(theme)
+            } else {
+                self.tone(theme, Role::Paper, 0xEB, 0x33)
+            };
+            (circle, self.tone(theme, Role::Button, 0x48, 0xC0))
+        };
+        let shown = sidebar.hover_alpha(Hit::Page(slot));
+        unsafe {
+            self.set(blend(backing, circle, shown));
+            self.device.FillEllipse(&ellipse(x, y, 10.0), self.brush);
+            self.set(blend(backing, glyph, shown));
+            for path in TRASH {
+                for ends in path.windows(2) {
+                    let at = |(dx, dy): (f32, f32)| point(x - 6.0 + dx, y - 6.0 + dy);
+                    self.device
+                        .DrawLine(at(ends[0]), at(ends[1]), self.brush, 1.1, self.rounded);
+                }
+            }
         }
     }
 
@@ -1515,6 +1635,24 @@ impl SheetPaint<'_> {
 }
 
 const ARROW: f32 = 14.0;
+const TRASH: [&[(f32, f32)]; 5] = [
+    &[(1.6, 3.1), (10.4, 3.1)],
+    &[(4.5, 3.1), (4.5, 1.7), (7.5, 1.7), (7.5, 3.1)],
+    &[(2.6, 3.1), (3.1, 10.3), (8.9, 10.3), (9.4, 3.1)],
+    &[(4.9, 5.2), (4.9, 8.3)],
+    &[(7.1, 5.2), (7.1, 8.3)],
+];
+
+fn measure(factory: &IDWriteFactory, format: &IDWriteTextFormat, text: &str, bold: bool) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    word_layout(factory, format, text, 2_000.0, bold).map_or(0.0, |(layout, _)| {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        let _ = unsafe { layout.GetMetrics(&mut metrics) };
+        metrics.widthIncludingTrailingWhitespace
+    })
+}
 
 pub(super) fn title_left(center: f32, sidebar: f32) -> f32 {
     (center + 28.0).max(sidebar + 20.0)
@@ -1898,7 +2036,7 @@ mod tests {
             {
                 let mut state = state.borrow_mut();
                 state.theme = theme;
-                state.show_title = false;
+                state.show_title = name.starts_with("two-pages-deleted");
             }
             state.borrow().print(canvas.dc, grid, false).unwrap();
             let pixels = canvas.pixels((grid.width * grid.height) as usize);
@@ -2260,6 +2398,188 @@ mod tests {
             .change_margins(hwnd, super::super::MarginMode::Original);
         wait_for_reader(&state, hwnd);
         assert_eq!(crop(&state.borrow()), original);
+
+        state
+            .borrow_mut()
+            .load(hwnd, directory.join("hott-reference.pdf"));
+        wait_for_reader(&state, hwnd);
+        resize_window(hwnd, Grid::read(hwnd), 680.0, 912.0);
+        state.borrow_mut().toggle_sidebar(hwnd);
+        let grid = Grid::read(hwnd);
+        {
+            let mut state = state.borrow_mut();
+            state.jump_to(hwnd, 28);
+            state.paint(hwnd, grid, false);
+            state.sidebar.page_scroll = 26.0 * 235.0;
+            state.schedule_reader(grid);
+        }
+        wait_for_reader(&state, hwnd);
+        println!(
+            "HoTT can lose pages: {:?}",
+            state.borrow().editable.as_ref()
+        );
+        state.borrow_mut().sidebar.deletable = true;
+        let place = |x: f32, y: f32| windows::Win32::Foundation::POINT {
+            x: grid.px(x),
+            y: grid.px(y),
+        };
+        let hover = |x, y| {
+            let mut state = state.borrow_mut();
+            let hit = state.point_sidebar(grid, place(x, y));
+            state.sidebar.set_hover(hit);
+            state.advance_chrome(hwnd, f64::INFINITY);
+        };
+        let icon = {
+            let state = state.borrow();
+            let Sheet::Pdf(pdf) = &state.sheet else {
+                unreachable!()
+            };
+            state.icon_center(grid, 26, pdf.layout.page(26))
+        };
+        println!("delete icon center: {icon:?}");
+        assert!((icon.0 - 130.0).abs() <= 1.0 && icon.1 == 281.0);
+        for (selected, y, menu_at, names) in [
+            (
+                Vec::new(),
+                0.0,
+                170.0,
+                [
+                    "page-hovered",
+                    "delete-icon-hovered",
+                    "right-click-one-page",
+                ],
+            ),
+            (
+                vec![26, 27],
+                235.0,
+                400.0,
+                [
+                    "hovered-in-a-selection",
+                    "delete-icon-hovered-in-a-selection",
+                    "right-click-two-pages",
+                ],
+            ),
+        ] {
+            state.borrow_mut().sidebar.pages.selected = selected.into_iter().collect();
+            for theme in [Theme::Light, Theme::Dark] {
+                hover(149.0, 163.0 + y);
+                capture(names[0], theme);
+                {
+                    let mut state = state.borrow_mut();
+                    let slot = if y == 0.0 { 26 } else { 27 };
+                    let label = state.sidebar.delete_label(slot, state.pdf_count()).unwrap();
+                    let pages = state.sidebar.pages.targets(slot);
+                    super::super::menu::show_delete(
+                        hwnd,
+                        &mut state,
+                        place(150.0, menu_at),
+                        label,
+                        pages,
+                    );
+                }
+                capture(names[2], theme);
+                state.borrow_mut().menu = None;
+                hover(icon.0, icon.1 + y);
+                assert!(state.borrow().sidebar.over);
+                capture(names[1], theme);
+            }
+        }
+        {
+            let mut state = state.borrow_mut();
+            state.contrast = Some(super::super::contrast::NIGHT_SKY);
+            state.painter.reset_target();
+        }
+        capture("high-contrast-delete", Theme::Light);
+        {
+            let mut state = state.borrow_mut();
+            state.contrast = None;
+            state.painter.reset_target();
+            state.editable = Some(Ok(()));
+            assert!(state.press_icon(grid, place(icon.0, icon.1 + 235.0)));
+            state.sidebar.pressed = None;
+            let pages = state.sidebar.pages.targets(27);
+            state.delete_pages(hwnd, &pages);
+            assert_eq!(state.pdf_count(), 476);
+            assert!(state.unsaved() && state.sidebar.hover.is_none());
+            state.sidebar.pointer = Some((icon.0, icon.1 + 235.0));
+            assert!(
+                state
+                    .point_sidebar(grid, place(icon.0, icon.1 + 235.0))
+                    .is_none()
+            );
+            state.advance_chrome(hwnd, f64::INFINITY);
+            state.jump_to(hwnd, 26);
+            state.paint(hwnd, grid, false);
+            state.sidebar.page_scroll = 25.0 * 235.0;
+            state.schedule_reader(grid);
+        }
+        wait_for_reader(&state, hwnd);
+        for theme in [Theme::Light, Theme::Dark] {
+            capture("two-pages-deleted", theme);
+        }
+        {
+            let mut state = state.borrow_mut();
+            assert!(state.sidebar_hit(grid, place(30.0, 912.0 - 30.0)) == Some(SideHit::Undo));
+            state.follow_sidebar(hwnd, SideHit::Undo);
+            assert_eq!(state.pdf_count(), 478);
+            assert!(!state.unsaved());
+            state.toggle_sidebar(hwnd);
+        }
+        wait_for_reader(&state, hwnd);
+
+        let folder = directory.join(format!("save-fixtures-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let made_up = folder.join("made up.pdf");
+        std::fs::copy(directory.join("Pages.pdf"), &made_up).unwrap();
+        let count = |path: &std::path::Path| {
+            crate::document::FixedPdf::open(path, None)
+                .unwrap()
+                .pages()
+                .len()
+        };
+        let remove_first = || {
+            let mut state = state.borrow_mut();
+            assert!(state.editable.as_ref().is_some_and(|result| result.is_ok()));
+            state.delete_pages(hwnd, &std::collections::BTreeSet::from([0]));
+        };
+        state.borrow_mut().load(hwnd, made_up.clone());
+        wait_for_reader(&state, hwnd);
+        remove_first();
+        assert_eq!(count(&made_up), 3);
+        state.borrow_mut().save(hwnd);
+        assert!(!state.borrow().commands()[1] && !state.borrow().commands()[2]);
+        wait_for_reader(&state, hwnd);
+        assert_eq!((count(&made_up), state.borrow().pdf_count()), (2, 2));
+        assert!(!state.borrow().unsaved() && !state.borrow().busy());
+
+        let copy = folder.join("copy.pdf");
+        remove_first();
+        for _ in 0..2 {
+            state.borrow_mut().save_copy(hwnd, copy.clone());
+            wait_for_reader(&state, hwnd);
+            assert_eq!((count(&copy), count(&made_up)), (1, 2));
+            assert_eq!(state.borrow().name, "copy.pdf");
+            assert!(!state.borrow().unsaved());
+            state.borrow_mut().load(hwnd, made_up.clone());
+            wait_for_reader(&state, hwnd);
+            remove_first();
+        }
+        let changed = std::fs::read(directory.join("Pages.pdf")).unwrap();
+        std::fs::write(&made_up, &changed).unwrap();
+        state.borrow_mut().save(hwnd);
+        wait_for_reader(&state, hwnd);
+        assert_eq!(std::fs::read(&made_up).unwrap(), changed);
+        {
+            let mut state = state.borrow_mut();
+            assert!(state.unsaved() && !state.busy());
+            assert_eq!(state.pdf_count(), 1);
+            let (title, text) = state.alert.take().unwrap();
+            assert_eq!(title, "The PDF wasn’t saved");
+            assert!(text.starts_with("Another app changed this file"));
+            state.saves.edits.clear();
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        std::fs::remove_dir_all(&folder).unwrap();
 
         let headed = directory.join("Headed.docx");
         {
@@ -2628,6 +2948,9 @@ mod tests {
                 caption_alpha: None,
                 sheet: &Sheet::Empty,
                 name: "",
+                note: "",
+                unsaved: false,
+                commands: [false; 8],
                 center,
                 active: true,
                 hover: None,

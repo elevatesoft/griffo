@@ -39,9 +39,11 @@ pub(super) const MAXIMIZE: i32 = 9;
 pub(super) const CLOSE: i32 = 10;
 pub(super) const PAGES: i32 = 11;
 pub(super) const CONTENTS: i32 = 12;
+pub(super) const UNDO: i32 = 13;
 pub(super) const MENU_BASE: i32 = 20;
 pub(super) const ZOOM_BASE: i32 = 30;
 const PAGE_BASE: i32 = 100;
+const DELETE_BASE: i32 = 500_000;
 const OUTLINE_BASE: i32 = 1_000_000;
 const PANEL_BASE: i32 = 2_000_000;
 
@@ -49,7 +51,8 @@ pub(super) fn sidebar_hit(id: i32, state: &State) -> Option<sidebar::Hit> {
     match id {
         PAGES => Some(sidebar::Hit::Tab(sidebar::Tab::Pages)),
         CONTENTS if state.sidebar.has_outline() => Some(sidebar::Hit::Tab(sidebar::Tab::Contents)),
-        PAGE_BASE..OUTLINE_BASE if state.sidebar.tab == Some(sidebar::Tab::Pages) => {
+        UNDO if state.sidebar.footer.goal > 0.0 => Some(sidebar::Hit::Undo),
+        PAGE_BASE..DELETE_BASE if state.sidebar.tab == Some(sidebar::Tab::Pages) => {
             let slot = (id - PAGE_BASE) as usize;
             (slot < state.pdf_count()).then_some(sidebar::Hit::Page(slot))
         }
@@ -61,6 +64,12 @@ pub(super) fn sidebar_hit(id: i32, state: &State) -> Option<sidebar::Hit> {
             .map(sidebar::Hit::Outline),
         _ => None,
     }
+}
+
+pub(super) fn delete_slot(id: i32) -> Option<usize> {
+    (DELETE_BASE..OUTLINE_BASE)
+        .contains(&id)
+        .then_some((id - DELETE_BASE) as usize)
 }
 
 struct Node {
@@ -259,7 +268,8 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
             let label = if state.name.is_empty() {
                 "File menu".into()
             } else {
-                format!("{}, file menu", state.name)
+                let edited = if state.unsaved() { ", edited" } else { "" };
+                format!("{}{edited}, file menu", state.name)
             };
             add(
                 FILE,
@@ -326,6 +336,19 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                         );
                     }
                 }
+                let footer = state.sidebar.footer_height();
+                if footer >= 64.0 {
+                    let top = height - footer;
+                    add(
+                        UNDO,
+                        &format!("Undo, {}", deleted_label(state.sidebar.deleted)),
+                        button,
+                        (12.0, top + 30.0, 64.0_f32.min(sidebar), top + 58.0),
+                        true,
+                        true,
+                    );
+                }
+                let list_bottom = height - footer;
                 match (&state.sheet, state.sidebar.tab) {
                     (Sheet::Pdf(pdf), Some(sidebar::Tab::Pages)) => {
                         for slot in state.sidebar.visible(grid, pdf.layout.len()) {
@@ -342,10 +365,27 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                                 PAGE_BASE + slot as i32,
                                 &name,
                                 UIA_ListItemControlTypeId,
-                                (l.max(0.0), t.max(64.0), r.min(sidebar), b.min(height)),
+                                (l.max(0.0), t.max(64.0), r.min(sidebar), b.min(list_bottom)),
                                 true,
                                 true,
                             );
+                            if let Some(label) = state.sidebar.delete_label(slot, pdf.layout.len())
+                            {
+                                let (x, y) = state.icon_center(grid, slot, pdf.layout.page(slot));
+                                add(
+                                    DELETE_BASE + slot as i32,
+                                    &format!("{label}, page {}", slot + 1),
+                                    button,
+                                    (
+                                        x - 12.0,
+                                        (y - 12.0).max(64.0),
+                                        (x + 12.0).min(sidebar),
+                                        (y + 12.0).min(list_bottom),
+                                    ),
+                                    false,
+                                    true,
+                                );
+                            }
                         }
                     }
                     (_, Some(sidebar::Tab::Contents)) => {
@@ -353,7 +393,7 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                             sidebar::Sidebar::contents_top(matches!(&state.sheet, Sheet::Pdf(_)));
                         for row in &state.sidebar.rows {
                             let y = top + row.y - state.sidebar.outline_scroll;
-                            if y + row.height <= top || y >= height {
+                            if y + row.height <= top || y >= list_bottom {
                                 continue;
                             }
                             let name = row.number.as_ref().map_or_else(
@@ -364,7 +404,12 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                                 OUTLINE_BASE + row.entry as i32,
                                 &name,
                                 UIA_TreeItemControlTypeId,
-                                (row.x, y.max(top), sidebar, (y + row.height).min(height)),
+                                (
+                                    row.x,
+                                    y.max(top),
+                                    sidebar,
+                                    (y + row.height).min(list_bottom),
+                                ),
                                 row.slot.is_some(),
                                 row.slot.is_some(),
                             );
@@ -403,8 +448,9 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
         if let Some(menu) = &state.menu {
             let (x, y) = menu.origin(grid, title_left);
             let left = x + menu::INSET;
-            for (index, (label, shortcut, top)) in menu::ROWS.into_iter().enumerate() {
-                let on = menu::enabled(index, &state.sheet);
+            let commands = state.commands();
+            for (index, (label, shortcut, top)) in menu.rows().into_iter().enumerate() {
+                let on = menu.on(index, &commands);
                 let name = if index == menu::ZOOM
                     && let Sheet::Pdf(pdf) = &state.sheet
                 {
@@ -414,7 +460,7 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                 } else {
                     format!("{label} {shortcut}")
                 };
-                let right = x + menu::WIDTH - menu::INSET;
+                let right = x + menu.size().0 - menu::INSET;
                 add(
                     MENU_BASE + index as i32,
                     &name,
@@ -451,6 +497,14 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
         true,
     );
     Snapshot { nodes, focus: ROOT }
+}
+
+pub(super) fn deleted_label(count: usize) -> String {
+    if count == 1 {
+        "1 page deleted".into()
+    } else {
+        format!("{count} pages deleted")
+    }
 }
 
 struct PanelNode {

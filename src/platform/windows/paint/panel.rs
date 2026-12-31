@@ -429,14 +429,22 @@ impl SheetPaint<'_> {
     }
 
     pub(super) unsafe fn write(&self, text: &str, x: f32, y: f32, rgb: Rgb, bold: bool) -> f32 {
+        unsafe { self.write_as(self.body, text, x, y, rgb, bold) }
+    }
+
+    pub(super) unsafe fn write_as(
+        &self,
+        format: &IDWriteTextFormat,
+        text: &str,
+        x: f32,
+        y: f32,
+        rgb: Rgb,
+        bold: bool,
+    ) -> f32 {
         unsafe {
-            let Ok((layout, width)) = word_layout(
-                self.text,
-                self.body,
-                text,
-                self.bounds.right - x - 16.0,
-                bold,
-            ) else {
+            let Ok((layout, width)) =
+                word_layout(self.text, format, text, self.bounds.right - x - 16.0, bold)
+            else {
                 return 0.0;
             };
             self.set(rgb);

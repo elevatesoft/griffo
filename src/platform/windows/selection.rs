@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use crate::{
     document::{Glyph, PageRect},
@@ -17,6 +20,7 @@ pub(super) struct Selection {
     start: Point,
     end: Point,
     glyphs: BTreeMap<usize, Vec<Glyph>>,
+    pub deleted: BTreeSet<usize>,
 }
 
 impl Selection {
@@ -25,6 +29,7 @@ impl Selection {
             start: point,
             end: point,
             glyphs: BTreeMap::new(),
+            deleted: BTreeSet::new(),
         }
     }
 
@@ -38,7 +43,8 @@ impl Selection {
 
     pub fn next_page(&self) -> Option<usize> {
         let (first, last) = self.pdf_ends()?;
-        (first.0..=last.0).find(|page| !self.glyphs.contains_key(page))
+        (first.0..=last.0)
+            .find(|page| !self.glyphs.contains_key(page) && !self.deleted.contains(page))
     }
 
     pub fn receive(&mut self, page: usize, glyphs: Vec<Glyph>) {

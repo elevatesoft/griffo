@@ -13,6 +13,7 @@ fn main() {
         "windows/Griffo.rc",
         "windows/Griffo.ico",
         "windows/Griffo-dark.ico",
+        "windows/Griffo.manifest",
         "Cargo.lock",
     ] {
         println!("cargo:rerun-if-changed={path}");

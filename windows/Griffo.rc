@@ -2,6 +2,7 @@
 
 1 ICON "Griffo.ico"
 2 ICON "Griffo-dark.ico"
+1 24 "Griffo.manifest"
 
 101 DIALOGEX 0, 0, 216, 104
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
