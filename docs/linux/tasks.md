@@ -1,6 +1,6 @@
 # Linux implementation sequence
 
-Use an x86_64 Ubuntu 24.04 Codex Cloud environment; select branch `griffo/linux-handoff` **once the shared reader is included**, and set Custom Setup to `bash docs/linux/setup-codex.sh`. Setup needs network for Ubuntu, pinned Rust and the locked registry graph. Agent steps are offline. If an environment cache predates a changed lockfile, re-run that setup as the maintenance script or reset the cache. Setup and agent phases must share the same persistent home and Cargo cache. Do not use `cargo update`, optional network fetches or new crates in the offline phase. If a dependency genuinely changes, update the lock in an authorized network-enabled setup and re-prove the offline checks. No Linux desktop or external design tool access is needed for the steps below.
+Use an x86_64 Ubuntu 24.04 Codex Cloud environment; select branch `griffo/linux-handoff` and set Custom Setup to `bash docs/linux/setup-codex.sh`. Setup needs network for Ubuntu, pinned Rust and the locked registry graph. Agent steps are offline. If an environment cache predates a changed lockfile, re-run that setup as the maintenance script or reset the cache. Setup and agent phases must share the same persistent home and Cargo cache. Do not use `cargo update`, optional network fetches or new crates in the offline phase. If a dependency genuinely changes, update the lock in an authorized network-enabled setup and re-prove the offline checks. No Linux desktop or external design tool access is needed for the steps below.
 
 The app-only branch is `griffo/linux`. The handoff branch contains the same shell plus development references; **never merge it into `griffo/linux` or `main`**. Keep deliverable source changes separate from handoff-only files and test captures.
 
@@ -16,11 +16,11 @@ cargo check --locked --target "$target"
 cargo test --locked --target "$target"
 ```
 
-Keep the pin in `rust-toolchain.toml`. Use `route.md` and count the actual locked graph. The starting shell has a native window, menu, Open and Show in Folder, Preferences, About, Licenses, GTK label shaping, and a theme reveal. A file selection does not render a document until the reader is wired. Save, edit and print/find/zoom actions are not implemented in this shell. It was cross-type-checked on macOS without GTK library probing; native linking, Linux unit test execution, desktop behavior and visual fidelity are not yet verified. Record baseline shared-module warnings separately from warnings in new code. The repository's `scripts/ci.sh` contains Mac-only app checks and is not the Linux test runner.
+Keep the pin in `rust-toolchain.toml`. Use `route.md` and count the actual locked graph. The baseline reads PDFs via the shared worker/layout and DOCX, RTF, Markdown and text via the native GTK text view. It wires scroll, Pages and flow Contents, find, copy, screen-only margins, and open/recovery. It was cross-type-checked on macOS without GTK library probing; native linking, Linux unit test execution, desktop behavior and visual fidelity are not yet verified. Save, page deletion, print and zoom are disabled. PDF Contents stays empty until the shared outline implementation is separately integrated. Treat GTK input, display behavior, mixed-style flow layout and page-shape fidelity as unverified. Record baseline shared-module warnings separately from warnings in new code. The repository's `scripts/ci.sh` contains Mac-only app checks and is not the Linux test runner.
 
 ## 2. Native shell, input and headless smoke
 
-Verify the GTK shell and finish the document canvas and final title-strip states as the reader comes online. Check desktop button order, keyboard focus/shortcuts, native close/drag/resize and server-decoration negotiation (`GTK_CSD=0` explicitly uses the no-buttons layout). Expose UI controls as actual accessible widgets/actions. Build and stage the debug binary and installation data without a system install:
+Verify the GTK shell, document canvas and title-strip states. Check desktop button order, keyboard focus/shortcuts, native close/drag/resize and server-decoration negotiation (`GTK_CSD=0` explicitly uses the no-buttons layout). Expose UI controls as actual accessible widgets/actions. Build and stage the debug binary and installation data without a system install:
 
 ```bash
 cargo build --locked --target "$target"
@@ -75,9 +75,24 @@ Kiosk Weston is a protocol/map/render smoke, not a window placement reference. A
 
 Use the staged binary for About captures too. For an unstaged binary, set `GRIFFO_LINUX_LICENSES_DIR` to `$stage/share/griffo/licenses`. Compare the notice manifest with the locked **Linux** normal runtime dependency graph, not the Mac sample text or build-only proc macros. The SVG loader is supplied by the system `librsvg2-common` package. With a temporary `XDG_CONFIG_HOME`, change the accent, custom color and interface font, relaunch and verify that they persisted. Traverse Preferences → About → Licenses and back by keyboard; check that expanding one notice closes the previous one, and that the notice body can be selected.
 
-## 3. Integrate shared reader and platform services
+## 3. Verify the reader and file flows
 
-Use `architecture.md`. Enable common flow parsing through the agreed extraction, but keep native text shaping/selection, read-only PDF rendering and file dialogs in the shell. Connect an Open-with/command-line file, Open, drag-and-drop, print, WM close, and cancel/failure paths. Implement the title menu, sidebar/outline/find, preferences, all three margins, document errors and the no-buttons layout. Use fresh temporary XDG config in checks. Add unit tests for position/index conversion, mode/crop intent, viewport anchor with sidebar and disabled file actions. Under virtual displays open synthetic PDF, DOCX, RTF, Markdown and text plus truncated/unsupported examples; verify first draw, find wraps with counts, selection/copy, resize and stable scroll position. Test the GTK file chooser fallback without claiming that it proves portal selection. Enable edits and save only after the independent verifier/publication tests in `architecture.md`; otherwise exercise the refusal and state that editing is gated.
+Use `architecture.md`. Keep native text shaping/selection, read-only drawing, GTK main-thread wakeups and file dialogs in the shell. Generate the original, redistributable fixtures and isolate the preferences used for the checks:
+
+```bash
+test_home="$(mktemp -d)"
+export XDG_CONFIG_HOME="$test_home/config"
+mkdir -p "$XDG_CONFIG_HOME"
+fixtures="$test_home/fixtures"
+python3 docs/linux/make-fixtures.py "$fixtures"
+```
+
+1. Open `pages.pdf` by command-line or Open With, then try the native chooser and file drop. Scroll via wheel/touchpad, keyboard and scrollbar. Verify three pages, position, one-pixel separators, rounded geometry and a stable first visible source line on resize.
+2. Exercise Pages thumbnail jumps and the flow Contents rows. Verify text does not jump when a window opens/closes the sidebar. The current GTK request grows the window when allowed; leftward X11 placement, tiling, actual animated resize, and the approved final sidebar geometry still need native work and proof.
+3. In `pages.pdf`, find `needle`: three hits total, wrap in both directions, no stale result when changing the query, and clear highlighting on Escape. Repeat in the flowing documents; use the field, Return, Shift+Return and Ctrl+G.
+4. Select and copy text in both directions within a PDF page, then copy a multiline selection from flow using the native clipboard. Open another file before an outstanding search completes and verify no selection, marker or raster survives the switch.
+5. Switch all three PDF margin modes without moving the top visible source line. Check full-page fallback for content that touches the edge, and that the layout, search and selection still agree on trimmed pages. Thumbnails and flow text must not change with PDF margin preferences.
+6. Open `sample.docx`, `sample.rtf`, `sample.md` and `sample.txt`, plus `truncated.pdf` and `unsupported.odp`. Verify first paint, native text flow, copy, the correct error screen, and recovery via Show in Folder or the associated app. Replace the damaged file with a complete PDF and check the file-monitor retry. Use a synthetic password-protected PDF separately if available. The GTK chooser fallback is not proof of a working GNOME/KDE portal. Save and page deletion stay off.
 
 ## 4. Theme containment and pixel checks
 
