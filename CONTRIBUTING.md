@@ -44,7 +44,7 @@ It uses the size-optimized `windows-release` profile and enforces an 8 MiB
 executable limit. The executable is at
 `target\x86_64-pc-windows-msvc\windows-release\griffo.exe`. On Windows,
 Griffo opens every supported format, deletes PDF pages and saves the result.
-Print isn’t available yet.
+There is no Print command.
 
 To check the Windows code from a Mac, add the Rust target and set
 `RC=/usr/bin/true`. This skips the icon and manifest, so it can’t replace a

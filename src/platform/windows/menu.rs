@@ -17,17 +17,17 @@ use super::{
 };
 
 const WIDTH: f32 = 264.0;
-const HEIGHT: f32 = 284.0;
+const HEIGHT: f32 = 252.0;
 pub(super) const INSET: f32 = 5.0;
 pub(super) const ROW: f32 = 32.0;
 
 const OPEN: usize = 0;
 const SAVE: usize = 1;
 const SAVE_AS: usize = 2;
-const REVEAL: usize = 4;
-const FIND: usize = 5;
-pub(super) const ZOOM: usize = 6;
-const SETTINGS: usize = 7;
+const REVEAL: usize = 3;
+const FIND: usize = 4;
+pub(super) const ZOOM: usize = 5;
+const SETTINGS: usize = 6;
 
 pub(super) const ZOOMS: [(&str, Option<f64>, f32, f32); 3] = [
     ("Zoom out", Some(0.8), 128.0, 160.0),
@@ -35,15 +35,14 @@ pub(super) const ZOOMS: [(&str, Option<f64>, f32, f32); 3] = [
     ("Zoom in", Some(1.25), 220.0, 252.0),
 ];
 
-pub(super) const ROWS: [(&str, &str, f32); 8] = [
+pub(super) const ROWS: [(&str, &str, f32); 7] = [
     ("Open…", "Ctrl+O", 5.0),
     ("Save", "Ctrl+S", 37.0),
     ("Save as…", "Ctrl+Shift+S", 69.0),
-    ("Print…", "Ctrl+P", 101.0),
-    ("Show in File Explorer", "", 133.0),
-    ("Find…", "Ctrl+F", 174.0),
-    ("Zoom", "", 206.0),
-    ("Settings", "Ctrl+,", 247.0),
+    ("Show in File Explorer", "", 101.0),
+    ("Find…", "Ctrl+F", 142.0),
+    ("Zoom", "", 174.0),
+    ("Settings", "Ctrl+,", 215.0),
 ];
 
 pub(super) type Commands = [bool; ROWS.len()];
@@ -355,39 +354,39 @@ mod tests {
 
     #[test]
     fn keys_move_both_ways_and_space_does_what_enter_does() {
-        let on: Commands = std::array::from_fn(|row| row != 3);
+        let on: Commands = std::array::from_fn(|row| row != REVEAL);
         let key = |key: u16, shift, selected| step(key, shift, &menu(selected, false), &on);
         assert_eq!(key(VK_TAB.0, false, Some(2)), Step::Select(Some(4)));
         assert_eq!(key(VK_TAB.0, true, Some(4)), Step::Select(Some(2)));
-        assert_eq!(key(VK_TAB.0, true, Some(0)), Step::Select(Some(7)));
+        assert_eq!(key(VK_TAB.0, true, Some(0)), Step::Select(Some(6)));
         for run in [VK_RETURN.0, VK_SPACE.0] {
             assert_eq!(key(run, false, Some(1)), Step::Run(1));
             assert_eq!(key(run, false, Some(ZOOM)), Step::Zoom(None));
             assert_eq!(key(run, false, None), Step::Stay);
             assert_eq!(
-                step(run, false, &menu(Some(0), true), &[false; 8]),
+                step(run, false, &menu(Some(0), true), &[false; 7]),
                 Step::Run(0)
             );
         }
         let delete = menu(None, true);
         assert_eq!(delete.size(), (160.0, 42.0));
         assert_eq!(row_at(&delete, 80.0, 20.0), Some(0));
-        assert_eq!(next(None, true, &delete, &[false; 8]), Some(0));
+        assert_eq!(next(None, true, &delete, &[false; 7]), Some(0));
     }
 
     #[test]
     fn rows_fill_the_drawn_menu_and_skip_unavailable_commands() {
-        assert_eq!(ROWS[7].2 + ROW + 5.0, HEIGHT);
+        assert_eq!(ROWS[6].2 + ROW + 5.0, HEIGHT);
         let menu = menu(None, false);
         assert_eq!(row_at(&menu, 130.0, 5.0), Some(0));
-        assert_eq!(row_at(&menu, 130.0, 164.9), Some(4));
-        assert_eq!(row_at(&menu, 130.0, 169.0), None);
+        assert_eq!(row_at(&menu, 130.0, 132.9), Some(3));
+        assert_eq!(row_at(&menu, 130.0, 137.0), None);
         assert_eq!(row_at(&menu, 3.0, 20.0), None);
         let empty: Commands = std::array::from_fn(|row| enabled(row, &Sheet::Empty));
         assert!((1..=3).all(|row| !enabled(row, &Sheet::Empty)));
-        assert_eq!(next(Some(0), true, &menu, &empty), Some(7));
-        assert_eq!(next(Some(7), true, &menu, &empty), Some(0));
+        assert_eq!(next(Some(0), true, &menu, &empty), Some(6));
+        assert_eq!(next(Some(6), true, &menu, &empty), Some(0));
         assert_eq!(next(None, true, &menu, &empty), Some(0));
-        assert_eq!(next(None, false, &menu, &empty), Some(7));
+        assert_eq!(next(None, false, &menu, &empty), Some(6));
     }
 }
