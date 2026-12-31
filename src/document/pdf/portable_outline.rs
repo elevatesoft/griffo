@@ -3,19 +3,27 @@ use std::collections::{HashMap, HashSet};
 use hayro::hayro_syntax::{
     Pdf,
     object::{Array, Dict, MaybeRef, Name, Number, Object, ObjectIdentifier, String as PdfString},
+    reader::{Reader as SyntaxReader, ReaderExt},
+    xref::XRef,
 };
 
 use super::OutlineEntry;
 
 const MAX_DEPTH: usize = 32;
 const MAX_ENTRIES: usize = 20_000;
+const MAX_DISPLAY_NAMES: usize = 100_000;
+const MAX_NAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn read(pdf: &Pdf) -> Vec<OutlineEntry> {
-    inspect(pdf).0
+    inspect_with(pdf, false).0
 }
 
 pub(super) fn inspect(pdf: &Pdf) -> (Vec<OutlineEntry>, bool) {
-    let Some(targets) = Destinations::new(pdf) else {
+    inspect_with(pdf, true)
+}
+
+fn inspect_with(pdf: &Pdf, strict: bool) -> (Vec<OutlineEntry>, bool) {
+    let Some(targets) = Destinations::with_policy(pdf, strict) else {
         return (Vec::new(), false);
     };
     let Some(outline) = targets.root.get::<Dict<'_>>(b"Outlines") else {
@@ -92,32 +100,46 @@ impl Reader<'_> {
 }
 
 pub(super) struct Destinations<'a> {
+    xref: &'a XRef,
     root: Dict<'a>,
     pages: HashMap<ObjectIdentifier, usize>,
+    page_count: usize,
     named: Option<Names>,
+    strict: bool,
 }
 
-#[derive(Default)]
 struct Names {
-    targets: HashMap<Vec<u8>, Target>,
-    invalid: bool,
+    targets: HashMap<Vec<u8>, Option<Target>>,
+    seen: HashSet<ObjectIdentifier>,
+    remaining: usize,
+    bytes: usize,
+    incomplete: bool,
 }
 
 #[derive(Clone)]
 pub(super) struct Target {
     pub page: usize,
+    view: Option<View>,
+}
+
+#[derive(Clone, PartialEq)]
+struct View {
     mode: Vec<u8>,
     point: [Option<Number>; 4],
 }
 
 impl Target {
     pub(super) fn same_view(&self, other: &Self) -> bool {
-        self.mode == other.mode && self.point == other.point
+        self.view.is_some() && self.view == other.view
     }
 }
 
 impl<'a> Destinations<'a> {
     pub(super) fn new(pdf: &'a Pdf) -> Option<Self> {
+        Self::with_policy(pdf, true)
+    }
+
+    fn with_policy(pdf: &'a Pdf, strict: bool) -> Option<Self> {
         let xref = pdf.xref();
         let root = xref.get::<Dict<'_>>(xref.root_id())?;
         let pages = pdf
@@ -127,9 +149,12 @@ impl<'a> Destinations<'a> {
             .filter_map(|(index, page)| Some((page.raw().obj_id()?, index)))
             .collect();
         Some(Self {
+            xref,
             root,
             pages,
+            page_count: pdf.pages().len(),
             named: None,
+            strict,
         })
     }
 
@@ -157,89 +182,183 @@ impl<'a> Destinations<'a> {
         let name: &[u8] = match &destination {
             Object::Name(name) => {
                 let dests = self.root.get::<Dict<'_>>(b"Dests")?;
-                return page_for(dests.get::<Object<'_>>(name.as_ref())?, &self.pages);
+                return self.page_for(dests.get::<Object<'_>>(name.as_ref())?);
             }
             Object::String(name) => name.as_bytes(),
-            _ => return page_for(destination, &self.pages),
+            _ => return self.page_for(destination),
         };
-        self.named
-            .get_or_insert_with(|| {
-                let mut indexed = Names::default();
-                if let Some(tree) = self
-                    .root
-                    .get::<Dict<'_>>(b"Names")
-                    .and_then(|names| names.get::<Dict<'_>>(b"Dests"))
-                {
-                    let mut remaining = MAX_ENTRIES;
-                    indexed.invalid =
-                        index_names(&tree, 0, &mut remaining, &self.pages, &mut indexed.targets)
-                            .is_none();
+        if self.named.is_none() {
+            let mut indexed = Names {
+                targets: HashMap::new(),
+                seen: HashSet::new(),
+                remaining: if self.strict {
+                    MAX_ENTRIES
+                } else {
+                    MAX_DISPLAY_NAMES
+                },
+                bytes: MAX_NAME_BYTES,
+                incomplete: false,
+            };
+            if let Some(tree) = self
+                .root
+                .get::<Dict<'_>>(b"Names")
+                .and_then(|names| names.get::<Dict<'_>>(b"Dests"))
+                && !self.index_names(&tree, 0, &mut indexed)
+            {
+                indexed.targets.clear();
+            }
+            self.named = Some(indexed);
+        }
+        let indexed = self.named.as_ref()?;
+        if self.strict && indexed.incomplete {
+            return None;
+        }
+        indexed.targets.get(name)?.clone()
+    }
+
+    fn resolve_raw<'b>(&'b self, value: MaybeRef<Object<'b>>) -> Option<Object<'b>> {
+        match value {
+            MaybeRef::Ref(reference) => self.xref.get(reference.into()),
+            MaybeRef::NotRef(value) => Some(value),
+        }
+    }
+
+    fn index_names(&self, tree: &Dict<'_>, depth: usize, indexed: &mut Names) -> bool {
+        if depth == MAX_DEPTH {
+            indexed.incomplete = true;
+            return true;
+        }
+        if !indexed.spend() {
+            return false;
+        }
+        if let Some(names) = tree.get::<Array<'_>>(b"Names") {
+            let mut pairs = names.raw_iter();
+            let mut count = 0;
+            while let Some(key) = pairs.next() {
+                if !indexed.spend() {
+                    return false;
                 }
-                indexed
-            })
-            .get(name)
+                let Some(value) = pairs.next() else {
+                    indexed.incomplete = true;
+                    break;
+                };
+                count += 2;
+                let Some(key) = self.resolve_raw(key).and_then(Object::into_string) else {
+                    indexed.incomplete = true;
+                    continue;
+                };
+                if key.len() > 4096 {
+                    indexed.incomplete = true;
+                    continue;
+                }
+                let Some(bytes) = indexed.bytes.checked_sub(key.len()) else {
+                    return false;
+                };
+                indexed.bytes = bytes;
+                let target = self
+                    .resolve_raw(value)
+                    .and_then(|value| self.page_for(value));
+                indexed.incomplete |= target.is_none();
+                match indexed.targets.entry(key.as_bytes().to_owned()) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(target);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        indexed.incomplete = true;
+                        entry.insert(None);
+                    }
+                }
+            }
+            indexed.incomplete |= self.strict && array_len(&names) != Some(count);
+        } else {
+            indexed.incomplete |= tree.contains_key(b"Names");
+        }
+        if let Some(kids) = tree.get::<Array<'_>>(b"Kids") {
+            let mut count = 0;
+            for kid in kids.raw_iter() {
+                if !indexed.spend() {
+                    return false;
+                }
+                count += 1;
+                if kid
+                    .as_obj_ref()
+                    .is_some_and(|id| !indexed.seen.insert(id.into()))
+                {
+                    indexed.incomplete = true;
+                    continue;
+                }
+                match self.resolve_raw(kid) {
+                    Some(Object::Dict(kid)) => {
+                        if !self.index_names(&kid, depth + 1, indexed) {
+                            return false;
+                        }
+                    }
+                    _ => indexed.incomplete = true,
+                }
+            }
+            indexed.incomplete |= self.strict && array_len(&kids) != Some(count);
+        } else {
+            indexed.incomplete |= tree.contains_key(b"Kids");
+        }
+        true
+    }
+
+    fn page_for(&self, target: Object<'_>) -> Option<Target> {
+        let array = match target {
+            Object::Array(array) => array,
+            Object::Dict(dict) => dict.get::<Array<'_>>(b"D")?,
+            _ => return None,
+        };
+        let mut operands = array.raw_iter();
+        let page = match operands.next()? {
+            MaybeRef::Ref(reference) => *self.pages.get(&reference.into())?,
+            MaybeRef::NotRef(Object::Number(number)) if !self.strict => {
+                let page = usize::try_from(number.as_i64()).ok()?;
+                (number.as_f64() == page as f64 && page < self.page_count).then_some(page)?
+            }
+            _ => return None,
+        };
+        if !self.strict {
+            return Some(Target { page, view: None });
+        }
+        if array.data().len() > 4096 {
+            return None;
+        }
+        let length = array_len(&array)?.checked_sub(1)?;
+        Some(Target {
+            page,
+            view: Some(destination_view(operands, length)?),
+        })
     }
 }
 
 impl Names {
-    fn get(&self, name: &[u8]) -> Option<Target> {
-        if self.invalid {
-            return None;
-        }
-        self.targets.get(name).cloned()
+    fn spend(&mut self) -> bool {
+        let Some(remaining) = self.remaining.checked_sub(1) else {
+            return false;
+        };
+        self.remaining = remaining;
+        true
     }
 }
 
-fn index_names(
-    tree: &Dict<'_>,
-    depth: usize,
-    remaining: &mut usize,
-    pages: &HashMap<ObjectIdentifier, usize>,
-    indexed: &mut HashMap<Vec<u8>, Target>,
-) -> Option<()> {
-    if depth == MAX_DEPTH || *remaining == 0 {
-        return None;
+pub(super) fn array_len(array: &Array<'_>) -> Option<usize> {
+    let mut reader = SyntaxReader::new(array.data());
+    let mut length = 0;
+    loop {
+        reader.skip_white_spaces_and_comments();
+        if reader.at_end() {
+            return Some(length);
+        }
+        reader.skip::<MaybeRef<Object<'_>>>(false)?;
+        length += 1;
     }
-    *remaining -= 1;
-    if tree.contains_key(b"Names") {
-        let names = tree.get::<Array<'_>>(b"Names")?;
-        let mut pairs = names.iter::<Object<'_>>();
-        let mut count = 0;
-        while let Some(key) = pairs.next() {
-            *remaining = remaining.checked_sub(1)?;
-            count += 2;
-            let key = key.into_string()?;
-            let target = page_for(pairs.next()?, pages)?;
-            if key.len() > 4096 || indexed.insert(key.as_bytes().to_owned(), target).is_some() {
-                return None;
-            }
-        }
-        if count != names.raw_iter().count() {
-            return None;
-        }
-    }
-    if tree.contains_key(b"Kids") {
-        let kids = tree.get::<Array<'_>>(b"Kids")?;
-        let mut count = 0;
-        for kid in kids.iter::<Dict<'_>>() {
-            count += 1;
-            index_names(&kid, depth + 1, remaining, pages, indexed)?;
-        }
-        if count != kids.raw_iter().count() {
-            return None;
-        }
-    }
-    Some(())
 }
 
-fn page_for(target: Object<'_>, pages: &HashMap<ObjectIdentifier, usize>) -> Option<Target> {
-    let array = match target {
-        Object::Array(array) => array,
-        Object::Dict(dict) => dict.get::<Array<'_>>(b"D")?,
-        _ => return None,
-    };
-    let mut operands = array.raw_iter();
-    let page = *pages.get(&operands.next()?.as_obj_ref()?.into())?;
+fn destination_view<'a>(
+    mut operands: impl Iterator<Item = MaybeRef<Object<'a>>>,
+    length: usize,
+) -> Option<View> {
     let MaybeRef::NotRef(Object::Name(mode)) = operands.next()? else {
         return None;
     };
@@ -250,6 +369,9 @@ fn page_for(target: Object<'_>, pages: &HashMap<ObjectIdentifier, usize>) -> Opt
         b"FitR" => 4,
         _ => return None,
     };
+    if length != count + 1 {
+        return None;
+    }
     let mut point = [None; 4];
     for coordinate in &mut point[..count] {
         *coordinate = match operands.next()? {
@@ -258,11 +380,7 @@ fn page_for(target: Object<'_>, pages: &HashMap<ObjectIdentifier, usize>) -> Opt
             _ => return None,
         };
     }
-    if operands.next().is_some() || array.data().len() > 4096 {
-        return None;
-    }
-    Some(Target {
-        page,
+    Some(View {
         mode: mode.as_ref().to_owned(),
         point,
     })
@@ -301,8 +419,94 @@ fn decode_title(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::document::pdf) fn destination_fixture(
+        bookmarks: &[(&str, &str)],
+        name_tree: &str,
+    ) -> Pdf {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Names << /Dests 6 0 R >> >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".into(),
+            "<< /Type /Outlines /First 7 0 R >>".into(),
+            name_tree.into(),
+        ];
+        for (index, (title, destination)) in bookmarks.iter().enumerate() {
+            let next = if index + 1 < bookmarks.len() {
+                format!("/Next {} 0 R", index + 8)
+            } else {
+                String::new()
+            };
+            objects.push(format!("<< /Title ({title}) /Dest {destination} {next} >>"));
+        }
+        let mut pdf = String::from("%PDF-1.7\n");
+        let mut xref = String::from("0000000000 65535 f \n");
+        for (index, object) in objects.iter().enumerate() {
+            xref += &format!("{:010} 00000 n \n", pdf.len());
+            pdf += &format!("{} 0 obj\n{object}\nendobj\n", index + 1);
+        }
+        let start = pdf.len();
+        let size = objects.len() + 1;
+        pdf += &format!(
+            "xref\n0 {size}\n{xref}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+        );
+        Pdf::new(pdf.into_bytes()).unwrap()
+    }
+
+    #[test]
+    fn reading_skips_only_bad_names_and_refuses_ambiguous_names() {
+        let pdf = destination_fixture(
+            &[
+                ("Before", "(a)"),
+                ("Bad", "(b)"),
+                ("After", "(c)"),
+                ("Duplicate", "(d)"),
+            ],
+            "<< /Kids [<< /Names [(a) [3 0 R /Fit] (b) 99 0 R] >> 98 0 R << /Names [(c) [4 0 R /Fit] (d) [3 0 R /Fit] (d) [4 0 R /Fit]] >>] >>",
+        );
+        assert!(!inspect(&pdf).1);
+        assert_eq!(
+            read(&pdf).iter().map(|row| row.page).collect::<Vec<_>>(),
+            [Some(0), None, Some(1), None]
+        );
+    }
+
+    #[test]
+    fn reading_resolves_names_in_a_tree_too_large_to_audit() {
+        let mut tree = String::from("<< /Names [");
+        for index in 0..=MAX_ENTRIES {
+            tree += &format!("(d{index:05}) [3 0 R /Fit] ");
+        }
+        tree += "(last) [4 0 R /Fit]] >>";
+        let pdf = destination_fixture(&[("First", "(d00000)"), ("Last", "(last)")], &tree);
+        assert!(!inspect(&pdf).1);
+        assert_eq!(
+            read(&pdf).iter().map(|row| row.page).collect::<Vec<_>>(),
+            [Some(0), Some(1)]
+        );
+    }
+
+    #[test]
+    fn reading_only_needs_a_resolvable_page_and_does_not_guess() {
+        let pdf = destination_fixture(
+            &[
+                ("Short", "[4 0 R /XYZ 3]"),
+                ("Numeric", "[0 /Fit]"),
+                ("Not a page", "[6 0 R /Fit]"),
+                ("Out of bounds", "[2 /Fit]"),
+                ("Fractional", "[1.5 /Fit]"),
+            ],
+            "<< >>",
+        );
+        assert!(!inspect(&pdf).1);
+        assert_eq!(
+            read(&pdf).iter().map(|row| row.page).collect::<Vec<_>>(),
+            [Some(1), Some(0), None, None, None]
+        );
+    }
 
     #[test]
     fn outline_resolves_local_destinations_and_stops_at_cycles() {
