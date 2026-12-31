@@ -47,7 +47,6 @@ struct Frame {
     node: *mut gsk4_sys::GskRenderNode,
     area: ClientArea,
     center: (f64, f64),
-    paper: f64,
     start: i64,
     radius: f64,
 }
@@ -61,7 +60,7 @@ impl Drop for Frame {
 struct Shell {
     window: *mut gtk::GtkWindow,
     scene: *mut gtk::GtkWidget,
-    cover: *mut gtk::GtkWidget,
+    stage: *mut gtk::GtkWidget,
     snapshot: *mut gdk::GdkPaintable,
     desktop: Desktop,
     settings: *mut gtk::GtkSettings,
@@ -215,23 +214,10 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             gtk::gtk_window_set_titlebar(window.cast(), titlebar);
         }
 
-        let overlay = gtk::gtk_overlay_new();
         let scene = gtk::gtk_box_new(gtk::GTK_ORIENTATION_VERTICAL, 0);
         css(scene, c"scene");
-        gtk::gtk_overlay_set_child(overlay.cast(), scene);
-        gtk::gtk_window_set_child(window.cast(), overlay);
-        let cover = gtk::gtk_drawing_area_new();
-        gtk::gtk_widget_set_can_target(cover, 0);
-        gtk::gtk_widget_set_focusable(cover, 0);
-        gtk::gtk_accessible_update_state(
-            cover.cast(),
-            gtk::GTK_ACCESSIBLE_STATE_HIDDEN,
-            1_i32,
-            -1_i32,
-        );
-        gtk::gtk_widget_set_visible(cover, 0);
-        gtk::gtk_overlay_add_overlay(overlay.cast(), cover);
-        gtk::gtk_overlay_set_clip_overlay(overlay.cast(), cover, 0);
+        let stage = reveal::stage(scene);
+        gtk::gtk_window_set_child(window.cast(), stage);
 
         let strip = gtk::gtk_overlay_new();
         css(strip, c"strip");
@@ -299,7 +285,7 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         let shell = Box::into_raw(Box::new(Shell {
             window: window.cast(),
             scene,
-            cover,
+            stage,
             snapshot: snapshot.cast(),
             desktop,
             settings,
@@ -425,7 +411,7 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         gtk::gtk_popover_menu_add_child(popup.cast(), zoom_row(), c"zoom".as_ptr());
         gtk::gtk_menu_button_set_popover(menu.cast(), popup.cast());
         connect!(popup, c"closed", popup_closed, shell);
-        connect!(overlay, c"get-child-position", cover_position, shell);
+        reveal::connect(stage, shell);
         connect!(strip, c"get-child-position", strip_position, shell);
         connect!(window, c"notify::focus-widget", focus_changed, shell);
         connect!(window, c"unrealize", unrealized, shell);
@@ -442,7 +428,6 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         gtk::gtk_gesture_single_set_button(page_context.cast(), 3);
         connect!(page_context, c"released", context_menu, shell);
         gtk::gtk_widget_add_controller((*shell).reader.canvas, page_context.cast());
-        gtk::gtk_drawing_area_set_draw_func(cover.cast(), Some(draw_cover), shell.cast(), None);
 
         (*shell).settings_signals.set([
             connect!(
@@ -708,7 +693,7 @@ impl Shell {
                 let interrupted = self.reveal.borrow().is_some();
                 self.finish_reveal();
                 if animate && !interrupted && !reduced {
-                    self.begin_reveal(!dark);
+                    self.begin_reveal();
                 }
                 self.dark.set(dark);
             }
@@ -756,7 +741,7 @@ impl Shell {
         }
     }
 
-    unsafe fn begin_reveal(&self, old_dark: bool) {
+    unsafe fn begin_reveal(&self) {
         unsafe {
             let Some(area) = self.client_area() else {
                 return;
@@ -793,11 +778,9 @@ impl Shell {
                 node,
                 area,
                 center: (x, y),
-                paper: if old_dark { 26.0 / 255.0 } else { 1.0 },
                 start: gdk::gdk_frame_clock_get_frame_time(clock),
                 radius: 0.0,
             }));
-            gtk::gtk_widget_set_visible(self.cover, 1);
             self.tick.set(gtk::gtk_widget_add_tick_callback(
                 self.scene,
                 Some(tick),
@@ -813,7 +796,7 @@ impl Shell {
                 gtk::gtk_widget_remove_tick_callback(self.scene, self.tick.replace(0));
             }
             if self.reveal.replace(None).is_some() {
-                gtk::gtk_widget_set_visible(self.cover, 0);
+                gtk::gtk_widget_queue_draw(self.stage);
             }
         }
     }
@@ -951,72 +934,12 @@ unsafe extern "C" fn tick(
         {
             reveal.take();
             shell.tick.set(0);
-            gtk::gtk_widget_set_visible(shell.cover, 0);
+            gtk::gtk_widget_queue_draw(shell.stage);
             return 0;
         }
         frame.radius =
             reveal::progress(elapsed) * frame.area.radius(frame.center.0, frame.center.1);
-        gtk::gtk_widget_queue_draw(shell.cover);
-        1
-    }
-}
-
-unsafe extern "C" fn draw_cover(
-    _: *mut gtk::GtkDrawingArea,
-    cr: *mut cairo_sys::cairo_t,
-    width: i32,
-    height: i32,
-    data: *mut c_void,
-) {
-    let shell = unsafe { &*data.cast::<Shell>() };
-    let reveal = shell.reveal.borrow();
-    if let Some(frame) = reveal.as_ref() {
-        let pad = reveal::OVERDRAW;
-        let (width, height) = (width - 2 * pad, height - 2 * pad);
-        let Some(area) = ClientArea::new(width, height, unsafe { shell.scale() }) else {
-            return;
-        };
-        let radius = if area == frame.area {
-            frame.radius
-        } else {
-            0.0
-        };
-        unsafe {
-            cairo_sys::cairo_save(cr);
-            cairo_sys::cairo_translate(cr, f64::from(pad), f64::from(pad));
-            reveal::cover(
-                cr,
-                area,
-                (frame.center.0, frame.center.1, radius),
-                frame.paper,
-                || {
-                    if area == frame.area {
-                        gsk4_sys::gsk_render_node_draw(frame.node, cr);
-                    }
-                },
-            );
-            cairo_sys::cairo_restore(cr);
-        }
-    }
-}
-
-unsafe extern "C" fn cover_position(
-    overlay: *mut gtk::GtkOverlay,
-    widget: *mut gtk::GtkWidget,
-    allocation: *mut gtk::GtkAllocation,
-    data: *mut c_void,
-) -> i32 {
-    unsafe {
-        if widget != (*data.cast::<Shell>()).cover {
-            return 0;
-        }
-        let pad = reveal::OVERDRAW;
-        *allocation = gtk::GtkAllocation {
-            x: -pad,
-            y: -pad,
-            width: gtk::gtk_widget_get_width(overlay.cast()) + 2 * pad,
-            height: gtk::gtk_widget_get_height(overlay.cast()) + 2 * pad,
-        };
+        gtk::gtk_widget_queue_draw(shell.stage);
         1
     }
 }
