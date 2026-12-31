@@ -34,7 +34,7 @@ pub(super) struct Flow {
     found: *mut gtk::GtkTextTag,
     current: *mut gtk::GtkTextTag,
     monitor: *mut gtk::GtkWidget,
-    paragraphs: RefCell<HashMap<[i32; 6], *mut gtk::GtkTextTag>>,
+    paragraphs: RefCell<HashMap<[i32; 7], *mut gtk::GtkTextTag>>,
     idle: Cell<u32>,
     paper: Cell<f64>,
 }
@@ -281,6 +281,11 @@ impl Flow {
                 self.insert(&marker);
                 self.insert(" ");
             }
+            let size = paragraph
+                .runs
+                .iter()
+                .map(|run| run.style.size)
+                .fold(1., f64::max);
             for run in paragraph.runs {
                 let from = gtk::gtk_text_buffer_get_char_count(self.buffer) as usize;
                 match run.content {
@@ -333,12 +338,25 @@ impl Flow {
             }
             self.insert("\n");
             let style = paragraph.style;
+            // GTK takes line height as a share of the font's own, near 1.15 of its size.
+            let line = match (style.line_height, style.line_multiple) {
+                (Some(height), _) => {
+                    let share = height / (size * 1.15);
+                    if style.exact_line_height {
+                        share
+                    } else {
+                        share.max(1.)
+                    }
+                }
+                (None, multiple) => multiple.unwrap_or(1.),
+            };
             if style.align != Alignment::Left
                 || style.before > 0.
                 || style.after > 0.
                 || style.left != 0.
                 || style.right != 0.
                 || style.first != 0.
+                || line != 1.
             {
                 let align = match style.align {
                     Alignment::Left => gtk::GTK_JUSTIFY_LEFT,
@@ -353,11 +371,12 @@ impl Flow {
                     (style.left * PX).clamp(0., 240.) as i32,
                     (style.right * PX).clamp(0., 240.) as i32,
                     (style.first * PX).clamp(-160., 160.) as i32,
+                    (line.clamp(0.25, 8.) * 1000.) as i32,
                 ];
                 let mut tags = self.paragraphs.borrow_mut();
                 if tags.len() < 512 || tags.contains_key(&key) {
                     let value = *tags.entry(key).or_insert_with_key(
-                        |[align, before, after, left, right, first]| {
+                        |[align, before, after, left, right, first, line]| {
                             let tag = tag(self.buffer);
                             gobject_sys::g_object_set(
                                 tag.cast(),
@@ -375,6 +394,8 @@ impl Flow {
                                 *right,
                                 c"indent".as_ptr(),
                                 *first,
+                                c"line-height".as_ptr(),
+                                f64::from(*line) / 1000.,
                                 ptr::null::<std::ffi::c_char>(),
                             );
                             tag
