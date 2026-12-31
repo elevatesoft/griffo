@@ -724,6 +724,7 @@ unsafe extern "C" fn heading_pressed(
     unsafe {
         let shell = &*data.cast::<Shell>();
         let sidebar = &shell.reader.sidebar;
+        gtk::gtk_window_set_focus_visible(shell.window, 0);
         let row = gtk::gtk_list_box_get_row_at_y(sidebar.contents, y as i32);
         if !row.is_null() {
             sidebar.choose(shell, row.cast());
