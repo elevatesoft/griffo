@@ -204,6 +204,9 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
 .griffo .settings-panel.dark .font-field placeholder { color: #9a9a9a; }
 .griffo .settings-panel .font-row:focus-visible,
 .griffo .settings-panel .license-row:focus-visible { outline: none; }
+.griffo .settings-panel label:focus-visible { outline: none; }
+.griffo .settings-panel selection { background: #d4d4d4; color: #000; }
+.griffo .settings-panel.dark selection { background: #4f4f4f; color: #e6e6e6; }
 .griffo .settings-panel .license-row:hover .secondary,
 .griffo .settings-panel .license-row:focus-visible .secondary,
 .griffo .settings-panel .license-row.open .secondary { color: inherit; }
