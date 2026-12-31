@@ -1,0 +1,254 @@
+use crate::document::{Page, PageRect};
+
+use super::margins;
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> PageRect {
+    PageRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+pub(crate) fn fit(page: Page, (wide, high): (f64, f64)) -> (f64, f64) {
+    let minimum_width = wide.min(220.0);
+    let factor = (wide / page.width).min(high / page.height);
+    let width = (page.width * factor).max(minimum_width);
+    let height = (width * page.height / page.width).clamp(64.0_f64.min(high), high);
+    (width, height)
+}
+
+pub(crate) struct Layout {
+    pub width: f64,
+    pub height: f64,
+    slots: Vec<Slot>,
+    raster_width: f64,
+}
+
+struct Slot {
+    pub page: Page,
+    pub top: f64,
+    pub height: f64,
+    crop: PageRect,
+    scale: f64,
+}
+
+impl Layout {
+    pub fn new(pages: &[Page], width: f64) -> Self {
+        Self::with_crops(pages, width, 1.0, margins::full)
+    }
+
+    pub fn with_crops(
+        pages: &[Page],
+        width: f64,
+        fraction: f64,
+        crop: impl Fn(Page) -> PageRect,
+    ) -> Self {
+        let mut top = 0.0;
+        let slots = pages
+            .iter()
+            .map(|&page| {
+                let crop = crop(page);
+                let scale = if crop.width == page.width {
+                    width / page.width
+                } else {
+                    width / (page.width * fraction)
+                };
+                let height = scale * crop.height;
+                let slot = Slot {
+                    page,
+                    top,
+                    height,
+                    crop,
+                    scale,
+                };
+                top += height + 1.0;
+                slot
+            })
+            .collect::<Vec<_>>();
+        Self {
+            width,
+            height: (top - 1.0).max(0.0),
+            slots,
+            raster_width: width / fraction,
+        }
+    }
+
+    pub fn visible(&self, top: f64, height: f64) -> std::ops::Range<usize> {
+        let first = self
+            .slots
+            .partition_point(|slot| slot.top + slot.height <= top);
+        let end = self.slots.partition_point(|slot| slot.top < top + height);
+        first..end.max(first)
+    }
+
+    pub fn page_at(&self, y: f64) -> Option<usize> {
+        self.visible(y, 0.001).next()
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn page(&self, slot: usize) -> Page {
+        self.slots[slot].page
+    }
+
+    pub fn frame(&self, slot: usize) -> PageRect {
+        let slot = &self.slots[slot];
+        rect(0.0, slot.top, self.width, slot.height)
+    }
+
+    pub fn page_point(&self, slot: usize, (x, y): (f64, f64)) -> (f64, f64) {
+        let slot = &self.slots[slot];
+        (
+            slot.crop.x + x / slot.scale,
+            slot.crop.y + (y - slot.top) / slot.scale,
+        )
+    }
+
+    pub fn crop(&self, slot: usize) -> PageRect {
+        self.slots[slot].crop
+    }
+
+    pub fn image_frame(&self, slot: usize, safe: bool) -> PageRect {
+        let s = &self.slots[slot];
+        if !safe {
+            let scale = (self.width / s.page.width).min(s.height / s.page.height);
+            let wide = s.page.width * scale;
+            return rect(
+                (self.width - wide) / 2.0,
+                s.top,
+                wide,
+                s.page.height * scale,
+            );
+        }
+        rect(
+            -s.crop.x * s.scale,
+            s.top - s.crop.y * s.scale,
+            s.page.width * s.scale,
+            s.page.height * s.scale,
+        )
+    }
+
+    pub fn source_y(&self, slot: usize, y: f64) -> f64 {
+        let s = &self.slots[slot];
+        s.top + ((y - s.crop.y) * s.scale).clamp(0.0, s.height)
+    }
+
+    pub fn scale_width(&self) -> f64 {
+        self.raster_width
+    }
+
+    pub fn anchor(&self, y: f64) -> Option<(usize, f64)> {
+        let index = self
+            .slots
+            .partition_point(|slot| slot.top <= y)
+            .saturating_sub(1);
+        let slot = self.slots.get(index)?;
+        Some((index, ((y - slot.top) / slot.height).clamp(0.0, 1.0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_either_axis_without_distorting_page() {
+        let page = Page {
+            index: 2,
+            width: 300.0,
+            height: 600.0,
+        };
+        assert_eq!(fit(page, (900., 600.)), (300., 600.));
+        assert_eq!(fit(page, (150., 900.)), (150., 300.));
+    }
+
+    #[test]
+    fn trimmed_slots_keep_source_points_and_fit_wide_pages() {
+        let pages = [
+            Page {
+                index: 0,
+                width: 600.0,
+                height: 800.0,
+            },
+            Page {
+                index: 1,
+                width: 600.0,
+                height: 800.0,
+            },
+        ];
+        let crop = PageRect {
+            x: 50.0,
+            y: 100.0,
+            width: 480.0,
+            height: 600.0,
+        };
+        let layout = Layout::with_crops(&pages, 480.0, 0.8, |page| {
+            if page.index == 0 {
+                crop
+            } else {
+                margins::full(page)
+            }
+        });
+        assert_eq!(layout.scale_width(), 600.0);
+        assert_eq!(layout.page_point(0, (0.0, 0.0)), (50.0, 100.0));
+        assert_eq!(layout.source_y(0, 200.0), 100.0);
+        assert_eq!(
+            layout.image_frame(0, true),
+            rect(-50.0, -100.0, 600.0, 800.0)
+        );
+        assert_eq!(layout.image_frame(0, false), rect(15.0, 0.0, 450.0, 600.0));
+        assert_eq!(layout.frame(1), rect(0.0, 601.0, 480.0, 640.0));
+        assert_eq!(layout.image_frame(1, true), layout.frame(1));
+    }
+
+    #[test]
+    fn visible_slots_use_view_order_and_hit_test_gaps() {
+        let layout = Layout::new(
+            &[
+                Page {
+                    index: 2,
+                    width: 200.,
+                    height: 400.,
+                },
+                Page {
+                    index: 0,
+                    width: 200.,
+                    height: 200.,
+                },
+            ],
+            100.,
+        );
+        assert_eq!(layout.frame(1), rect(0., 201., 100., 100.));
+        assert_eq!(layout.page(0).index, 2);
+        assert_eq!(layout.visible(180., 50.), 0..2);
+        assert_eq!(layout.page_at(200.5), None);
+        assert_eq!(layout.page_at(201.0), Some(1));
+    }
+
+    #[test]
+    fn anchor_keeps_the_same_page_fraction_after_resize() {
+        let pages = [
+            Page {
+                index: 2,
+                width: 200.,
+                height: 400.,
+            },
+            Page {
+                index: 0,
+                width: 100.,
+                height: 100.,
+            },
+        ];
+        let before = Layout::new(&pages, 200.);
+        let after = Layout::new(&pages, 400.);
+        let (slot, fraction) = before.anchor(501.).unwrap();
+        let frame = after.frame(slot);
+        assert_eq!((slot, fraction), (1, 0.5));
+        assert_eq!(frame.y + fraction * frame.height, 1001.);
+        assert_eq!(fit(pages[0], (900., 300.)), (220., 300.));
+    }
+}

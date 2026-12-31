@@ -51,11 +51,7 @@ struct Heading {
     offset: usize,
 }
 
-struct Find {
-    query: Retained<NSString>,
-    hits: Vec<NSRange>,
-    current: usize,
-}
+type Find = crate::find::FlowFind<Retained<NSString>, NSRange>;
 
 struct TextState {
     storage: Retained<NSTextStorage>,
@@ -368,23 +364,19 @@ impl Paint {
     }
 }
 
-impl Find {
-    fn extend(&mut self, text: &NSString) {
-        let mut offset = self.hits.last().copied().map_or(0, end);
-        let length = text.length();
-        while offset < length {
-            let hit = text.rangeOfString_options_range(
-                &self.query,
-                NSStringCompareOptions::CaseInsensitiveSearch,
-                NSRange::new(offset, length - offset),
-            );
-            if hit.location >= length || hit.length == 0 {
-                break;
-            }
-            self.hits.push(hit);
-            offset = end(hit);
+fn extend_find(find: &mut Find, text: &NSString) {
+    let length = text.length();
+    find.extend(end, |query, offset| {
+        if offset >= length {
+            return None;
         }
-    }
+        let hit = text.rangeOfString_options_range(
+            query,
+            NSStringCompareOptions::CaseInsensitiveSearch,
+            NSRange::new(offset, length - offset),
+        );
+        (hit.location < length && hit.length > 0).then_some(hit)
+    });
 }
 
 #[cfg(test)]
@@ -393,14 +385,10 @@ mod tests {
 
     #[test]
     fn find_keeps_utf16_ranges_and_extends_across_an_append() {
-        let mut find = Find {
-            query: NSString::from_str("café"),
-            hits: Vec::new(),
-            current: 0,
-        };
-        find.extend(&NSString::from_str("📄 CAFÉ caf"));
+        let mut find = Find::new(NSString::from_str("café"));
+        extend_find(&mut find, &NSString::from_str("📄 CAFÉ caf"));
         assert_eq!(find.hits, vec![NSRange::new(3, 4)]);
-        find.extend(&NSString::from_str("📄 CAFÉ cafe\u{301}"));
+        extend_find(&mut find, &NSString::from_str("📄 CAFÉ cafe\u{301}"));
         assert_eq!(find.hits, vec![NSRange::new(3, 4), NSRange::new(8, 5)]);
     }
 }
@@ -523,7 +511,7 @@ impl FlowView {
         }
         if let Some(find) = state.find.borrow_mut().as_mut() {
             let count = find.hits.len();
-            find.extend(&state.storage.string());
+            extend_find(find, &state.storage.string());
             self.text.mark_matches(find, count);
         }
     }
@@ -674,16 +662,10 @@ impl FlowView {
             }
         }
         if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
-            let mut find = Find {
-                query: NSString::from_str(query),
-                hits: Vec::new(),
-                current: 0,
-            };
-            find.extend(&state.storage.string());
+            let mut find = Find::new(NSString::from_str(query));
+            extend_find(&mut find, &state.storage.string());
             if !find.hits.is_empty() {
-                let offset = self.visible_offset();
-                find.current =
-                    find.hits.partition_point(|hit| end(*hit) <= offset) % find.hits.len();
+                find.start_at(self.visible_offset(), end);
             }
             let active = find.hits.get(find.current).copied();
             self.text.mark_matches(&find, 0);
@@ -703,11 +685,8 @@ impl FlowView {
                 return;
             };
             let old = find.current;
-            let n = find.hits.len();
-            find.current = if forward {
-                (old + 1) % n
-            } else {
-                (old + n - 1) % n
+            let Some(range) = find.step(forward) else {
+                return;
             };
             let theme = self.text.theme();
             let marks = state.prefs.get().marks(theme);
@@ -718,10 +697,10 @@ impl FlowView {
                 );
                 state.manager.addTemporaryAttributes_forCharacterRange(
                     &mark_attributes(marks.accent, paper(theme)),
-                    find.hits[find.current],
+                    range,
                 );
             }
-            find.hits[find.current]
+            range
         };
         self.text.setNeedsDisplayInRect(self.text.visibleRect());
         self.text.scrollRangeToVisible(range);
@@ -730,8 +709,7 @@ impl FlowView {
     pub(crate) fn find_status(&self) -> String {
         match self.text.ivars().find.borrow().as_ref() {
             None => String::new(),
-            Some(find) if find.hits.is_empty() => "Not found".into(),
-            Some(find) => format!("{} of {}", find.current + 1, find.hits.len()),
+            Some(find) => find.status(),
         }
     }
 

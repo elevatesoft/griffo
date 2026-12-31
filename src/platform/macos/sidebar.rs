@@ -24,6 +24,7 @@ use crate::{
     colors::{ink, paper},
     document::{OutlineEntry, Page, Raster, Theme},
     outline::{Outline, Row},
+    reader::{render::THUMB_CACHE, sidebar::PagesSelection, worker::RenderKey},
 };
 
 use super::{
@@ -40,14 +41,12 @@ use super::{
         text_width, theme,
     },
     prefs,
-    worker::RenderKey,
 };
 
 const THUMB: f64 = 152.0;
 const THUMB_X: f64 = 44.0;
 const GAP: f64 = 39.0;
 const FOOTER: f64 = 72.0;
-const THUMB_CACHE: usize = 48;
 const BUTTON: f64 = 20.0;
 const BUTTON_GAP: f64 = 6.0;
 const BUTTON_SHIFT: f64 = (BUTTON + BUTTON_GAP) / 2.0;
@@ -60,9 +59,7 @@ struct Thumb {
 pub(super) struct PagesState {
     pages: Vec<Page>,
     tops: Vec<(f64, f64)>,
-    current: usize,
-    selected: BTreeSet<usize>,
-    anchor: usize,
+    selection: PagesSelection,
     cache: VecDeque<Thumb>,
     unreadable: HashSet<usize>,
     editable: bool,
@@ -93,8 +90,8 @@ define_class!(
         fn become_first(&self) -> bool {
             if arrived_by_keyboard(self) {
                 let mut s = self.ivars().borrow_mut();
-                s.selected = BTreeSet::from([s.current]);
-                s.anchor = s.current;
+                let current = s.selection.current;
+                s.selection.select(current, false);
             }
             self.setNeedsDisplay(true);
             unsafe { objc2::msg_send![super(self), becomeFirstResponder] }
@@ -114,7 +111,7 @@ define_class!(
                     } else {
                         format!("Page {}", slot + 1)
                     };
-                    Entry { name, frame, current: slot == s.current, enabled: true, action: s.delete_title(slot) }
+                    Entry { name, frame, current: slot == s.selection.current, enabled: true, action: s.delete_title(slot) }
                 })
                 .collect::<Vec<_>>();
             Some(list_items(&s.items, self, &items, super::go_to))
@@ -175,7 +172,7 @@ define_class!(
         fn mouse_up(&self, _: &NSEvent) {
             let mut s = self.ivars().borrow_mut();
             let inside = s.pressed.take() == Some(true);
-            let targets = s.hovered.filter(|_| inside).map(|slot| s.targets(slot));
+            let targets = s.hovered.filter(|_| inside).map(|slot| s.selection.targets(slot));
             drop(s);
             self.setNeedsDisplay(true);
             if let Some(targets) = targets { super::delete_pages(&targets); }
@@ -227,7 +224,7 @@ define_class!(
 
         #[unsafe(method(resignFirstResponder))]
         fn resign_first(&self) -> bool {
-            self.ivars().borrow_mut().selected.clear();
+            self.ivars().borrow_mut().selection.selected.clear();
             self.setNeedsDisplay(true);
             unsafe { objc2::msg_send![super(self), resignFirstResponder] }
         }
@@ -239,9 +236,7 @@ impl Pages {
         let state = PagesState {
             pages: Vec::new(),
             tops: Vec::new(),
-            current: 0,
-            selected: BTreeSet::new(),
-            anchor: 0,
+            selection: PagesSelection::default(),
             cache: VecDeque::new(),
             unreadable: HashSet::new(),
             editable: false,
@@ -274,10 +269,9 @@ impl Pages {
             })
             .collect();
         let mut s = self.ivars().borrow_mut();
-        s.current = s.current.min(pages.len().saturating_sub(1));
+        s.selection.set_count(pages.len());
         s.pages = pages;
         s.tops = tops;
-        s.selected.clear();
         s.hovered = None;
         s.leaving = None;
         s.over = false;
@@ -399,7 +393,7 @@ impl Pages {
         let mut s = self.ivars().borrow_mut();
         let slot = s.area_at(at)?;
         let title = s.delete_title(slot)?;
-        s.menu = s.targets(slot);
+        s.menu = s.selection.targets(slot);
         s.menu_open = true;
         drop(s);
         let menu = NSMenu::new(self.mtm());
@@ -418,16 +412,16 @@ impl Pages {
     }
 
     pub fn delete_from(&self, slot: usize) {
-        let targets = self.ivars().borrow().targets(slot);
+        let targets = self.ivars().borrow().selection.targets(slot);
         super::delete_pages(&targets);
     }
 
     fn set_current(&self, slot: usize) {
         let mut s = self.ivars().borrow_mut();
-        if s.current == slot {
+        if s.selection.current == slot {
             return;
         }
-        s.current = slot;
+        s.selection.current = slot;
         drop(s);
         self.reveal_current();
         self.setNeedsDisplay(true);
@@ -435,7 +429,7 @@ impl Pages {
 
     fn reveal_current(&self) {
         let s = self.ivars().borrow();
-        if let Some(&(top, height)) = s.tops.get(s.current) {
+        if let Some(&(top, height)) = s.tops.get(s.selection.current) {
             drop(s);
             self.scrollRectToVisible(rect(0.0, top - 8.0, 10.0, height + 33.0));
         }
@@ -444,23 +438,19 @@ impl Pages {
     fn press(&self, at: NSPoint, modifiers: NSEventModifierFlags) {
         let mut s = self.ivars().borrow_mut();
         let Some(slot) = s.slot_at(at) else {
-            s.selected.clear();
+            s.selection.selected.clear();
             drop(s);
             self.setNeedsDisplay(true);
             return;
         };
         let mut jump = false;
         if modifiers.contains(NSEventModifierFlags::Command) {
-            if !s.selected.remove(&slot) {
-                s.selected.insert(slot);
-            }
-            s.anchor = slot;
-        } else if modifiers.contains(NSEventModifierFlags::Shift) && !s.selected.is_empty() {
-            s.selected = (s.anchor.min(slot)..=s.anchor.max(slot)).collect();
+            s.selection.toggle(slot);
         } else {
-            s.selected = BTreeSet::from([slot]);
-            s.anchor = slot;
-            jump = true;
+            let extend =
+                modifiers.contains(NSEventModifierFlags::Shift) && !s.selection.selected.is_empty();
+            s.selection.select(slot, extend);
+            jump = !extend;
         }
         drop(s);
         self.setNeedsDisplay(true);
@@ -479,17 +469,12 @@ impl Pages {
         };
         let (current, count) = {
             let s = self.ivars().borrow();
-            (s.current, s.pages.len())
+            (s.selection.current, s.pages.len())
         };
         let extend = event.modifierFlags().contains(NSEventModifierFlags::Shift);
         let go = |slot: usize| {
             let mut s = self.ivars().borrow_mut();
-            if extend && !s.selected.is_empty() {
-                s.selected = (s.anchor.min(slot)..=s.anchor.max(slot)).collect();
-            } else {
-                s.selected = BTreeSet::from([slot]);
-                s.anchor = slot;
-            }
+            s.selection.select(slot, extend);
             drop(s);
             self.setNeedsDisplay(true);
             super::go_to(slot);
@@ -498,11 +483,11 @@ impl Pages {
             NSUpArrowFunctionKey => go(current.saturating_sub(1)),
             NSDownArrowFunctionKey => go((current + 1).min(count.saturating_sub(1))),
             0x7F | 0x08 | NSDeleteFunctionKey => {
-                let selected = self.ivars().borrow().selected.clone();
+                let selected = self.ivars().borrow().selection.selected.clone();
                 super::delete_pages(&selected);
             }
             0x1B => {
-                self.ivars().borrow_mut().selected.clear();
+                self.ivars().borrow_mut().selection.selected.clear();
                 self.setNeedsDisplay(true);
             }
             _ => return false,
@@ -524,7 +509,7 @@ impl Pages {
             let page = s.pages[slot];
             let (top, height) = s.tops[slot];
             let frame = rect(THUMB_X, top, THUMB, height);
-            if s.selected.contains(&slot) {
+            if s.selection.selected.contains(&slot) {
                 color(grey(theme, 0xD4, 0x4F)).set();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                     rect(THUMB_X - 8.0, top - 8.0, THUMB + 16.0, height + 33.0),
@@ -557,7 +542,7 @@ impl Pages {
                 label("Can’t be read", 11.0, Weight::Regular, secondary(theme))
                     .draw(THUMB_X + 20.0, top + 13.0);
             }
-            let current = slot == s.current;
+            let current = slot == s.selection.current;
             let line = if current { 2.0 } else { 1.0 };
             color(if current {
                 marks.accent
@@ -576,7 +561,7 @@ impl Pages {
             let weight = s.number_weight(slot);
             let tint = if current {
                 marks.accent
-            } else if s.selected.contains(&slot) {
+            } else if s.selection.selected.contains(&slot) {
                 ink(theme)
             } else {
                 secondary(theme)
@@ -620,16 +605,8 @@ impl PagesState {
             .position(|(top, height)| at.y >= top - 8.0 && at.y < top - 8.0 + height + GAP)
     }
 
-    fn targets(&self, slot: usize) -> BTreeSet<usize> {
-        if self.selected.contains(&slot) {
-            self.selected.clone()
-        } else {
-            BTreeSet::from([slot])
-        }
-    }
-
     fn delete_title(&self, slot: usize) -> Option<String> {
-        let count = self.targets(slot).len();
+        let count = self.selection.targets(slot).len();
         if !super::PAGE_DELETION
             || !self.editable
             || !self.unreadable.is_empty()
@@ -645,7 +622,7 @@ impl PagesState {
     }
 
     fn number_weight(&self, slot: usize) -> Weight {
-        if slot == self.current {
+        if slot == self.selection.current {
             Weight::Semibold
         } else {
             Weight::Regular
@@ -681,7 +658,7 @@ impl PagesState {
     }
 
     fn draw_button(&self, slot: usize, theme: Theme, shown: f64, scale: f64) {
-        let selected = self.selected.contains(&slot);
+        let selected = self.selection.selected.contains(&slot);
         let hovered = self.hovered == Some(slot);
         let (circle, glyph) = if hovered && self.pressed == Some(true) {
             (secondary(theme), paper(theme))
