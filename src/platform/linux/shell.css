@@ -61,6 +61,7 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
 .griffo.gnome .dark .strip .caption:active { background: #4f4f4f; }
 .griffo .dark .strip .caption .glyph { color: #e6e6e6; }
 .griffo.plasma .strip .caption .glyph { color: #000; }
+.griffo.plasma .dark .strip .caption .glyph { color: #e6e6e6; }
 .griffo.plasma .strip .caption.close:hover { background: #da4453; }
 .griffo.plasma .strip .caption.close:hover .glyph { color: #fff; }
 .griffo .strip .find {
@@ -110,6 +111,7 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
     color: #e6e6e6;
 }
 .griffo.plasma .scene popover > contents { border-radius: 5px; }
+.griffo.flat .scene popover > contents { margin: 0; border-radius: 0; box-shadow: none; }
 .griffo .scene popover modelbutton,
 .griffo .scene popover .zoom-row {
     min-width: 238px;
@@ -124,7 +126,7 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
 .griffo .scene popover modelbutton:hover,
 .griffo .scene popover modelbutton:selected { background: #ededed; }
 .griffo .scene.dark popover modelbutton:hover,
-.griffo .scene.dark popover modelbutton:selected { background: #383838; }
+.griffo .scene.dark popover modelbutton:selected { background: #383838; color: #e6e6e6; }
 .griffo .scene popover accelerator { margin: 0; color: #6b6b6b; }
 .griffo .scene.dark popover accelerator { color: #9a9a9a; }
 .griffo .scene popover modelbutton:disabled,
