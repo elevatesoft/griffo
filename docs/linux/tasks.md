@@ -66,8 +66,8 @@ dbus-run-session -- bash -eu -c '
     WAYLAND_DEBUG=client GDK_BACKEND=wayland GSK_RENDERER=cairo \
         timeout 8s "$1" 2>"$runtime/client.log" || status=$?
     test "$status" -eq 124 || { tail -30 "$runtime/client.log"; exit 1; }
-    grep -m1 -E "xdg_toplevel#[0-9]+[.]set_title\\(\"Griffo\"\\)" "$runtime/client.log"
-    grep -m1 -E "wl_surface#[0-9]+[.]attach\\(wl_buffer#" "$runtime/client.log"
+    grep -m1 -E "xdg_toplevel[#@][0-9]+[.]set_title\\(\"Griffo\"\\)" "$runtime/client.log"
+    grep -m1 -E "wl_surface[#@][0-9]+[.]attach\\(wl_buffer[#@]" "$runtime/client.log"
 ' _ "$bin"
 ```
 
