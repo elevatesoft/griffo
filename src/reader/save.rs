@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::edits::Edits;
+use crate::{document::SaveError, edits::Edits};
 
 use super::worker::Request;
 
@@ -67,6 +67,38 @@ impl<L> Saves<L> {
             leave: self.after_save.take(),
             replacing: self.replacing.take(),
         }
+    }
+}
+
+pub(crate) fn reason(error: &SaveError) -> String {
+    match error {
+        SaveError::OnePage => "This PDF has only one page.",
+        SaveError::Signed => "This PDF is signed, and deleting pages would break the signature.",
+        SaveError::Encrypted => "This PDF is locked with a password, so Griffo can’t delete its pages.",
+        SaveError::Xfa => "This PDF is an interactive form that Griffo can’t delete pages from.",
+        SaveError::PageReferences => {
+            "Something on a page you kept still depends on a page you deleted."
+        }
+        SaveError::TooLarge => "Deleting these pages would make the file larger.",
+        SaveError::Fidelity => "Saving would have changed something on the pages you kept.",
+        SaveError::Damaged => "Griffo couldn’t make a copy that opens correctly.",
+        SaveError::SourceChanged => {
+            "Another app changed this file after Griffo opened it. Open it again, then delete the pages."
+        }
+        SaveError::Exists => "A file with that name already exists.",
+        SaveError::InvalidPages | SaveError::Unsupported => {
+            "This PDF is built in a way Griffo can’t edit safely."
+        }
+        SaveError::Io(error) => return format!("The file couldn’t be written: {error}."),
+    }
+    .into()
+}
+
+pub(crate) fn refusal(error: &SaveError) -> String {
+    let reason = reason(error);
+    match error {
+        SaveError::SourceChanged | SaveError::Exists | SaveError::Io(_) => reason,
+        _ => format!("{reason} The file has not been changed."),
     }
 }
 

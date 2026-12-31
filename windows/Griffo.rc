@@ -1,0 +1,17 @@
+#include <windows.h>
+
+1 ICON "Griffo.ico"
+2 ICON "Griffo-dark.ico"
+1 24 "Griffo.manifest"
+
+101 DIALOGEX 0, 0, 216, 104
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Unlock PDF"
+FONT 9, "MS Shell Dlg"
+BEGIN
+    LTEXT "", 1001, 10, 10, 196, 24
+    LTEXT "&Password:", -1, 10, 41, 56, 12
+    EDITTEXT 1002, 68, 39, 138, 14, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "Open", IDOK, 104, 79, 48, 15
+    PUSHBUTTON "Cancel", IDCANCEL, 158, 79, 48, 15
+END

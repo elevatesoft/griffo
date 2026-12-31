@@ -15,6 +15,9 @@ mod content_bounds;
 mod copy_check;
 #[cfg(target_os = "macos")]
 mod file_save;
+#[cfg(windows)]
+#[path = "pdf/file_save_windows.rs"]
+pub(crate) mod file_save;
 #[cfg(any(not(target_os = "macos"), test))]
 mod portable_outline;
 mod search;
@@ -52,7 +55,7 @@ pub(crate) struct FixedPdf {
     pages: Vec<Page>,
     failed_geometry: Vec<usize>,
     outline: std::sync::OnceLock<Vec<OutlineEntry>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     source: Option<file_save::Source>,
 }
 
@@ -107,7 +110,15 @@ impl FixedPdf {
             document.source = Some(source);
             Ok(document)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let mut document = Self::from_bytes(bytes, password)?;
+            document.source = file_save::Source::for_open(path, &file)
+                .ok()
+                .filter(|source| source.check().is_ok());
+            Ok(document)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         Self::from_bytes(bytes, password)
     }
 
@@ -183,7 +194,7 @@ impl FixedPdf {
             pages,
             failed_geometry,
             outline,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             source: None,
         })
     }
@@ -211,22 +222,22 @@ impl FixedPdf {
         search::find(&self.glyphs(index), query)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub fn check_editability(&self) -> Result<(), SaveError> {
         Err(SaveError::Unsupported)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub fn save_copy(&self, _path: &Path, _keep: &[usize]) -> Result<(), SaveError> {
         Err(SaveError::Unsupported)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub fn save_in_place(&self, _keep: &[usize]) -> Result<(), SaveError> {
         Err(SaveError::Unsupported)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub fn check_editability(&self) -> Result<(), SaveError> {
         self.check_editability_inner()
     }
@@ -301,6 +312,19 @@ impl FixedPdf {
         let original = self.pdf.data().as_ref();
         let bytes = self.rewrite(keep)?;
         source.replace(original, &bytes)
+    }
+
+    #[cfg(windows)]
+    pub fn save_copy(&self, path: &Path, keep: &[usize]) -> Result<(), SaveError> {
+        file_save::check_destination(path)?;
+        file_save::publish_copy(path, &self.verified_copy(keep)?)
+    }
+
+    #[cfg(windows)]
+    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
+        let source = self.source.as_ref().ok_or(SaveError::SourceChanged)?;
+        source.check()?;
+        source.replace(&self.verified_copy(keep)?)
     }
 
     #[cfg(any(not(target_os = "macos"), test))]

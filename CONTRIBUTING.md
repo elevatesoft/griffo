@@ -28,6 +28,24 @@ They need an Apple silicon Mac in a logged-in desktop session, with the Xcode Co
 
 Griffo carries a lightly patched copy of the hayro PDF renderer. [`GRIFFO-PATCH.md`](vendor/hayro/GRIFFO-PATCH.md) says what changed and how to update it. The dependency audit uses the vendored crate's licensed manifest and matches advisories against its upstream crates.io identity and locked version.
 
+## Build the Windows shell
+
+Use an x64 Windows 11 machine with MSVC C++ build tools, the Windows SDK,
+Python 3 (`py -3`), and the Rust version in `rust-toolchain.toml`. From an x64
+developer shell with Cargo on `PATH`:
+
+```powershell
+.\scripts\build-windows.ps1
+cargo test --locked --target x86_64-pc-windows-msvc
+```
+
+The build embeds the icon and notices from the locked Windows runtime graph.
+It uses the size-optimized `windows-release` profile and enforces an 8 MiB
+executable limit. The executable is at
+`target\x86_64-pc-windows-msvc\windows-release\griffo.exe`. The Windows shell
+currently opens one PDF page or reflows DOCX, RTF, Markdown and text. Save and
+page deletion are not available.
+
 ## Package a macOS build
 
 Set `package.version` in `Cargo.toml` and update Griffo’s entry in `Cargo.lock`.
