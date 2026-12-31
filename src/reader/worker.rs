@@ -5,8 +5,6 @@ use std::{
     thread,
 };
 
-#[cfg(not(any(target_os = "macos", windows)))]
-use crate::document::VerifiedCopy;
 use crate::document::flow::{FlowDoc, Format};
 use crate::document::{
     FixedPdf, Glyph, OpenError, OutlineEntry, Page, PageContentBounds, Raster, SaveError,
@@ -28,8 +26,6 @@ pub(crate) enum Request {
     MeasureMargins(u64, usize),
     SearchPage(u64, usize, String),
     CheckEditability(u64),
-    #[cfg(not(any(target_os = "macos", windows)))]
-    PrepareCopy(u64, Vec<usize>),
     SaveCopy(u64, PathBuf, Vec<usize>),
     SaveInPlace(u64, Vec<usize>),
 }
@@ -43,8 +39,6 @@ pub(crate) enum Response {
     MeasuredMargins(u64, usize, Option<PageContentBounds>),
     SearchPage(u64, usize, Vec<SearchHit>),
     Editability(u64, Result<(), SaveError>),
-    #[cfg(not(any(target_os = "macos", windows)))]
-    PreparedCopy(u64, Result<VerifiedCopy, SaveError>),
     SavedCopy(u64, Result<(), SaveError>),
     SavedInPlace(u64, Result<(), SaveError>),
 }
@@ -199,11 +193,6 @@ pub(crate) fn start(send: impl FnMut(Response) + Send + 'static) -> Sender<Reque
                     Request::CheckEditability(token) => Response::Editability(
                         token,
                         save(document.as_ref(), damaged, FixedPdf::check_editability),
-                    ),
-                    #[cfg(not(any(target_os = "macos", windows)))]
-                    Request::PrepareCopy(token, keep) => Response::PreparedCopy(
-                        token,
-                        save(document.as_ref(), damaged, |pdf| pdf.verified_copy(&keep)),
                     ),
                     Request::SaveCopy(token, path, keep) => Response::SavedCopy(
                         token,
