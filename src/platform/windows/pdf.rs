@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     ops::Range,
 };
 
@@ -25,6 +25,8 @@ pub(super) struct Pdf {
     rasters: VecDeque<(RenderKey, Raster)>,
     bytes: usize,
     failed: Vec<RenderKey>,
+    pub unreadable: BTreeSet<usize>,
+    total: usize,
 }
 
 struct Plan {
@@ -37,6 +39,7 @@ impl Pdf {
     pub fn new(pages: Vec<Page>, grid: Grid, mode: Mode) -> Self {
         let layout = Layout::new(&pages, f64::from(grid.dip(grid.width).max(1.0)));
         let margins = Margins::new(mode, &pages);
+        let total = pages.len();
         Self {
             pages,
             layout,
@@ -47,7 +50,79 @@ impl Pdf {
             rasters: VecDeque::new(),
             bytes: 0,
             failed: Vec::new(),
+            unreadable: BTreeSet::new(),
+            total,
         }
+    }
+
+    pub fn pages(&self) -> &[Page] {
+        &self.pages
+    }
+
+    pub fn slot_of(&self, index: usize) -> Option<usize> {
+        self.pages
+            .binary_search_by_key(&index, |page| page.index)
+            .ok()
+    }
+
+    pub fn deleted(&self) -> BTreeSet<usize> {
+        (0..self.total)
+            .filter(|&index| self.slot_of(index).is_none())
+            .collect()
+    }
+
+    pub fn set_pages(&mut self, pages: Vec<Page>, scroll: f32) -> f32 {
+        const INTO: f64 = 0.5;
+        let at = f64::from(scroll) + INTO;
+        let place = self.layout.anchor(at).map(|(slot, _)| {
+            (
+                self.pages[slot].index,
+                self.layout.page_point(slot, (0.0, at)).1,
+            )
+        });
+        self.pages = pages;
+        let mut rasters = std::mem::take(&mut self.rasters);
+        rasters.retain(|(key, _)| self.slot_of(key.page).is_some());
+        self.bytes = rasters
+            .iter()
+            .map(|(_, raster)| raster.rgba.len() * 2)
+            .sum();
+        self.rasters = rasters;
+        self.rebuild(self.layout.width, 0.0);
+        let Some((index, source)) = place else {
+            return 0.0;
+        };
+        if let Some(slot) = self.slot_of(index) {
+            return (self.layout.source_y(slot, source) - INTO).max(0.0) as f32;
+        }
+        let next = self.pages.partition_point(|page| page.index < index);
+        self.layout.frame(next.min(self.pages.len() - 1)).y as f32
+    }
+
+    pub fn adopt(&mut self, before: Self) {
+        let pages = before.pages;
+        self.rasters = before
+            .rasters
+            .into_iter()
+            .filter_map(|(key, raster)| {
+                let page = pages
+                    .binary_search_by_key(&key.page, |page| page.index)
+                    .ok()?;
+                Some((RenderKey { page, ..key }, raster))
+            })
+            .collect();
+        self.bytes = self
+            .rasters
+            .iter()
+            .map(|(_, raster)| raster.rgba.len() * 2)
+            .sum();
+    }
+
+    pub fn restore(&mut self, grid: Grid, zoom: f64, slot: usize, fraction: f64) -> f32 {
+        self.zoom = zoom;
+        self.resize(grid, 0.0);
+        let frame = self.layout.frame(slot.min(self.pages.len() - 1));
+        (frame.y + frame.height * fraction).ceil() as f32
     }
 
     pub fn zoom(&self) -> f64 {
@@ -148,7 +223,10 @@ impl Pdf {
             .anchor(at)
             .map(|(slot, _)| (slot, self.layout.page_point(slot, (0.0, at)).1));
         for (key, raster) in &self.rasters {
-            let page = self.pages[key.page];
+            let Some(slot) = self.slot_of(key.page) else {
+                continue;
+            };
+            let page = self.pages[slot];
             if !self.refused_crops.contains(&key.page)
                 && !Self::check_crop(page, self.margins.crop(page), key.theme, raster)
             {
@@ -258,9 +336,10 @@ impl Pdf {
                 wanted,
             )
         {
-            let page = self.pages[key.page];
             let refused = !self.refused_crops.contains(&key.page)
-                && !Self::check_crop(page, self.layout.crop(key.page), key.theme, &raster);
+                && self.slot_of(key.page).is_some_and(|slot| {
+                    !Self::check_crop(self.pages[slot], self.layout.crop(slot), key.theme, &raster)
+                });
             self.rasters.push_back((key, raster));
             if refused {
                 self.refused_crops.insert(key.page);
@@ -319,6 +398,43 @@ impl Pdf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_pages_keeps_the_page_in_view_and_undo_restores_it() {
+        let grid = Grid {
+            width: 680,
+            height: 912,
+            dpi: 96,
+        };
+        let all: Vec<_> = (0..5)
+            .map(|index| Page {
+                index,
+                width: 500.0,
+                height: 700.0,
+            })
+            .collect();
+        let kept = |gone: &[usize]| -> Vec<Page> {
+            all.iter()
+                .copied()
+                .filter(|page| !gone.contains(&page.index))
+                .collect()
+        };
+        let mut pdf = Pdf::new(all.clone(), grid, Mode::Original);
+        let scroll = pdf.layout.frame(3).y as f32 + 120.0;
+        let moved = pdf.set_pages(kept(&[0, 2]), scroll);
+        assert!((moved - pdf.layout.frame(1).y as f32 - 120.0).abs() < 0.01);
+        assert_eq!(pdf.slot_of(3), Some(1));
+        assert_eq!(pdf.deleted(), BTreeSet::from([0, 2]));
+        let back = pdf.set_pages(all.clone(), moved);
+        assert!((back - scroll).abs() < 0.01);
+        assert!(pdf.deleted().is_empty());
+
+        let next = pdf.set_pages(kept(&[3]), scroll);
+        assert_eq!(next, pdf.layout.frame(3).y as f32);
+        assert_eq!(pdf.layout.page(3).index, 4);
+        let last = pdf.set_pages(kept(&[3, 4]), next);
+        assert_eq!(last, pdf.layout.frame(2).y as f32);
+    }
 
     #[test]
     fn zoom_preserves_the_source_point_under_the_focal_pixel() {

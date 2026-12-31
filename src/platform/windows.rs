@@ -1,6 +1,7 @@
 mod access;
 mod clipboard;
 mod contrast;
+mod editing;
 mod find;
 mod flow;
 mod ime;
@@ -55,11 +56,11 @@ use windows::{
             },
             Input::{
                 KeyboardAndMouse::{
-                    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT,
-                    TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE,
-                    VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_COMMA,
-                    VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
-                    VK_SUBTRACT, VK_TAB, VK_UP,
+                    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE,
+                    TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_BACK, VK_CONTROL,
+                    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F3, VK_HOME, VK_LEFT, VK_NEXT,
+                    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
+                    VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
                 },
                 Touch::{
                     CloseGestureInfoHandle, GESTUREINFO, GID_ZOOM, GetGestureInfo, HGESTUREINFO,
@@ -74,10 +75,11 @@ use windows::{
 
 use crate::{
     colors::Appearance,
-    document::{OpenError, OutlineEntry, Theme, flow::FlowDoc},
+    document::{OpenError, OutlineEntry, SaveError, Theme, flow::FlowDoc},
     find::Find,
     reader::{
         margins::Mode as MarginMode,
+        save::Saves,
         worker::{self, Background, Opened, Queue, Request, Response},
     },
 };
@@ -92,8 +94,10 @@ const ANIMATION_TIMER: usize = 1;
 const TITLE_TIMER: usize = 2;
 const MARGIN_TIMER: usize = 3;
 const CHROME_TIMER: usize = 4;
+const FOOTER_TIMER: usize = 5;
 const PREFERENCES_CHANGED: u32 = WM_APP + 1;
 const READER_READY: u32 = WM_APP + 2;
+const ALERT: u32 = WM_APP + 5;
 const DURATION: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Copy)]
@@ -216,6 +220,10 @@ struct State {
     name: String,
     path: Option<PathBuf>,
     unlock: Option<OpenError>,
+    saves: Saves<editing::Leave>,
+    editable: Option<std::result::Result<(), SaveError>>,
+    restore: Option<editing::Restore>,
+    alert: Option<(&'static str, String)>,
     theme: Theme,
     contrast: Option<Contrast>,
     follow_system: bool,
@@ -260,6 +268,10 @@ impl State {
             name: String::new(),
             path: None,
             unlock: None,
+            saves: Saves::default(),
+            editable: None,
+            restore: None,
+            alert: None,
             theme: if system_dark() {
                 Theme::Dark
             } else {
@@ -328,34 +340,51 @@ impl State {
             return;
         }
         reader.queue.outline_wanted = false;
-        self.document_token = self.document_token.wrapping_add(1);
+        reader.queue.check_wanted = false;
         self.sidebar = Sidebar::default();
-        self.access.focus = 0;
         self.sidebar_slide = motion::Slide::default();
         self.chrome_tick = None;
+        self.sheet = Sheet::Loading;
+        self.name.clear();
+        self.path = None;
+        self.restore = None;
+        self.saves = Saves::default();
+        self.reveal = None;
+        self.toggle_waiting = false;
+        unsafe {
+            let _ = KillTimer(Some(hwnd), ANIMATION_TIMER);
+            let _ = KillTimer(Some(hwnd), CHROME_TIMER);
+        }
+        self.reset_document(hwnd);
+        self.scroll = 0.0;
+        self.scroll_max = 0.0;
+        self.schedule_reader(Grid::read(hwnd));
+        invalidate(hwnd);
+    }
+
+    fn reset_document(&mut self, hwnd: HWND) {
+        self.document_token = self.document_token.wrapping_add(1);
+        self.access.focus = 0;
         self.find = None;
         self.menu = None;
         self.selection = None;
         self.drag_origin = None;
         self.margin_live = false;
-        self.sheet = Sheet::Loading;
-        self.name.clear();
-        self.path = None;
         self.unlock = None;
+        self.editable = None;
         self.open_hover = false;
         self.pinch = None;
-        self.reveal = None;
-        self.toggle_waiting = false;
         unsafe {
-            let _ = KillTimer(Some(hwnd), ANIMATION_TIMER);
             let _ = KillTimer(Some(hwnd), MARGIN_TIMER);
-            let _ = KillTimer(Some(hwnd), CHROME_TIMER);
+            let _ = KillTimer(Some(hwnd), FOOTER_TIMER);
         }
         self.painter.reset_document();
-        self.scroll = 0.0;
-        self.scroll_max = 0.0;
-        self.schedule_reader(Grid::read(hwnd));
-        invalidate(hwnd);
+    }
+
+    fn reload(&mut self, path: PathBuf) {
+        if let Some(reader) = &mut self.reader {
+            reader.queue.queue_open(path, None);
+        }
     }
 
     fn schedule_reader(&mut self, grid: Grid) {
@@ -370,6 +399,7 @@ impl State {
         let request = reader
             .queue
             .take_open()
+            .or_else(|| self.saves.begin(self.document_token))
             .or_else(|| self.selection.as_ref()?.next_page().map(Request::Text))
             .or_else(|| {
                 let Sheet::Pdf(pdf) = &self.sheet else {
@@ -429,12 +459,35 @@ impl State {
                 reader.queue.working = false;
                 reader.queue.opened();
                 if !reader.queue.pending() {
+                    let restore = self.restore.take();
+                    if restore.is_some() {
+                        let sidebar = std::mem::take(&mut self.sidebar);
+                        if let (Ok(Opened::Pdf(_)), Sheet::Pdf(pdf)) = (&opened, &self.sheet) {
+                            self.sidebar = sidebar.reopened(|index| pdf.slot_of(index));
+                        } else {
+                            self.sidebar_slide = motion::Slide::default();
+                        }
+                        self.reset_document(hwnd);
+                    }
+                    let keep_frame = restore.is_some() && matches!(opened, Ok(Opened::Pdf(_)));
+                    let Some(reader) = &mut self.reader else {
+                        return;
+                    };
                     self.name = opening::file_name(&path);
                     let grid = Grid::read(hwnd);
                     self.sheet = match opened {
                         Ok(Opened::Pdf(pages)) => {
+                            reader.queue.check_wanted = true;
+                            reader.queue.outline_wanted = self.sidebar.tab.is_some();
                             self.sidebar.pages.set_count(pages.len());
-                            Sheet::Pdf(Pdf::new(pages, grid, self.margin_mode))
+                            let mut pdf = Pdf::new(pages, grid, self.margin_mode);
+                            if restore.is_some()
+                                && let Sheet::Pdf(before) =
+                                    std::mem::replace(&mut self.sheet, Sheet::Loading)
+                            {
+                                pdf.adopt(before);
+                            }
+                            Sheet::Pdf(pdf)
                         }
                         Ok(Opened::Flow(doc)) => {
                             let headings = doc.blocks.iter().any(|block| {
@@ -450,7 +503,14 @@ impl State {
                         Err(error) => Sheet::Unreadable(opening::Failure::new(&path, error)),
                     };
                     self.path = Some(path);
-                    if !unsafe { IsZoomed(hwnd).as_bool() } {
+                    if let Some(restore) = restore {
+                        self.restore_place(grid, restore);
+                    }
+                    if let Some(leave) = self.saves.after_save.take() {
+                        self.leave(hwnd, leave);
+                        return;
+                    }
+                    if !keep_frame && !unsafe { IsZoomed(hwnd).as_bool() } {
                         let (width, height) = self.initial_size();
                         resize_window(hwnd, grid, width, height);
                     }
@@ -461,6 +521,11 @@ impl State {
                 reader.queue.working = false;
                 let grid = Grid::read(hwnd);
                 let body_grid = self.sidebar.body_grid(grid);
+                if raster.is_err()
+                    && let Sheet::Pdf(pdf) = &mut self.sheet
+                {
+                    pdf.unreadable.insert(key.page);
+                }
                 if grid.width > 0
                     && grid.height > grid.px(32.0)
                     && let Sheet::Pdf(pdf) = &mut self.sheet
@@ -478,7 +543,22 @@ impl State {
                 reader.queue.working = false;
                 if token == self.document_token {
                     self.sidebar.set_outline(entries);
+                    if self.sidebar.tab == Some(Tab::Contents) && !self.sidebar.has_outline() {
+                        self.sidebar.set_tab(Some(Tab::Pages));
+                    }
                     invalidate(hwnd);
+                }
+            }
+            Response::Editability(token, result) => {
+                reader.queue.working = false;
+                if token == self.document_token {
+                    self.editable = Some(result);
+                }
+            }
+            Response::SavedCopy(token, result) | Response::SavedInPlace(token, result) => {
+                reader.queue.working = false;
+                if token == self.document_token {
+                    self.saved(hwnd, result);
                 }
             }
             Response::SearchPage(token, page, hits) => {
@@ -515,6 +595,7 @@ impl State {
             }
             _ => return,
         }
+        self.refresh_deletable();
         let grid = Grid::read(hwnd);
         self.relayout(grid);
         self.schedule_reader(grid);
@@ -566,7 +647,12 @@ impl State {
         } else {
             &self.name
         };
-        x < right && x < left + self.painter.title_width(name, right - left) + 4.0
+        x < right
+            && x < left
+                + self
+                    .painter
+                    .title_width(name, self.title_note(), right - left)
+                + 4.0
     }
 
     fn toggle(&mut self, hwnd: HWND) {
@@ -696,6 +782,9 @@ impl State {
         let scene = paint::Scene {
             sheet: &self.sheet,
             name: &self.name,
+            note: self.title_note(),
+            unsaved: self.unsaved(),
+            commands: self.commands(),
             center: self.center(),
             active: self.active,
             hover: self.hover,
@@ -750,6 +839,9 @@ impl State {
         let scene = paint::Scene {
             sheet: &self.sheet,
             name: &self.name,
+            note: self.title_note(),
+            unsaved: self.unsaved(),
+            commands: self.commands(),
             center: self.center(),
             active: self.active,
             hover: self.hover,
@@ -764,7 +856,9 @@ impl State {
             colors: self.values.colors,
             contrast: self.contrast,
             keyboard_focus: None,
-            title_alpha: f64::from(u8::from(self.show_title || self.menu.is_some())),
+            title_alpha: f64::from(u8::from(
+                self.show_title || self.menu.as_ref().is_some_and(menu::Menu::commands),
+            )),
             caption_alpha: None,
         };
         let phase = self
@@ -855,7 +949,9 @@ impl State {
                     .map_or(0, |(slot, _)| slot);
                 self.sidebar.follow_page(slot, grid, pdf.layout.len());
                 self.painter
-                    .prepare_outline(&mut self.sidebar, grid, slot, true);
+                    .prepare_outline(&mut self.sidebar, grid, slot, true, |index| {
+                        pdf.slot_of(index)
+                    });
             }
             Sheet::Flow(..) => {
                 let Some(flow) = self.painter.flow() else {
@@ -881,7 +977,7 @@ impl State {
                     .partition_point(|paragraph| paragraph.y <= self.scroll)
                     .saturating_sub(1);
                 self.painter
-                    .prepare_outline(&mut self.sidebar, grid, slot, false);
+                    .prepare_outline(&mut self.sidebar, grid, slot, false, Some);
             }
             _ => {}
         }
@@ -924,6 +1020,7 @@ impl State {
         if self.chrome_tick.is_some()
             || !(self.sidebar_slide.moving()
                 || self.sidebar.hover_moving()
+                || self.sidebar.footer.moving()
                 || self.title_alpha != self.title_goal()
                 || self.caption_alpha != self.caption_goals())
         {
@@ -941,7 +1038,10 @@ impl State {
 
     fn title_goal(&self) -> f64 {
         f64::from(u8::from(
-            self.show_title || self.menu.is_some() || self.access.focus == access::FILE,
+            self.show_title
+                || self.saves.busy()
+                || self.menu.as_ref().is_some_and(menu::Menu::commands)
+                || self.access.focus == access::FILE,
         ))
     }
 
@@ -957,6 +1057,11 @@ impl State {
             self.sidebar.set_tab(None);
         }
         let fading = self.sidebar.advance_hover(seconds);
+        let rising = self.sidebar.footer.advance(seconds);
+        if rising || self.sidebar.footer_height() > 0.0 {
+            let count = self.pdf_count();
+            self.sidebar.scroll_pages(0.0, Grid::read(hwnd), count);
+        }
         let fade = seconds / 0.1;
         use crate::reader::motion::toward;
         let title_goal = self.title_goal();
@@ -971,6 +1076,7 @@ impl State {
         }
         if !sliding
             && !fading
+            && !rising
             && self.caption_alpha == caption_goals
             && self.title_alpha == title_goal
         {
@@ -995,6 +1101,67 @@ impl State {
         )
     }
 
+    fn icon_center(&self, grid: Grid, slot: usize, page: crate::document::Page) -> (f32, f32) {
+        let number = self
+            .painter
+            .number_width(slot, self.sidebar.pages.current == slot);
+        self.sidebar.icon_center(grid, slot, page, number)
+    }
+
+    fn over_icon(&self, grid: Grid, at: (f32, f32)) -> Option<usize> {
+        let Sheet::Pdf(pdf) = &self.sheet else {
+            return None;
+        };
+        let count = pdf.layout.len();
+        let slot = self.sidebar.page_area(grid, at, count)?;
+        self.sidebar.delete_label(slot, count)?;
+        let (x, y) = self.icon_center(grid, slot, pdf.layout.page(slot));
+        let at = self.sidebar.inside(grid, at);
+        ((at.0 - x).abs() <= 12.0 && (at.1 - y).abs() <= 12.0).then_some(slot)
+    }
+
+    fn point_sidebar(&mut self, grid: Grid, point: POINT) -> Option<SideHit> {
+        let at = (grid.dip(point.x), grid.dip(point.y));
+        if !self.sidebar.moved(at) || !self.sidebar_slide.open() {
+            return None;
+        }
+        let over = self.over_icon(grid, at);
+        if let Some((slot, inside)) = &mut self.sidebar.pressed {
+            *inside = slot.is_some() && *slot == over;
+            return self.sidebar.hover;
+        }
+        self.sidebar.over = over.is_some();
+        self.sidebar
+            .page_area(grid, at, self.pdf_count())
+            .map(SideHit::Page)
+            .or_else(|| self.sidebar_hit(grid, point))
+    }
+
+    fn press_icon(&mut self, grid: Grid, point: POINT) -> bool {
+        if !self.sidebar_slide.open() || self.pdf_count() == 0 {
+            return false;
+        }
+        let at = (grid.dip(point.x), grid.dip(point.y));
+        let quiet = self
+            .sidebar
+            .quiet
+            .filter(|_| self.sidebar.pointer == Some(at));
+        let again = quiet.is_some_and(|since| {
+            since.elapsed().as_millis() < u128::from(unsafe { GetDoubleClickTime() })
+        });
+        let slot = self.over_icon(grid, at).filter(|_| quiet.is_none());
+        if slot.is_some() || again {
+            self.sidebar.pressed = Some((slot, slot.is_some()));
+            self.sidebar.focused = true;
+        }
+        slot.is_some() || again
+    }
+
+    fn leave_sidebar(&mut self) {
+        self.sidebar.focused = false;
+        self.sidebar.pages.selected.clear();
+    }
+
     fn follow_sidebar(&mut self, hwnd: HWND, hit: SideHit) {
         self.sidebar.focused = true;
         match hit {
@@ -1008,11 +1175,15 @@ impl State {
                 if ctrl() {
                     self.sidebar.pages.toggle(slot);
                 } else {
-                    let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                    let extend = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+                        && !self.sidebar.pages.selected.is_empty();
                     self.sidebar.pages.select(slot, extend);
-                    self.jump_to(hwnd, slot);
+                    if !extend {
+                        self.jump_to(hwnd, slot);
+                    }
                 }
             }
+            SideHit::Undo => self.undo_deletion(hwnd),
             SideHit::Outline(index) => {
                 if let Some(slot) = self.sidebar.rows.get(index).and_then(|row| row.slot) {
                     self.jump_to(hwnd, slot);
@@ -1617,7 +1788,7 @@ fn dispatch(
                 state.open_hover = msg == WM_MOUSEMOVE && state.open_link(grid, coords(lp));
                 let side_hover = if msg == WM_MOUSEMOVE {
                     state.drag_document(hwnd, grid, coords(lp));
-                    state.sidebar_hit(grid, coords(lp))
+                    state.point_sidebar(grid, coords(lp))
                 } else {
                     None
                 };
@@ -1645,7 +1816,10 @@ fn dispatch(
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.hover = None;
                 state.open_hover = false;
-                state.sidebar.set_hover(None);
+                if state.menu.is_none() {
+                    state.sidebar.set_hover(None);
+                    state.sidebar.over = false;
+                }
                 state.start_chrome_motion(hwnd);
                 if let Sheet::Panel(panel) = &mut state.sheet {
                     panel.hover = None;
@@ -1722,8 +1896,17 @@ fn dispatch(
             if let Ok(mut state) = state.try_borrow_mut() {
                 let grid = Grid::read(hwnd);
                 let point = coords(lp);
-                if let Some(position) = state.document_point(grid, point, false) {
-                    state.selection = Some(selection::Selection::new(position));
+                if state.press_icon(grid, point) {
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    invalidate(hwnd);
+                } else if let Some(position) = state.document_point(grid, point, false) {
+                    let mut selection = selection::Selection::new(position);
+                    if let Sheet::Pdf(pdf) = &state.sheet {
+                        selection.deleted = pdf.deleted();
+                    }
+                    state.selection = Some(selection);
                     state.drag_origin = Some(point);
                     unsafe {
                         SetCapture(hwnd);
@@ -1735,6 +1918,7 @@ fn dispatch(
         WM_CAPTURECHANGED => {
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.drag_origin = None;
+                state.sidebar.pressed = None;
             }
             return None;
         }
@@ -1746,9 +1930,23 @@ fn dispatch(
             let mut failure_action = None;
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.access.focus = 0;
-                if state.drag_origin.is_some() {
+                if let Some((slot, _)) = state.sidebar.pressed.take() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    let at = (grid.dip(point.x), grid.dip(point.y));
+                    if let Some(slot) = slot
+                        && state.over_icon(grid, at) == Some(slot)
+                    {
+                        state.sidebar.pointer = Some(at);
+                        let pages = state.sidebar.pages.targets(slot);
+                        state.delete_pages(hwnd, &pages);
+                    }
+                    invalidate(hwnd);
+                } else if state.drag_origin.is_some() {
                     state.drag_document(hwnd, grid, point);
                     state.drag_origin = None;
+                    state.leave_sidebar();
                     if let Some(bar) = &mut state.find {
                         bar.focused = false;
                     }
@@ -1775,7 +1973,7 @@ fn dispatch(
                 } else if state.title_hit(grid, point) {
                     popup = true;
                 } else {
-                    state.sidebar.focused = false;
+                    state.leave_sidebar();
                     if let Some(bar) = &mut state.find {
                         bar.focused = false;
                         bar.composing.clear();
@@ -1805,10 +2003,9 @@ fn dispatch(
         WM_DROPFILES => {
             let path = opening::dropped_file(HDROP(wp.0 as *mut _));
             if let Some(path) = path
-                && let Ok(mut state) = state.try_borrow_mut()
-                && state.owner.is_none()
+                && state.try_borrow().is_ok_and(|state| state.owner.is_none())
             {
-                state.load(hwnd, path);
+                editing::open(hwnd, state, path);
             }
         }
         WM_CONTEXTMENU if state.try_borrow().is_ok_and(|state| state.owner.is_none()) => {
@@ -1822,6 +2019,18 @@ fn dispatch(
                     && (0..grid.width).contains(&client.x)
                     && (grid.px(32.0)..grid.height).contains(&client.y)
                 {
+                    if let Ok(mut state) = state.try_borrow_mut() {
+                        let at = (grid.dip(client.x), grid.dip(client.y));
+                        let count = state.pdf_count();
+                        if let Some(slot) = state.sidebar.page_area(grid, at, count) {
+                            if let Some(label) = state.sidebar.delete_label(slot, count) {
+                                let pages = state.sidebar.pages.targets(slot);
+                                state.sidebar.pointer = Some(at);
+                                menu::show_delete(hwnd, &mut state, client, label, pages);
+                            }
+                            return Some(LRESULT(0));
+                        }
+                    }
                     menu::show(hwnd, state, Some(client), false);
                 } else {
                     return None;
@@ -1837,6 +2046,33 @@ fn dispatch(
         }
         WM_KEYDOWN if (wp.0 == b'O' as usize && ctrl()) || wp.0 == VK_RETURN.0 as usize => {
             open_document(hwnd, state);
+        }
+        WM_KEYDOWN if wp.0 == b'S' as usize && ctrl() => {
+            if unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 } {
+                editing::save_as(hwnd, state);
+            } else if let Ok(mut state) = state.try_borrow_mut() {
+                state.save(hwnd);
+            }
+        }
+        WM_KEYDOWN if wp.0 == b'Z' as usize && ctrl() => {
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.undo_deletion(hwnd);
+            }
+        }
+        WM_CLOSE if state.try_borrow().is_ok_and(|state| state.owner.is_none()) => {
+            if editing::may_leave(hwnd, state, || editing::Leave::Close) {
+                return None;
+            }
+        }
+        WM_QUERYENDSESSION
+            if state
+                .try_borrow()
+                .is_ok_and(|state| state.unsaved() || state.saves.busy()) => {}
+        ALERT => editing::show_alert(hwnd, state),
+        WM_TIMER if wp.0 == FOOTER_TIMER => {
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.show_footer(hwnd, false);
+            }
         }
         WM_KEYDOWN if wp.0 == VK_OEM_COMMA.0 as usize && ctrl() => {
             settings::show(hwnd, state);
@@ -1918,7 +2154,20 @@ fn dispatch(
                             state.sidebar.pages.current.saturating_sub(1)
                         };
                         state.follow_sidebar(hwnd, SideHit::Page(slot));
+                        state.jump_to(hwnd, slot);
                         return Some(LRESULT(0));
+                    }
+                    if state.sidebar.tab == Some(Tab::Pages) {
+                        if wp.0 as u16 == VK_DELETE.0 || wp.0 as u16 == VK_BACK.0 {
+                            let pages = state.sidebar.pages.selected.clone();
+                            state.delete_pages(hwnd, &pages);
+                            return Some(LRESULT(0));
+                        }
+                        if wp.0 as u16 == VK_ESCAPE.0 {
+                            state.sidebar.pages.selected.clear();
+                            invalidate(hwnd);
+                            return Some(LRESULT(0));
+                        }
                     }
                 }
                 let amount = match wp.0 as u16 {
@@ -1997,6 +2246,9 @@ fn dispatch(
                     state
                         .sidebar
                         .scroll(-f32::from(delta), grid, count, count > 0);
+                    let hover = state.point_sidebar(grid, point);
+                    state.sidebar.set_hover(hover);
+                    state.start_chrome_motion(hwnd);
                     invalidate(hwnd);
                 } else {
                     if matches!(state.sheet, Sheet::Pdf(_))
@@ -2085,9 +2337,10 @@ fn dispatch(
 }
 
 fn focus_control(hwnd: HWND, state: &mut State, id: i32) {
+    let commands = state.commands();
     if let Some(menu) = &mut state.menu {
         let row = (id - access::MENU_BASE) as usize;
-        if row < menu::ROWS.len() && menu::enabled(row, &state.sheet) {
+        if row < menu.rows().len() && menu.on(row, &commands) {
             menu.selected = Some(row);
             invalidate(hwnd);
         }
@@ -2117,7 +2370,12 @@ fn focus_control(hwnd: HWND, state: &mut State, id: i32) {
 }
 
 fn invoke_control(hwnd: HWND, state: &RefCell<State>, id: i32) {
-    let menu_open = {
+    let row = (id - access::MENU_BASE) as usize;
+    if row < menu::ROWS.len() {
+        menu::run(hwnd, state, row);
+        return;
+    }
+    {
         let Ok(mut state) = state.try_borrow_mut() else {
             return;
         };
@@ -2127,14 +2385,7 @@ fn invoke_control(hwnd: HWND, state: &RefCell<State>, id: i32) {
             return;
         }
         invalidate(hwnd);
-        state.menu.take().is_some()
-    };
-    let row = (id - access::MENU_BASE) as usize;
-    if row < menu::ROWS.len() {
-        if menu_open {
-            menu::run(hwnd, state, row);
-        }
-        return;
+        state.menu = None;
     }
     match id {
         access::FILE => menu::show(hwnd, state, None, true),
@@ -2159,6 +2410,14 @@ fn invoke_control(hwnd: HWND, state: &RefCell<State>, id: i32) {
             };
             if let Some(control) = access::panel_control(hwnd, &state, id) {
                 settings::invoke(hwnd, &mut state, control);
+                return;
+            }
+            if let Some(slot) = access::delete_slot(id) {
+                let count = state.pdf_count();
+                if state.sidebar.delete_label(slot, count).is_some() {
+                    let pages = state.sidebar.pages.targets(slot);
+                    state.delete_pages(hwnd, &pages);
+                }
                 return;
             }
             if let Some(hit) = access::sidebar_hit(id, &state) {
@@ -2261,9 +2520,7 @@ fn open_document(hwnd: HWND, state: &RefCell<State>) {
     }
     let length = path.iter().position(|&c| c == 0).unwrap_or(path.len());
     let path = PathBuf::from(OsString::from_wide(&path[..length]));
-    if let Ok(mut state) = state.try_borrow_mut() {
-        state.load(hwnd, path);
-    }
+    editing::open(hwnd, state, path);
 }
 
 fn resize_window(hwnd: HWND, grid: Grid, width: f32, height: f32) {

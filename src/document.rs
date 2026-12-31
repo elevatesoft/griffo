@@ -1,8 +1,10 @@
 pub(crate) mod flow;
 mod pdf;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) use pdf::VerifiedCopy;
+#[cfg(windows)]
+pub(crate) use pdf::file_save::{copy_unedited, replace_existing};
 pub(crate) use pdf::{FixedPdf, raster_bytes};
 
 use std::{fmt, io};

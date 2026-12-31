@@ -1,6 +1,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     ops::Range,
+    time::Instant,
 };
 
 use windows::{
@@ -15,7 +16,7 @@ use windows::{
 use crate::{
     document::{OutlineEntry, Page, Raster, Theme},
     outline::Outline,
-    reader::{render::THUMB_CACHE, sidebar::PagesSelection, worker::RenderKey},
+    reader::{motion::Spring, render::THUMB_CACHE, sidebar::PagesSelection, worker::RenderKey},
 };
 
 use super::Grid;
@@ -25,6 +26,7 @@ const PAGE_TOP: f32 = 72.0;
 const THUMB_WIDTH: f32 = 152.0;
 const THUMB_HEIGHT: f32 = 196.0;
 const ROW_HEIGHT: f32 = 235.0;
+pub(super) const FOOTER: f32 = 72.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -37,6 +39,7 @@ pub(super) enum Hit {
     Tab(Tab),
     Page(usize),
     Outline(usize),
+    Undo,
 }
 
 pub(super) struct Row {
@@ -58,7 +61,14 @@ pub(super) struct Sidebar {
     pub tab: Option<Tab>,
     pub remembered: Option<Tab>,
     pub pages: PagesSelection,
-    hover: Option<Hit>,
+    pub hover: Option<Hit>,
+    pub deletable: bool,
+    pub over: bool,
+    pub pressed: Option<(Option<usize>, bool)>,
+    pub pointer: Option<(f32, f32)>,
+    pub quiet: Option<Instant>,
+    pub footer: Spring,
+    pub deleted: usize,
     hover_amount: f64,
     leaving: Option<(Hit, f64)>,
     pub moving_width: Option<f32>,
@@ -119,6 +129,92 @@ impl Sidebar {
             .filter(|(_, amount)| *amount > 0.0);
         self.hover = hit;
         self.hover_amount = amount;
+    }
+
+    pub fn reopened(self, slot_of: impl Fn(usize) -> Option<usize>) -> Self {
+        let thumbs = self
+            .thumbs
+            .into_iter()
+            .filter_map(|(key, raster)| {
+                let page = slot_of(key.page)?;
+                Some((RenderKey { page, ..key }, raster))
+            })
+            .collect();
+        Self {
+            thumbs,
+            tab: self.tab,
+            remembered: self.remembered,
+            moving_width: self.moving_width,
+            focused: self.focused,
+            page_scroll: self.page_scroll,
+            footer: self.footer,
+            deleted: self.deleted,
+            pointer: self.pointer,
+            quiet: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    pub fn quiet(&mut self) {
+        self.quiet = Some(Instant::now());
+        self.hover = None;
+        self.leaving = None;
+        self.over = false;
+    }
+
+    pub fn moved(&mut self, at: (f32, f32)) -> bool {
+        if self.quiet.is_some() && self.pointer == Some(at) {
+            return false;
+        }
+        self.quiet = None;
+        self.pointer = Some(at);
+        true
+    }
+
+    pub fn delete_label(&self, slot: usize, count: usize) -> Option<String> {
+        let targets = self.pages.targets(slot).len();
+        (self.deletable && slot < count && targets < count).then(|| {
+            if targets == 1 {
+                "Delete page".into()
+            } else {
+                format!("Delete {targets} pages")
+            }
+        })
+    }
+
+    pub fn icon_alpha(&self, slot: usize, count: usize) -> f64 {
+        if self.delete_label(slot, count).is_some() {
+            self.hover_alpha(Hit::Page(slot))
+        } else {
+            0.0
+        }
+    }
+
+    pub fn icon_center(&self, grid: Grid, slot: usize, page: Page, number: f32) -> (f32, f32) {
+        let (.., bottom) = self.thumb_bounds(grid, slot, page);
+        (
+            grid.snap((self.content_width(grid) + number + 26.0) / 2.0 - 10.0),
+            grid.snap(bottom + 13.0),
+        )
+    }
+
+    pub fn footer_height(&self) -> f32 {
+        (self.footer.at as f32).round()
+    }
+
+    pub fn inside(&self, grid: Grid, (x, y): (f32, f32)) -> (f32, f32) {
+        (x + self.content_width(grid) - self.width(grid), y)
+    }
+
+    pub fn page_area(&self, grid: Grid, (x, y): (f32, f32), count: usize) -> Option<usize> {
+        if self.tab != Some(Tab::Pages)
+            || !(0.0..self.width(grid)).contains(&x)
+            || !(PAGE_TOP - 8.0..grid.dip(grid.height) - self.footer_height()).contains(&y)
+        {
+            return None;
+        }
+        let slot = ((y + self.page_scroll - PAGE_TOP + 8.0) / ROW_HEIGHT) as usize;
+        (slot < count).then_some(slot)
     }
 
     pub fn advance_hover(&mut self, seconds: f64) -> bool {
@@ -182,6 +278,7 @@ impl Sidebar {
         grid: Grid,
         current: usize,
         pdf: bool,
+        slot_of: impl Fn(usize) -> Option<usize>,
     ) -> Result<()> {
         if self.tab != Some(Tab::Contents) {
             return Ok(());
@@ -189,12 +286,12 @@ impl Sidebar {
         let Some(outline) = &self.outline else {
             return Ok(());
         };
-        let current = outline.at_page(current, Some);
+        let current = outline.at_page(current, &slot_of);
         let size = (self.content_width(grid) - 40.0).max(1.0);
         if self.outline_current != Some(current) || self.outline_width != size {
             let mut top = 0.0;
             let mut rows = Vec::new();
-            for row in outline.rows(current, Some) {
+            for row in outline.rows(current, &slot_of) {
                 let active = Some(row.entry) == current;
                 let x = 20.0 + (row.level.min(5) as f32) * 24.0;
                 let label_x = x + if row.number.is_none() {
@@ -256,7 +353,7 @@ impl Sidebar {
             self.outline_current = Some(current);
             self.outline_width = size;
         }
-        let available = grid.dip(grid.height) - Self::contents_top(pdf);
+        let available = grid.dip(grid.height) - Self::contents_top(pdf) - self.footer_height();
         self.outline_scroll = self
             .outline_scroll
             .clamp(0.0, self.outline_limit(available));
@@ -278,22 +375,25 @@ impl Sidebar {
     pub fn show_page(&mut self, grid: Grid, count: usize) {
         if !self.visible(grid, count).contains(&self.pages.current) {
             self.page_scroll = (self.pages.current.saturating_sub(2) as f32 * ROW_HEIGHT)
-                .min(Self::page_limit(grid, count));
+                .min(self.page_limit(grid, count));
         }
     }
 
-    fn page_limit(grid: Grid, count: usize) -> f32 {
-        (PAGE_TOP + count as f32 * ROW_HEIGHT - grid.dip(grid.height)).max(0.0)
+    fn page_limit(&self, grid: Grid, count: usize) -> f32 {
+        (PAGE_TOP + count as f32 * ROW_HEIGHT + self.footer_height() - grid.dip(grid.height))
+            .max(0.0)
+    }
+
+    pub fn scroll_pages(&mut self, delta: f32, grid: Grid, count: usize) {
+        self.page_scroll = (self.page_scroll + delta).clamp(0.0, self.page_limit(grid, count));
     }
 
     pub fn scroll(&mut self, delta: f32, grid: Grid, count: usize, pdf: bool) {
         match self.tab {
-            Some(Tab::Pages) => {
-                self.page_scroll =
-                    (self.page_scroll + delta).clamp(0.0, Self::page_limit(grid, count));
-            }
+            Some(Tab::Pages) => self.scroll_pages(delta, grid, count),
             Some(Tab::Contents) => {
-                let available = grid.dip(grid.height) - Self::contents_top(pdf);
+                let available =
+                    grid.dip(grid.height) - Self::contents_top(pdf) - self.footer_height();
                 self.outline_scroll =
                     (self.outline_scroll + delta).clamp(0.0, self.outline_limit(available));
             }
@@ -393,8 +493,14 @@ impl Sidebar {
         if x >= self.width(grid) || y < 32.0 {
             return None;
         }
-        let x = x + self.content_width(grid) - self.width(grid);
+        let area = self.page_area(grid, (x, y), count);
+        let (x, _) = self.inside(grid, (x, y));
         let tab = self.tab?;
+        let foot = y - (grid.dip(grid.height) - self.footer_height());
+        if foot >= 0.0 {
+            return ((30.0..58.0).contains(&foot) && (12.0..64.0).contains(&x))
+                .then_some(Hit::Undo);
+        }
         if pdf && (36.0..60.0).contains(&y) {
             return if (14.0..68.0).contains(&x) {
                 Some(Hit::Tab(Tab::Pages))
@@ -405,13 +511,12 @@ impl Sidebar {
             };
         }
         match tab {
-            Tab::Pages if y >= 64.0 => {
-                let row = (y + self.page_scroll - PAGE_TOP) / ROW_HEIGHT;
-                (row >= 0.0
-                    && (row as usize) < count
-                    && (row.fract() * ROW_HEIGHT) <= 217.0
-                    && (20.0..self.content_width(grid) - 20.0).contains(&x))
-                .then_some(Hit::Page(row as usize))
+            Tab::Pages => {
+                let within = (y + self.page_scroll - PAGE_TOP + 8.0) % ROW_HEIGHT;
+                area.filter(|_| {
+                    within <= 229.0 && (36.0..self.content_width(grid) - 36.0).contains(&x)
+                })
+                .map(Hit::Page)
             }
             Tab::Contents if y >= Self::contents_top(pdf) => {
                 let y = y + self.outline_scroll - Self::contents_top(pdf);
