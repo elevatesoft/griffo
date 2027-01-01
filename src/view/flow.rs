@@ -133,13 +133,13 @@ define_class!(
         fn places_line(
             &self,
             manager: &NSLayoutManager,
-            fragment: NonNull<NSRect>,
             _: NonNull<NSRect>,
+            used: NonNull<NSRect>,
             baseline: NonNull<f64>,
             _: &NSTextContainer,
             glyphs: NSRange,
         ) -> bool {
-            self.center_line(manager, baseline, fragment, glyphs)
+            self.center_line(manager, baseline, unsafe { used.as_ref().size.height }, glyphs)
         }
     }
 
@@ -200,7 +200,7 @@ impl ReaderText {
         &self,
         manager: &NSLayoutManager,
         baseline: NonNull<f64>,
-        fragment: NonNull<NSRect>,
+        used_height: f64,
         glyphs: NSRange,
     ) -> bool {
         let storage = &self.ivars().storage;
@@ -227,8 +227,7 @@ impl ReaderText {
                 0.0
             };
             top += space;
-            let line_size = unsafe { fragment.as_ref().size.height };
-            if math && line_size > style.minimumLineHeight() + space + 1.0 {
+            if math && used_height > style.minimumLineHeight() {
                 return false;
             }
         }
