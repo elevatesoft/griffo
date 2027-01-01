@@ -1,4 +1,4 @@
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 use std::time::Duration;
 use std::{path::PathBuf, time::Instant};
 
@@ -7,10 +7,10 @@ use crate::{
     edits::Edits,
 };
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 pub(crate) const SLOW_SAVE: &str = "This is taking longer than usual. If you close now, the save may not finish. The original file won’t be damaged.";
 
 use super::worker::Request;
@@ -88,7 +88,7 @@ impl<L> Saves<L> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 impl<L> Saves<L> {
     pub fn close_wait(&self, now: Instant) -> Option<Duration> {
         self.started

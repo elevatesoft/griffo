@@ -23,6 +23,10 @@ unsafe extern "C" fn closed(_: *mut gtk::GtkWidget, data: *mut c_void) {
     unsafe { (*data.cast::<Shell>()).asking.set(ptr::null_mut()) }
 }
 
+unsafe extern "C" fn slow_closed(_: *mut gtk::GtkWidget, data: *mut c_void) {
+    unsafe { (*data.cast::<Cell<*mut gtk::GtkWindow>>()).set(ptr::null_mut()) }
+}
+
 unsafe extern "C" fn key(
     _: *mut gtk::GtkEventControllerKey,
     key: u32,
@@ -64,17 +68,8 @@ pub(super) unsafe fn sync_theme(shell: &Shell) {
     }
 }
 
-/// Asks whether to keep the deletions before the window closes or opens another file.
-pub(super) unsafe fn to_save(shell: &Shell, path: &Path, deleted: usize, leave: Leave) {
+unsafe fn question(shell: &Shell, height: i32) -> (*mut gtk::GtkWindow, *mut gtk::GtkWidget) {
     unsafe {
-        let open = shell.asking.get();
-        if !open.is_null() {
-            let ask =
-                gobject_sys::g_object_get_data(open.cast(), c"griffo-ask".as_ptr()).cast::<Ask>();
-            (*ask).leave.set(Some(leave));
-            gtk::gtk_window_present(open);
-            return;
-        }
         let window = gtk::gtk_window_new().cast::<gtk::GtkWindow>();
         gtk::gtk_window_set_title(window, c"Griffo".as_ptr());
         gtk::gtk_window_set_transient_for(window, shell.window);
@@ -89,7 +84,7 @@ pub(super) unsafe fn to_save(shell: &Shell, path: &Path, deleted: usize, leave: 
             gtk::gtk_window_set_titlebar(window, titlebar);
         }
         let body = gtk::gtk_fixed_new();
-        gtk::gtk_widget_set_size_request(body, 420, 140);
+        gtk::gtk_widget_set_size_request(body, 420, height);
         for class in [
             c"scene",
             c"settings-panel",
@@ -98,7 +93,29 @@ pub(super) unsafe fn to_save(shell: &Shell, path: &Path, deleted: usize, leave: 
             css(body, class);
         }
         gtk::gtk_window_set_child(window, body);
+        shell.asking.set(window);
+        connect!(window, c"destroy", closed, ptr::from_ref(shell).cast_mut());
+        let keys = gtk::gtk_event_controller_key_new();
+        connect!(keys, c"key-pressed", key, window);
+        gtk::gtk_widget_add_controller(window.cast(), keys);
+        (window, body)
+    }
+}
 
+/// Asks whether to keep the deletions before the window closes or opens another file.
+pub(super) unsafe fn to_save(shell: &Shell, path: &Path, deleted: usize, leave: Leave) {
+    unsafe {
+        let open = shell.asking.get();
+        if !open.is_null() {
+            let ask =
+                gobject_sys::g_object_get_data(open.cast(), c"griffo-ask".as_ptr()).cast::<Ask>();
+            if let Some(ask) = ask.as_ref() {
+                ask.leave.set(Some(leave));
+            }
+            gtk::gtk_window_present(open);
+            return;
+        }
+        let (window, body) = question(shell, 140);
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let question = text(&format!("Save changes to {name}?"));
         css(question, c"strong");
@@ -124,9 +141,6 @@ pub(super) unsafe fn to_save(shell: &Shell, path: &Path, deleted: usize, leave: 
             ask.cast(),
             Some(drop_ask),
         );
-        shell.asking.set(window);
-        connect!(window, c"destroy", closed, ptr::from_ref(shell).cast_mut());
-
         let row = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 24);
         gtk::gtk_fixed_put(body.cast(), row, 24., 96.);
         let save = button("Save");
@@ -152,11 +166,55 @@ pub(super) unsafe fn to_save(shell: &Shell, path: &Path, deleted: usize, leave: 
             gtk::gtk_widget_set_size_request(action, -1, 20);
             gtk::gtk_box_append(row.cast(), action);
         }
-        let keys = gtk::gtk_event_controller_key_new();
-        connect!(keys, c"key-pressed", key, window);
-        gtk::gtk_widget_add_controller(window.cast(), keys);
+        gtk::gtk_window_set_default_widget(window, save);
         gtk::gtk_window_present(window);
         gtk::gtk_widget_grab_focus(save);
+        gtk::gtk_window_set_focus_visible(window, 0);
+    }
+}
+
+pub(super) unsafe fn slow_save(shell: &Shell, path: &Path, active: &Cell<*mut gtk::GtkWindow>) {
+    unsafe {
+        if !shell.asking.get().is_null() {
+            return;
+        }
+        let (window, body) = question(shell, 164);
+        active.set(window);
+        connect!(
+            window,
+            c"destroy",
+            slow_closed,
+            ptr::from_ref(active).cast_mut()
+        );
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let title = text(&format!("Griffo is still saving {name}"));
+        css(title, c"strong");
+        gtk::gtk_label_set_ellipsize(title.cast(), pango::PANGO_ELLIPSIZE_MIDDLE);
+        put(body, title, 24, 24, 372, 20);
+        let detail = text(crate::reader::save::SLOW_SAVE);
+        css(detail, c"secondary");
+        gtk::gtk_label_set_wrap(detail.cast(), 1);
+        put(body, detail, 24, 48, 372, 48);
+        let row = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 24);
+        gtk::gtk_fixed_put(body.cast(), row, 24., 120.);
+        let keep = button("Keep Waiting");
+        let close = button("Close Anyway");
+        let source = ptr::from_ref(shell);
+        clicked(keep, move || gtk::gtk_window_destroy(window));
+        clicked(close, move || {
+            let shell = &*source;
+            gtk::gtk_window_destroy(window);
+            shell.reader.close_anyway(shell);
+        });
+        for action in [keep, close] {
+            css(action, c"link");
+            gtk::gtk_widget_set_size_request(action, -1, 20);
+            gtk::gtk_box_append(row.cast(), action);
+        }
+        css(keep, c"strong");
+        gtk::gtk_window_set_default_widget(window, keep);
+        gtk::gtk_window_present(window);
+        gtk::gtk_widget_grab_focus(keep);
         gtk::gtk_window_set_focus_visible(window, 0);
     }
 }

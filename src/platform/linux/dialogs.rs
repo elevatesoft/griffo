@@ -24,7 +24,7 @@ pub(super) unsafe fn open(shell: &Shell) {
         gtk::gtk_file_dialog_set_title(dialog, c"Open a document".as_ptr());
         gtk::gtk_file_dialog_set_modal(dialog, 1);
         gobject_sys::g_object_ref(shell.window.cast());
-        gtk::gtk_file_dialog_open(
+        gtk::gtk_file_dialog_open_multiple(
             dialog,
             shell.window,
             ptr::null_mut(),
@@ -45,11 +45,11 @@ unsafe extern "C" fn opened(
         let shell =
             gobject_sys::g_object_get_data(window.cast(), c"griffo-shell".as_ptr()).cast::<Shell>();
         let mut error = ptr::null_mut();
-        let file = gtk::gtk_file_dialog_open_finish(source.cast(), result, &mut error);
+        let files = gtk::gtk_file_dialog_open_multiple_finish(source.cast(), result, &mut error);
         if let Some(shell) = shell.as_ref() {
             shell.opening.set(false);
             if gtk::gtk_widget_get_visible(window.cast()) != 0 {
-                if file.is_null() {
+                if files.is_null() {
                     if !error.is_null()
                         && glib_sys::g_error_matches(
                             error,
@@ -63,12 +63,19 @@ unsafe extern "C" fn opened(
                         );
                     }
                 } else {
-                    super::reader::open_file(shell, file);
+                    let chosen = (0..gio::g_list_model_get_n_items(files))
+                        .map(|index| gio::g_list_model_get_item(files, index).cast::<gio::GFile>())
+                        .filter(|file| !file.is_null())
+                        .collect::<Vec<_>>();
+                    super::opening::open_files(shell, chosen.iter().copied());
+                    for file in chosen {
+                        gobject_sys::g_object_unref(file.cast());
+                    }
                 }
             }
         }
-        if !file.is_null() {
-            gobject_sys::g_object_unref(file.cast());
+        if !files.is_null() {
+            gobject_sys::g_object_unref(files.cast());
         }
         glib_sys::g_clear_error(&mut error);
         gobject_sys::g_object_unref(window.cast());

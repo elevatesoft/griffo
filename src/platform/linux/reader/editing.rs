@@ -4,6 +4,8 @@ use std::{
     io,
     path::{Path, PathBuf},
     ptr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 use gio_sys as gio;
@@ -19,6 +21,7 @@ use super::{super::ask, Reader, Shell};
 pub(in crate::platform::linux) const NOT_SAVED: &CStr = c"The PDF wasn’t saved";
 const GONE: &str =
     "This file was moved or deleted after Griffo opened it. Use Save As to keep your changes.";
+static STAGE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// What waits for unsaved changes to be saved or dropped.
 pub(in crate::platform::linux) enum Leave {
@@ -190,10 +193,7 @@ impl Reader {
                 self.save(shell);
                 return;
             }
-            let staged = existing.then(|| {
-                let name = target.file_name().unwrap_or_default().to_string_lossy();
-                target.with_file_name(format!(".{name}.{}.griffo", std::process::id()))
-            });
+            let staged = existing.then(|| stage_name(&target));
             let written = staged.clone().unwrap_or_else(|| target.clone());
             {
                 let mut state = self.state.borrow_mut();
@@ -218,6 +218,7 @@ impl Reader {
 
     pub(super) unsafe fn saved(&self, shell: &Shell, result: Result<(), SaveError>) {
         unsafe {
+            self.end_close_wait();
             let Finished {
                 path,
                 leave,
@@ -234,6 +235,9 @@ impl Reader {
                 None => (path, result),
             };
             if let Err(error) = result {
+                if self.close_hidden.replace(false) {
+                    gtk::gtk_window_present(shell.window);
+                }
                 self.sync_edits(shell);
                 let gone = matches!(error, SaveError::SourceChanged)
                     && self
@@ -271,8 +275,11 @@ impl Reader {
 
     /// Whether the document can go now. If not, \`leave\` follows once its changes are settled.
     pub unsafe fn may_leave(&self, shell: &Shell, leave: Leave) -> bool {
+        if self.close_hidden.get() {
+            return false;
+        }
         if self.busy() {
-            self.state.borrow_mut().saves.after_save = Some(leave);
+            unsafe { self.wait_to_leave(shell, leave) };
             return false;
         }
         let (deleted, path) = {
@@ -288,8 +295,85 @@ impl Reader {
     }
 
     pub unsafe fn save_then(&self, shell: &Shell, leave: Leave) {
-        self.state.borrow_mut().saves.after_save = Some(leave);
-        unsafe { self.save(shell) }
+        let closing = matches!(leave, Leave::Close);
+        unsafe {
+            self.state.borrow_mut().saves.after_save = Some(leave);
+            self.save(shell);
+            if closing {
+                self.wait_to_leave(shell, Leave::Close);
+            }
+        }
+    }
+
+    unsafe fn wait_to_leave(&self, shell: &Shell, leave: Leave) {
+        let wait = {
+            let mut state = self.state.borrow_mut();
+            let closing = matches!(leave, Leave::Close);
+            state.saves.after_save = Some(leave);
+            closing
+                .then(|| state.saves.close_wait(Instant::now()))
+                .flatten()
+        };
+        unsafe {
+            let Some(wait) = wait else {
+                self.end_close_wait();
+                return;
+            };
+            if !self.close_question.get().is_null() || self.close_timer.get() != 0 {
+                return;
+            }
+            if wait.is_zero() {
+                self.offer_close(shell);
+            } else {
+                self.close_timer.set(glib_sys::g_timeout_add(
+                    wait.as_millis().max(1) as u32,
+                    Some(close_wait_elapsed),
+                    ptr::from_ref(shell).cast_mut().cast(),
+                ));
+            }
+        }
+    }
+
+    unsafe fn offer_close(&self, shell: &Shell) {
+        let path = {
+            let state = self.state.borrow();
+            if !state.saves.busy() || !matches!(state.saves.after_save, Some(Leave::Close)) {
+                return;
+            }
+            state.path.clone().unwrap_or_default()
+        };
+        unsafe { ask::slow_save(shell, &path, &self.close_question) }
+    }
+
+    pub(super) unsafe fn end_close_wait(&self) {
+        unsafe {
+            let timer = self.close_timer.replace(0);
+            if timer != 0 {
+                glib_sys::g_source_remove(timer);
+            }
+            let question = self.close_question.replace(ptr::null_mut());
+            if !question.is_null() {
+                gtk::gtk_window_destroy(question);
+            }
+        }
+    }
+
+    pub(in crate::platform::linux) unsafe fn close_anyway(&self, shell: &Shell) {
+        let abandoned = {
+            let mut state = self.state.borrow_mut();
+            if !state.saves.busy() || !matches!(state.saves.after_save, Some(Leave::Close)) {
+                return;
+            }
+            state.saves.abandon()
+        };
+        unsafe {
+            if abandoned {
+                self.leave(shell, Leave::Close);
+            } else {
+                self.close_hidden.set(true);
+                gtk::gtk_widget_set_visible(shell.window.cast(), 0);
+            }
+        }
     }
 
     pub unsafe fn leave(&self, shell: &Shell, leave: Leave) {
@@ -297,6 +381,7 @@ impl Reader {
             match leave {
                 // The caller still uses the window, so it closes once GTK is idle.
                 Leave::Close => {
+                    self.close_hidden.set(false);
                     gobject_sys::g_object_ref(shell.window.cast());
                     glib_sys::g_idle_add(Some(close), shell.window.cast());
                 }
@@ -304,6 +389,23 @@ impl Reader {
             }
         }
     }
+}
+
+unsafe extern "C" fn close_wait_elapsed(data: *mut c_void) -> i32 {
+    unsafe {
+        let shell = &*data.cast::<Shell>();
+        shell.reader.close_timer.set(0);
+        shell.reader.offer_close(shell);
+        0
+    }
+}
+
+fn stage_name(target: &Path) -> PathBuf {
+    let id = STAGE_ID.fetch_add(1, Ordering::Relaxed);
+    let mut name = std::ffi::OsString::from(".");
+    name.push(target.file_name().unwrap_or_default());
+    name.push(format!(".{}.{id}.griffo", std::process::id()));
+    target.with_file_name(name)
 }
 
 unsafe extern "C" fn close(window: *mut c_void) -> i32 {
@@ -356,6 +458,16 @@ pub(in crate::platform::linux) fn named_pdf(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_save_as_operations_get_different_paths() {
+        let target = Path::new("/fixture/destination.pdf");
+        let first = stage_name(target);
+        let second = stage_name(target);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), target.parent());
+        assert_eq!(second.parent(), target.parent());
+    }
 
     #[test]
     fn save_errors_say_what_to_fix() {

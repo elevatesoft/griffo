@@ -3,6 +3,7 @@ mod chrome;
 mod client;
 mod dialogs;
 mod icons;
+mod opening;
 mod portal;
 mod prefs;
 mod reader;
@@ -111,7 +112,6 @@ impl Drop for Shell {
             }
             self.disconnect_scale();
             gobject_sys::g_object_unref(self.snapshot.cast());
-            gobject_sys::g_object_unref(self.font_provider.cast());
             gobject_sys::g_clear_object(self.picked.as_ptr().cast());
             portal::disconnect(self);
         }
@@ -123,7 +123,12 @@ pub(crate) fn run() -> ExitCode {
     unsafe {
         let app = gtk::gtk_application_new(APP_ID.as_ptr(), gio::G_APPLICATION_HANDLES_OPEN);
         connect!(app, c"activate", activate, ptr::null_mut::<c_void>());
-        connect!(app, c"open", files_opened, ptr::null_mut::<c_void>());
+        connect!(
+            app,
+            c"open",
+            opening::files_opened,
+            ptr::null_mut::<c_void>()
+        );
         let args: Vec<_> = std::env::args_os()
             .map(|s| CString::new(s.as_bytes()).unwrap())
             .collect();
@@ -142,48 +147,161 @@ pub(crate) fn run() -> ExitCode {
     }
 }
 
-unsafe extern "C" fn files_opened(
-    app: *mut gtk::GtkApplication,
-    files: *mut *mut gio::GFile,
-    count: i32,
-    _: *const std::ffi::c_char,
-    _: *mut c_void,
-) {
-    unsafe {
-        if count < 1 || files.is_null() {
-            return;
-        }
-        activate(app, ptr::null_mut());
-        let mut windows = gtk::gtk_application_get_windows(app);
-        while !windows.is_null() {
-            let shell =
-                gobject_sys::g_object_get_data((*windows).data.cast(), c"griffo-shell".as_ptr())
-                    .cast::<Shell>();
-            if let Some(shell) = shell.as_ref() {
-                gtk::gtk_window_present(shell.window);
-                reader::open_file(shell, *files);
-                break;
-            }
-            windows = (*windows).next;
-        }
-    }
-}
-
 unsafe extern "C" fn drop_shell(data: *mut c_void) {
     unsafe { drop(Box::from_raw(data.cast::<Shell>())) }
 }
 
 unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
     unsafe {
-        let active = gtk::gtk_application_get_active_window(app);
-        if !active.is_null() {
-            gtk::gtk_window_present(active);
-            return;
+        if let Some(shell) = active_shell(app).as_ref() {
+            gtk::gtk_window_present(shell.window);
+        } else {
+            create_window(app);
         }
+    }
+}
 
+unsafe fn shell_for(window: *mut gtk::GtkWindow) -> *mut Shell {
+    if window.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe { gobject_sys::g_object_get_data(window.cast(), c"griffo-shell".as_ptr()).cast() }
+}
+
+unsafe fn active_shell(app: *mut gtk::GtkApplication) -> *mut Shell {
+    unsafe {
+        let active = shell_for(gtk::gtk_application_get_active_window(app));
+        if active
+            .as_ref()
+            .is_some_and(|shell| !shell.reader.close_hidden.get())
+        {
+            return active;
+        }
+        let mut windows = gtk::gtk_application_get_windows(app);
+        while let Some(window) = windows.as_ref() {
+            let shell = shell_for(window.data.cast());
+            if shell
+                .as_ref()
+                .is_some_and(|shell| !shell.reader.close_hidden.get())
+            {
+                return shell;
+            }
+            windows = window.next;
+        }
+        ptr::null_mut()
+    }
+}
+
+struct AppUi {
+    font: *mut gtk::GtkCssProvider,
+    prefs: RefCell<Prefs>,
+}
+
+unsafe extern "C" fn drop_ui(data: *mut c_void) {
+    unsafe {
+        let ui = Box::from_raw(data.cast::<AppUi>());
+        gobject_sys::g_object_unref(ui.font.cast());
+    }
+}
+
+const ACTIONS: &[(&CStr, Option<&CStr>)] = &[
+    (c"open", Some(c"<Control>o")),
+    (c"show-folder", None),
+    (c"retry", None),
+    (c"open-associated", None),
+    (c"commands", Some(c"F10")),
+    (c"preferences", Some(c"<Control>comma")),
+    (c"close", Some(c"<Control>w")),
+    (c"minimize", None),
+    (c"maximize", None),
+    (c"theme", None),
+    (c"sidebar", Some(c"<Control>1")),
+    (c"save", Some(c"<Control>s")),
+    (c"save-as", Some(c"<Control><Shift>s")),
+    (c"undo", Some(c"<Control>z")),
+    (c"delete-pages", None),
+    (c"find", Some(c"<Control>f")),
+    (c"find-next", Some(c"<Control>g")),
+    (c"find-previous", Some(c"<Control><Shift>g")),
+    (c"find-close", None),
+    (c"zoom-in", None),
+    (c"zoom-out", None),
+    (c"zoom-reset", None),
+];
+
+unsafe fn app_ui(app: *mut gtk::GtkApplication, display: *mut gdk::GdkDisplay) -> *mut AppUi {
+    unsafe {
+        let key = c"griffo-ui".as_ptr();
+        let installed = gobject_sys::g_object_get_data(app.cast(), key).cast::<AppUi>();
+        if !installed.is_null() {
+            return installed;
+        }
+        let css = gtk::gtk_css_provider_new();
+        let style = include_str!("shell.css");
+        gtk::gtk_css_provider_load_from_data(css, style.as_ptr().cast(), style.len() as isize);
+        gtk::gtk_style_context_add_provider_for_display(
+            display,
+            css.cast(),
+            gtk::GTK_STYLE_PROVIDER_PRIORITY_APPLICATION as u32,
+        );
+        gobject_sys::g_object_unref(css.cast());
+        let font = gtk::gtk_css_provider_new();
+        gtk::gtk_style_context_add_provider_for_display(
+            display,
+            font.cast(),
+            gtk::GTK_STYLE_PROVIDER_PRIORITY_APPLICATION as u32 + 1,
+        );
+        for &(name, accelerator) in ACTIONS {
+            if let Some(key) = accelerator {
+                let name =
+                    std::ffi::CString::new(format!("win.{}", name.to_string_lossy())).unwrap();
+                gtk::gtk_application_set_accels_for_action(
+                    app,
+                    name.as_ptr(),
+                    [key.as_ptr(), ptr::null()].as_ptr(),
+                );
+            }
+        }
+        for (name, keys) in [
+            (
+                c"win.zoom-in",
+                [c"<Control>plus", c"<Control>equal", c"<Control>KP_Add"],
+            ),
+            (
+                c"win.zoom-out",
+                [
+                    c"<Control>minus",
+                    c"<Control>underscore",
+                    c"<Control>KP_Subtract",
+                ],
+            ),
+            (
+                c"win.zoom-reset",
+                [c"<Control>0", c"<Control>KP_0", c"<Control>KP_Insert"],
+            ),
+        ] {
+            let keys = keys.map(CStr::as_ptr);
+            gtk::gtk_application_set_accels_for_action(
+                app,
+                name.as_ptr(),
+                [keys[0], keys[1], keys[2], ptr::null()].as_ptr(),
+            );
+        }
+        let ui = Box::into_raw(Box::new(AppUi {
+            font,
+            prefs: RefCell::new(Prefs::load()),
+        }));
+        gobject_sys::g_object_set_data_full(app.cast(), key, ui.cast(), Some(drop_ui));
+        ui
+    }
+}
+
+unsafe fn create_window(app: *mut gtk::GtkApplication) -> *mut Shell {
+    unsafe {
         let desktop = Desktop::detect();
         let window = gtk::gtk_application_window_new(app);
         let settings = gtk::gtk_widget_get_settings(window);
+        let ui = &*app_ui(app, gtk::gtk_widget_get_display(window));
         gtk::gtk_window_set_title(window.cast(), c"Griffo".as_ptr());
         gtk::gtk_window_set_icon_name(window.cast(), APP_ID.as_ptr());
         gtk::gtk_window_set_default_size(window.cast(), 480, 621 + desktop.strip());
@@ -192,24 +310,6 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             css(window, c"flat");
         }
         css(window, desktop.class());
-        let provider = gtk::gtk_css_provider_new();
-        gtk::gtk_css_provider_load_from_data(
-            provider,
-            include_str!("shell.css").as_ptr().cast(),
-            include_str!("shell.css").len() as isize,
-        );
-        gtk::gtk_style_context_add_provider_for_display(
-            gtk::gtk_widget_get_display(window),
-            provider.cast(),
-            gtk::GTK_STYLE_PROVIDER_PRIORITY_APPLICATION as u32,
-        );
-        gobject_sys::g_object_unref(provider.cast());
-        let font_provider = gtk::gtk_css_provider_new();
-        gtk::gtk_style_context_add_provider_for_display(
-            gtk::gtk_widget_get_display(window),
-            font_provider.cast(),
-            gtk::GTK_STYLE_PROVIDER_PRIORITY_APPLICATION as u32 + 1,
-        );
         if desktop != Desktop::Server {
             let titlebar = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
             gtk::gtk_widget_set_visible(titlebar, 0);
@@ -327,8 +427,8 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             picked: Cell::new(ptr::null_mut()),
             preferences: Cell::new(ptr::null_mut()),
             opening: Cell::new(false),
-            prefs: RefCell::new(Prefs::load()),
-            font_provider,
+            prefs: RefCell::new(ui.prefs.borrow().clone()),
+            font_provider: ui.font,
             dark: Cell::new(false),
             reveal: RefCell::new(None),
             tick: Cell::new(0),
@@ -342,31 +442,7 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         );
         (*shell).reader.connect(shell);
 
-        let actions = [
-            (c"open", Some(c"<Control>o")),
-            (c"show-folder", None),
-            (c"retry", None),
-            (c"open-associated", None),
-            (c"commands", Some(c"F10")),
-            (c"preferences", Some(c"<Control>comma")),
-            (c"close", Some(c"<Control>w")),
-            (c"minimize", None),
-            (c"maximize", None),
-            (c"theme", None),
-            (c"sidebar", Some(c"<Control>1")),
-            (c"save", Some(c"<Control>s")),
-            (c"save-as", Some(c"<Control><Shift>s")),
-            (c"undo", Some(c"<Control>z")),
-            (c"delete-pages", None),
-            (c"find", Some(c"<Control>f")),
-            (c"find-next", Some(c"<Control>g")),
-            (c"find-previous", Some(c"<Control><Shift>g")),
-            (c"find-close", None),
-            (c"zoom-in", None),
-            (c"zoom-out", None),
-            (c"zoom-reset", None),
-        ];
-        for (name, accelerator) in actions {
+        for &(name, _) in ACTIONS {
             let action = gio::g_simple_action_new(name.as_ptr(), ptr::null());
             gio::g_simple_action_set_enabled(
                 action,
@@ -389,40 +465,6 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             connect!(action, c"activate", action_activated, shell);
             gio::g_action_map_add_action(window.cast(), action.cast());
             gobject_sys::g_object_unref(action.cast());
-            if let Some(key) = accelerator {
-                let name =
-                    std::ffi::CString::new(format!("win.{}", name.to_string_lossy())).unwrap();
-                gtk::gtk_application_set_accels_for_action(
-                    app,
-                    name.as_ptr(),
-                    [key.as_ptr(), ptr::null()].as_ptr(),
-                );
-            }
-        }
-        for (name, keys) in [
-            (
-                c"win.zoom-in",
-                [c"<Control>plus", c"<Control>equal", c"<Control>KP_Add"],
-            ),
-            (
-                c"win.zoom-out",
-                [
-                    c"<Control>minus",
-                    c"<Control>underscore",
-                    c"<Control>KP_Subtract",
-                ],
-            ),
-            (
-                c"win.zoom-reset",
-                [c"<Control>0", c"<Control>KP_0", c"<Control>KP_Insert"],
-            ),
-        ] {
-            let keys = keys.map(CStr::as_ptr);
-            gtk::gtk_application_set_accels_for_action(
-                app,
-                name.as_ptr(),
-                [keys[0], keys[1], keys[2], ptr::null()].as_ptr(),
-            );
         }
         let commands = gio::g_menu_new();
         for items in [
@@ -511,6 +553,7 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             ));
         }
         portal::watch(&*shell);
+        shell
     }
 }
 
@@ -763,15 +806,25 @@ impl Shell {
         if let Err(error) = value.save() {
             eprintln!("Griffo could not save Preferences: {error}");
         }
-        let font_changed = self.prefs.borrow().font != value.font;
-        self.prefs.replace(value);
         unsafe {
+            let app = gtk::gtk_window_get_application(self.window);
+            let ui = &*app_ui(app, gtk::gtk_widget_get_display(self.window.cast()));
+            let font_changed = ui.prefs.borrow().font != value.font;
+            ui.prefs.replace(value.clone());
+            self.prefs.replace(value.clone());
             if font_changed {
                 settings::sync_font(self);
             }
-            self.apply_theme(self.want_dark(), animate);
-            self.reader.prefs_changed(self);
-            settings::sync_theme(self);
+            let mut windows = gtk::gtk_application_get_windows(app);
+            while let Some(window) = windows.as_ref() {
+                if let Some(shell) = shell_for(window.data.cast()).as_ref() {
+                    shell.prefs.replace(value.clone());
+                    shell.apply_theme(shell.want_dark(), animate && ptr::eq(shell, self));
+                    shell.reader.prefs_changed(shell);
+                    settings::sync_theme(shell);
+                }
+                windows = window.next;
+            }
         }
     }
 
