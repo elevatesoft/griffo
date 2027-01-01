@@ -295,7 +295,7 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
 .griffo .scene.dark .page-row .delete-page.delete-page:hover { background-color: #e6e6e6; color: #1a1a1a; }
 .griffo .scene .page-row .delete-page.delete-page:active { background-color: #6b6b6b; }
 .griffo .scene.dark .page-row .delete-page.delete-page:active { background-color: #9a9a9a; }
-.griffo .scene .deleted { padding: 13px 20px 0; }
+.griffo .scene .deleted { padding: 14px 20px 0; }
 .griffo .scene .link {
     min-width: 0;
     min-height: 0;
@@ -308,7 +308,11 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
     font-weight: 400;
 }
 .griffo .scene .link.strong { font-weight: 600; }
-.griffo .scene .link > label { background: linear-gradient(currentColor, currentColor) 0 18px / 100% 1px no-repeat; }
+.griffo .scene .link:focus-visible { outline-offset: 3px; }
+.griffo .scene .link > label {
+    text-decoration: none;
+    background: linear-gradient(currentColor, currentColor) 0 17px / 100% 1px no-repeat;
+}
 .griffo .scene .link:hover > label { background-size: 100% 2px; }
 .griffo .scene .link:active { color: #6b6b6b; }
 .griffo .scene.dark .link:active { color: #9a9a9a; }
