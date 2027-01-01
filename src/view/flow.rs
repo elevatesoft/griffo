@@ -335,13 +335,26 @@ impl ReaderText {
         if self.ivars().dark.replace(Some(dark)) == Some(dark) {
             return;
         }
+        let state = self.ivars();
+        let handling_scroll = state.revealing.replace(true);
+        let scroll = self.enclosingScrollView().map(|scroll| {
+            let clip = scroll.contentView();
+            let origin = clip.bounds().origin;
+            (scroll, clip, origin)
+        });
         self.setBackgroundColor(&gray(if dark { 0x1a } else { 0xff }));
-        if let Some(scroll) = self.enclosingScrollView() {
+        if let Some((scroll, _, _)) = &scroll {
             scroll.setBackgroundColor(&gray(if dark { 0x1a } else { 0xff }));
         }
-        let state = self.ivars();
         state.content.borrow().paint.apply(&state.storage, dark);
         self.refresh_marks();
+        if let Some((scroll, clip, origin)) = scroll
+            && clip.bounds().origin != origin
+        {
+            clip.scrollToPoint(origin);
+            scroll.reflectScrolledClipView(&clip);
+        }
+        state.revealing.set(handling_scroll);
     }
 
     fn theme(&self) -> Theme {
