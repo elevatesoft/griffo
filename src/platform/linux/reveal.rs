@@ -158,6 +158,12 @@ unsafe fn compose(
         }
         gtk::gtk_snapshot_push_rounded_clip(snapshot, &circle(radius));
         draw_new();
+        // GTK's first OpenGL renderer keeps the picture of an unchanged scene, cut to an older
+        // circle, and leaves a gap. An invisible node makes the scene new in each frame.
+        let clear: gdk::GdkRGBA = mem::zeroed();
+        let node = gsk4_sys::gsk_color_node_new(&clear, &circle(1.0).bounds).cast();
+        gtk::gtk_snapshot_append_node(snapshot, node);
+        gsk4_sys::gsk_render_node_unref(node);
         gtk::gtk_snapshot_pop(snapshot);
     }
 }
