@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use windows::{
     Win32::Graphics::DirectWrite::*,
     core::{PCWSTR, Result, w},
@@ -59,6 +61,7 @@ fn append(
             }
         };
         let style = &paragraph.style;
+        let mut align = style.align;
         let x = style.left.max(0.0) as f32 * DIP_PER_POINT;
         let available = (width - x - style.right.max(0.0) as f32 * DIP_PER_POINT).max(1.0);
         let mut text = Vec::new();
@@ -69,11 +72,21 @@ fn append(
         }
         for run in &paragraph.runs {
             let start = text.len();
+            let mut run_style = Cow::<RunStyle>::Borrowed(&run.style);
             match &run.content {
                 Inline::Text(value) if run.style.all_caps => {
                     text.extend(value.to_uppercase().encode_utf16());
                 }
                 Inline::Text(value) => text.extend(value.encode_utf16()),
+                Inline::Math(math) => {
+                    if math.display {
+                        align = Alignment::Left;
+                    }
+                    let fallback = run_style.to_mut();
+                    fallback.monospace = true;
+                    fallback.size = if math.display { 9.75 } else { 10.5 };
+                    text.extend(math.source.encode_utf16());
+                }
                 Inline::Image(image) => {
                     text.extend(image.alt.as_deref().unwrap_or("[Image]").encode_utf16());
                 }
@@ -84,7 +97,7 @@ fn append(
                         startPosition: start as u32,
                         length: (text.len() - start) as u32,
                     },
-                    &run.style,
+                    run_style,
                 ));
             }
         }
@@ -93,14 +106,14 @@ fn append(
         }
         let paragraph_layout = unsafe {
             let layout = factory.CreateTextLayout(&text, format, available, 1_000_000.0)?;
-            layout.SetTextAlignment(match style.align {
+            layout.SetTextAlignment(match align {
                 Alignment::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Alignment::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Alignment::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
                 Alignment::Justified => DWRITE_TEXT_ALIGNMENT_JUSTIFIED,
             })?;
             for (range, style) in runs {
-                apply_style(&layout, style, range)?;
+                apply_style(&layout, &style, range)?;
             }
             layout
         };

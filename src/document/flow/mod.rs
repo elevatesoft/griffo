@@ -199,6 +199,13 @@ pub(crate) struct Run {
 pub(crate) enum Inline {
     Text(String),
     Image(Image),
+    Math(Math),
+}
+
+pub(crate) struct Math {
+    pub source: String,
+    pub formula: crate::math::Formula,
+    pub display: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

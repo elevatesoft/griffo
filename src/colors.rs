@@ -38,6 +38,28 @@ pub(crate) fn ink(theme: Theme) -> Rgb {
     by_theme((BLACK, hex(0xE6E6E6)), theme)
 }
 
+pub(crate) fn formula(rgb: Option<u32>, background: Rgb, theme: Theme) -> Rgb {
+    let start = rgb.map_or_else(|| ink(theme), hex);
+    if start.contrast(background) >= 4.5 {
+        return start;
+    }
+    let toward = if WHITE.contrast(background) > BLACK.contrast(background) {
+        WHITE
+    } else {
+        BLACK
+    };
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..8 {
+        let middle = (low + high) / 2.0;
+        if start.mix(toward, middle).contrast(background) >= 4.5 {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    start.mix(toward, high)
+}
+
 pub(crate) fn code(token: Token, theme: Theme) -> Rgb {
     let pair = match token {
         Token::Text => (hex(0x1A1A1A), hex(0xD6D6D6)),

@@ -1,3 +1,5 @@
+mod formula;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
@@ -32,10 +34,11 @@ use objc2_foundation::{
 
 use crate::colors::{Prefs, Rgb, code as code_ink, ink as paper_ink, paper};
 use crate::document::flow::{
-    Alignment, Block, FlowDoc, Image, Inline, Link, Paragraph, RunStyle, TAB, Table, TableWidth,
-    Token, hanging_columns,
+    Alignment, Block, FlowDoc, Image, Inline, Link, Math, Paragraph, RunStyle, TAB, Table,
+    TableWidth, Token, hanging_columns,
 };
 use crate::document::{OutlineEntry, Theme};
+use formula::FormulaCell;
 
 const SCALE: f64 = 4.0 / 3.0;
 const MAX_WIDTH: f64 = 16_384.0;
@@ -81,11 +84,18 @@ struct TextContent {
     anchors: HashMap<String, usize>,
     paint: Paint,
     case_edits: Vec<CaseEdit>,
+    formulas: Vec<FormulaSpot>,
 }
 
 struct CaseEdit {
     display: NSRange,
     original: Option<char>,
+}
+
+struct FormulaSpot {
+    display: NSRange,
+    source: NSRange,
+    formula: FormulaCell,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,13 +132,13 @@ define_class!(
         fn places_line(
             &self,
             manager: &NSLayoutManager,
-            _: NonNull<NSRect>,
+            fragment: NonNull<NSRect>,
             _: NonNull<NSRect>,
             baseline: NonNull<f64>,
             _: &NSTextContainer,
             glyphs: NSRange,
         ) -> bool {
-            self.center_line(manager, baseline, glyphs)
+            self.center_line(manager, baseline, fragment, glyphs)
         }
     }
 
@@ -189,6 +199,7 @@ impl ReaderText {
         &self,
         manager: &NSLayoutManager,
         baseline: NonNull<f64>,
+        fragment: NonNull<NSRect>,
         glyphs: NSRange,
     ) -> bool {
         let storage = &self.ivars().storage;
@@ -197,7 +208,9 @@ impl ReaderText {
             return false;
         };
         let mut top = f64::from(top.abs());
-        if (index == 0 || storage.string().characterAtIndex(index - 1) == 10)
+        let first = index == 0 || storage.string().characterAtIndex(index - 1) == 10;
+        let math = !self.ivars().content.borrow().formulas.is_empty();
+        if (first || math)
             && let Some(style) = unsafe {
                 storage.attribute_atIndex_effectiveRange(
                     NSParagraphStyleAttributeName,
@@ -207,7 +220,16 @@ impl ReaderText {
             }
             .and_then(|style| style.downcast::<NSParagraphStyle>().ok())
         {
-            top += style.paragraphSpacingBefore();
+            let space = if first {
+                style.paragraphSpacingBefore()
+            } else {
+                0.0
+            };
+            top += space;
+            let line_size = unsafe { fragment.as_ref().size.height };
+            if math && line_size > style.minimumLineHeight() + space + 1.0 {
+                return false;
+            }
         }
         let shift = top - unsafe { *baseline.as_ref() };
         unsafe { *baseline.as_ptr() += shift };
@@ -226,7 +248,7 @@ impl ReaderText {
     fn original_selection(&self) -> Option<Retained<NSMutableAttributedString>> {
         let state = self.ivars();
         let content = state.content.borrow();
-        if content.case_edits.is_empty() {
+        if content.case_edits.is_empty() && content.formulas.is_empty() {
             return None;
         }
         let selections = self.selectedRanges();
@@ -240,10 +262,16 @@ impl ReaderText {
             let tail = &content.case_edits[start..];
             &tail[..tail.partition_point(|e| e.display.location < end(range))]
         };
-        if !selected
-            .iter()
-            .any(|&range| range.length != 0 && !edits(range).is_empty())
-        {
+        let formulas = |range: NSRange| {
+            let start = content
+                .formulas
+                .partition_point(|spot| end(spot.display) <= range.location);
+            let tail = &content.formulas[start..];
+            &tail[..tail.partition_point(|spot| spot.display.location < end(range))]
+        };
+        if !selected.iter().any(|&range| {
+            range.length != 0 && (!edits(range).is_empty() || !formulas(range).is_empty())
+        }) {
             return None;
         }
         let original = NSMutableAttributedString::new();
@@ -255,18 +283,34 @@ impl ReaderText {
                 NSMutableAttributedString::alloc(),
                 &state.storage.attributedSubstringFromRange(range),
             );
-            for edit in edits(range).iter().rev() {
-                let start = range.location.max(edit.display.location);
-                let count = end(range).min(end(edit.display)) - start;
+            let mut edits = edits(range).iter().rev().peekable();
+            let mut formulas = formulas(range).iter().rev().peekable();
+            while edits.peek().is_some() || formulas.peek().is_some() {
+                let use_math = formulas.peek().is_some_and(|spot| {
+                    edits
+                        .peek()
+                        .is_none_or(|edit| spot.display.location > edit.display.location)
+                });
                 let mut buffer = [0; 4];
-                fragment.replaceCharactersInRange_withString(
-                    NSRange::new(start - range.location, count),
-                    &NSString::from_str(
+                let (display, source) = if use_math {
+                    let spot = formulas.next().unwrap();
+                    (spot.display, spot.formula.source.as_str())
+                } else {
+                    let edit = edits.next().unwrap();
+                    (
+                        edit.display,
                         edit.original
                             .as_ref()
                             .map_or("", |c| c.encode_utf8(&mut buffer)),
-                    ),
-                );
+                    )
+                };
+                let start = range.location.max(display.location);
+                let count = end(range).min(end(display)) - start;
+                let at = NSRange::new(start - range.location, count);
+                if use_math {
+                    unsafe { fragment.removeAttribute_range(NSAttachmentAttributeName, at) };
+                }
+                fragment.replaceCharactersInRange_withString(at, &NSString::from_str(source));
             }
             if original.length() > 0 {
                 original.replaceCharactersInRange_withString(
@@ -508,6 +552,53 @@ fn extend_find(find: &mut Find, text: &NSString) {
     });
 }
 
+fn formula_find(find: &mut Find, text: &NSString, formulas: &[FormulaSpot]) {
+    if formulas.is_empty() {
+        extend_find(find, text);
+        return;
+    }
+    let mut source = String::new();
+    let mut previous = 0;
+    for spot in formulas {
+        source.push_str(
+            &text
+                .substringWithRange(NSRange::new(previous, spot.display.location - previous))
+                .to_string(),
+        );
+        source.push_str(&spot.formula.source);
+        previous = end(spot.display);
+    }
+    source.push_str(&text.substringFromIndex(previous).to_string());
+    let source = NSString::from_str(&source);
+    let locate = |offset, right| {
+        let at = formulas.partition_point(|spot| spot.source.location < offset);
+        match at.checked_sub(1).map(|at| &formulas[at]) {
+            Some(spot) if offset < end(spot.source) => spot.display.location + usize::from(right),
+            Some(spot) => end(spot.display) + offset - end(spot.source),
+            None => offset,
+        }
+    };
+    let length = source.length();
+    find.extend(end, |query, offset| {
+        let n = formulas.partition_point(|spot| end(spot.display) <= offset);
+        let offset = n.checked_sub(1).map_or(offset, |n| {
+            end(formulas[n].source) + offset - end(formulas[n].display)
+        });
+        if offset >= length {
+            return None;
+        }
+        let hit = source.rangeOfString_options_range(
+            query,
+            NSStringCompareOptions::CaseInsensitiveSearch,
+            NSRange::new(offset, length - offset),
+        );
+        (hit.location < length && hit.length > 0).then(|| {
+            let start = locate(hit.location, false);
+            NSRange::new(start, locate(end(hit), true) - start)
+        })
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,7 +641,7 @@ impl FlowView {
         );
         container.setLineFragmentPadding(0.0);
         manager.addTextContainer(&container);
-        let (attributed, content) = Layout::new(doc, mtm).styled(mtm, fitted);
+        let (attributed, content) = Layout::new(doc, mtm, fitted).styled(mtm, fitted);
         storage.setAttributedString(&attributed);
         let text: Retained<ReaderText> = unsafe {
             objc2::msg_send![
@@ -611,7 +702,8 @@ impl FlowView {
             return;
         }
         let mtm = self.text.mtm();
-        let (attributed, mut next) = Layout::new(doc, mtm).styled(mtm, self.container.size().width);
+        let width = self.container.size().width;
+        let (attributed, mut next) = Layout::new(doc, mtm, width).styled(mtm, width);
         let state = self.text.ivars();
         if let Some(dark) = state.dark.get() {
             next.paint.apply(&attributed, dark);
@@ -630,6 +722,15 @@ impl FlowView {
                 edit.display.location += start;
             }
             current.case_edits.append(&mut next.case_edits);
+            let added = current
+                .formulas
+                .last()
+                .map_or(0, |spot| end(spot.source) - end(spot.display));
+            for spot in &mut next.formulas {
+                spot.display.location += start;
+                spot.source.location += start + added;
+            }
+            current.formulas.append(&mut next.formulas);
             for (range, _, _) in &mut next.paint.ranges {
                 range.location += start;
             }
@@ -653,7 +754,11 @@ impl FlowView {
             scroll.reflectScrolledClipView(&clip);
         }
         if let Some(find) = state.find.borrow_mut().as_mut() {
-            extend_find(find, &state.storage.string());
+            formula_find(
+                find,
+                &state.storage.string(),
+                &state.content.borrow().formulas,
+            );
             self.text.mark_matches(find);
         }
     }
@@ -667,6 +772,21 @@ impl FlowView {
         }
         self.text.setMinSize(NSSize::new(0.0, viewport.height));
         if self.container.size().width != width {
+            let state = self.text.ivars();
+            for spot in &state.content.borrow().formulas {
+                spot.formula.cell.resize(width);
+            }
+            let len = state.storage.length();
+            if !state.content.borrow().formulas.is_empty() {
+                unsafe {
+                    state
+                        .manager
+                        .invalidateLayoutForCharacterRange_actualCharacterRange(
+                            NSRange::new(0, len),
+                            std::ptr::null_mut(),
+                        );
+                }
+            }
             self.container.setSize(NSSize::new(width, MAX_HEIGHT));
         }
     }
@@ -807,7 +927,11 @@ impl FlowView {
         }
         if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
             let mut find = Find::new(NSString::from_str(query));
-            extend_find(&mut find, &state.storage.string());
+            formula_find(
+                &mut find,
+                &state.storage.string(),
+                &state.content.borrow().formulas,
+            );
             if !find.hits.is_empty() {
                 find.start_at(self.visible_offset(), end);
             }
@@ -934,6 +1058,8 @@ struct Layout {
     has_small_caps: HashMap<FontKey, bool>,
     paragraphs: Vec<ParagraphRange>,
     runs: Vec<(NSRange, RunStyle, Option<Link>, Option<Image>)>,
+    formulas: Vec<(NSRange, Math, crate::math::Drawing, f64)>,
+    width: f64,
     tables: Vec<(usize, Vec<f64>, Option<TableWidth>)>,
     cells: Vec<TextCell>,
 }
@@ -984,8 +1110,11 @@ fn font_key(run: &RunStyle, size: f64) -> FontKey {
 }
 
 impl Layout {
-    fn new(doc: FlowDoc, mtm: MainThreadMarker) -> Self {
-        let mut layout = Self::default();
+    fn new(doc: FlowDoc, mtm: MainThreadMarker, width: f64) -> Self {
+        let mut layout = Self {
+            width,
+            ..Self::default()
+        };
         layout.blocks(
             doc.blocks,
             &mut Vec::new(),
@@ -1026,7 +1155,7 @@ impl Layout {
         }
     }
 
-    fn paragraph(&mut self, p: Paragraph, cells: &[usize], fonts: &NSFontManager) {
+    fn paragraph(&mut self, mut p: Paragraph, cells: &[usize], fonts: &NSFontManager) {
         let start = self.units;
         for anchor in p.anchors {
             self.anchors.entry(anchor).or_insert(start);
@@ -1039,6 +1168,7 @@ impl Layout {
             self.text_run(marker, first.clone(), None, fonts);
         }
         let text_start = self.string.len();
+        let first_formula = self.formulas.len();
         let size = p
             .runs
             .iter()
@@ -1052,10 +1182,42 @@ impl Layout {
                     let range = self.append("\u{fffc}");
                     self.runs.push((range, r.style, r.link, Some(image)));
                 }
+                Inline::Math(math) => {
+                    let left = (p.style.left * SCALE).clamp(0.0, self.width * 0.65);
+                    let right = (p.style.right * SCALE).clamp(0.0, self.width * 0.25);
+                    let inset = left + right;
+                    if let Some(drawing) = math.formula.draw(
+                        formula::size(math.display),
+                        formula::usable(self.width - inset),
+                    ) {
+                        let range = self.append("\u{fffc}");
+                        self.formulas.push((range, math, drawing, inset));
+                        self.runs.push((range, r.style, r.link, None));
+                    } else {
+                        let mut style = r.style;
+                        if math.display {
+                            p.style.align = Alignment::Left;
+                        }
+                        style.monospace = true;
+                        style.token = Some(Token::Comment);
+                        style.size = if math.display { 9.75 } else { 10.5 };
+                        self.text_run(&math.source, style, r.link, fonts);
+                    }
+                }
             }
         }
         if let Some(level) = p.heading {
-            let title = self.string[text_start..].trim();
+            let text = &self.string[text_start..];
+            let mut title = text.to_owned();
+            if !self.formulas[first_formula..].is_empty() {
+                let mut text = text.split('\u{fffc}');
+                title = text.next().unwrap_or_default().to_owned();
+                for ((_, math, _, _), after) in self.formulas[first_formula..].iter().zip(text) {
+                    title.push_str(&math.source);
+                    title.push_str(after);
+                }
+            }
+            let title = title.trim();
             if !title.is_empty() {
                 self.headings.push(Heading {
                     title: title.chars().take(512).collect(),
@@ -1195,7 +1357,7 @@ impl Layout {
     }
 
     fn styled(
-        self,
+        mut self,
         mtm: MainThreadMarker,
         width: f64,
     ) -> (Retained<NSMutableAttributedString>, TextContent) {
@@ -1204,6 +1366,29 @@ impl Layout {
             &NSString::from_str(&self.string),
         );
         let paint = self.apply(mtm, &attributed, width);
+        let mut added = 0;
+        let formulas = self
+            .formulas
+            .drain(..)
+            .map(|(display, math, drawing, inset)| {
+                let source =
+                    NSRange::new(display.location + added, math.source.encode_utf16().count());
+                added += source.length - display.length;
+                let (formula, attachment) = FormulaCell::new(mtm, math, drawing, inset);
+                unsafe {
+                    attributed.addAttribute_value_range(
+                        NSAttachmentAttributeName,
+                        &attachment,
+                        display,
+                    );
+                }
+                FormulaSpot {
+                    display,
+                    source,
+                    formula,
+                }
+            })
+            .collect();
         (
             attributed,
             TextContent {
@@ -1211,6 +1396,7 @@ impl Layout {
                 anchors: self.anchors,
                 paint,
                 case_edits: self.case_edits,
+                formulas,
             },
         )
     }

@@ -42,6 +42,7 @@ A PDF opens in one app, a Word file in another, and a Markdown file often lands 
 - **PDFs keep their pages.** The original layout stays as it is, in one long scroll. Pinch to zoom, and type the password if the file has one.
 - **Word files fit the window.** Text, tables, images and footnotes run in one continuous column, with no page breaks in the way.
 - **Markdown loses its symbols.** Headings, lists, quotes, code and links appear formatted.
+- **Markdown shows equations.** Use `$…$` or `\(…\)` in a sentence; use `$$…$$`, `\[…\]`, or a fenced `math` block on its own. Copy and Find use the original formula text. Unsupported expressions stay as source. See [math support](docs/markdown-math.md).
 - **Code keeps its shape.** Source and config files open in color, with long lines wrapped and the file's functions and types in the sidebar.
 - **Dark mode reaches the paper.** Griffo darkens the page itself, not only the frame around it, and usually leaves photos alone.
 
