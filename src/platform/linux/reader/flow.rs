@@ -168,10 +168,13 @@ impl Flow {
             self.parts.borrow_mut().clear();
             self.headings.borrow_mut().clear();
             self.find.replace(None);
-            self.formulas.borrow_mut().clear();
+            let formulas = self.formulas.take();
             self.code_continues.set(false);
             gtk::gtk_text_buffer_set_text(self.buffer, c"".as_ptr(), 0);
             let table = gtk::gtk_text_buffer_get_tag_table(self.buffer);
+            for item in formulas {
+                gtk::gtk_text_tag_table_remove(table, item.rise);
+            }
             for tag in self.tags.borrow_mut().drain().map(|(_, tag)| tag) {
                 gtk::gtk_text_tag_table_remove(table, tag);
             }
@@ -400,12 +403,13 @@ impl Flow {
             for run in paragraph.runs {
                 let from = gtk::gtk_text_buffer_get_char_count(self.buffer) as usize;
                 let mut run_style = run.style;
+                let mut style_from = from;
                 match run.content {
                     Inline::Text(text) => self.insert(&text),
                     Inline::Math(math) => {
                         let inset = ((paragraph.style.left + paragraph.style.right) * PX) as i32;
                         match formula::Item::new(math, from, self.width.get(), inset, theme) {
-                            Ok(item) => {
+                            Ok(mut item) => {
                                 let mut iter = self.iter(from);
                                 let anchor = gtk::gtk_text_buffer_create_child_anchor(
                                     self.buffer,
@@ -416,6 +420,9 @@ impl Flow {
                                     item.widget,
                                     anchor,
                                 );
+                                item.set_rise(tag(self.buffer));
+                                self.apply(item.rise, (from, from + 1));
+                                style_from += 1;
                                 self.insert(item.source());
                                 self.apply(self.hidden, (from + 1, self.end()));
                                 self.formulas.borrow_mut().push(item);
@@ -468,7 +475,7 @@ impl Flow {
                 }
                 let to = gtk::gtk_text_buffer_get_char_count(self.buffer) as usize;
                 if from < to {
-                    self.apply_style(&run_style, theme, (from, to));
+                    self.apply_style(&run_style, theme, (style_from, to));
                 }
             }
             let continues = self.code.get() && paragraph.continues;

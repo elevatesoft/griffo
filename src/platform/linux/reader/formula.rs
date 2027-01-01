@@ -17,7 +17,9 @@ pub(super) struct Item {
     pub widget: *mut gtk::GtkWidget,
     pub from: usize,
     pub to: usize,
+    pub rise: *mut gtk::GtkTextTag,
     state: Rc<State>,
+    last_rise: Cell<i32>,
 }
 
 struct State {
@@ -63,7 +65,9 @@ impl Item {
                 widget,
                 from,
                 to,
+                rise: std::ptr::null_mut(),
                 state,
+                last_rise: Cell::new(0),
             };
             item.measure();
             Ok(item)
@@ -72,6 +76,11 @@ impl Item {
 
     pub fn source(&self) -> &str {
         &self.state.math.source
+    }
+
+    pub unsafe fn set_rise(&mut self, tag: *mut gtk::GtkTextTag) {
+        self.rise = tag;
+        unsafe { self.update_rise(&self.state.drawing.borrow()) };
     }
 
     pub unsafe fn resize(&self, column: i32) {
@@ -92,7 +101,22 @@ impl Item {
                 self.widget.cast(),
                 (baseline(&drawing) + drawing.descent.max(0.) + 1.).ceil() as i32,
             );
+            self.update_rise(&drawing);
             gtk::gtk_widget_queue_draw(self.widget);
+        }
+    }
+
+    unsafe fn update_rise(&self, drawing: &Drawing) {
+        let rise = -((drawing.descent.max(0.) + 1.).ceil() as i32) * pango_sys::PANGO_SCALE;
+        if !self.rise.is_null() && self.last_rise.replace(rise) != rise {
+            unsafe {
+                gobject_sys::g_object_set(
+                    self.rise.cast(),
+                    c"rise".as_ptr(),
+                    rise,
+                    std::ptr::null::<std::ffi::c_char>(),
+                );
+            }
         }
     }
 
