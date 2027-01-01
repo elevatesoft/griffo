@@ -2951,7 +2951,7 @@ mod tests {
                 name: "",
                 note: "",
                 unsaved: false,
-                commands: [false; 8],
+                commands: [false; 7],
                 center,
                 active: true,
                 hover: None,
