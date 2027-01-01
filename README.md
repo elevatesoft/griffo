@@ -8,12 +8,13 @@
 <h1 align="center">Griffo</h1>
 
 <p align="center">
-  PDF, Word, RTF, Markdown and plain text, in one 8 MB Mac app.<br>
-  Nothing to sign in to. Nothing leaves your Mac.
+  PDF, Word, RTF, Markdown and plain text, in one 8 MB app for Mac and Windows.<br>
+  Nothing to sign in to. Nothing leaves your computer.
 </p>
 
 <p align="center">
   <a href="#get-griffo"><img src="https://img.shields.io/badge/macOS-14%2B-1f242e?logo=apple&amp;logoColor=white" alt="macOS 14 or later"></a>
+  <a href="#on-windows"><img src="https://img.shields.io/badge/Windows-11-1f242e" alt="Windows 11"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Felevatesoft%2Fgriffo%2Fmain%2Frust-toolchain.toml&amp;query=%24.toolchain.channel&amp;label=Rust&amp;logo=rust&amp;logoColor=white&amp;color=d25d47" alt="Rust version"></a>
 </p>
 
@@ -63,7 +64,7 @@ A PDF opens in one app, a Word file in another, and a Markdown file often lands 
 ### Make it yours
 
 - **Colors.** Pick the accent and the highlight, or type any hex code. Griffo adjusts a color that would be hard to read.
-- **Font.** Set Griffo's own text in a font from your Mac. Your documents keep theirs.
+- **Font.** Set Griffo's own text in a font from your computer. Your documents keep theirs.
 
 ## Completely local
 
@@ -71,11 +72,13 @@ Griffo has no analytics and no update checks, and it contains no code for sendin
 
 ## Get Griffo
 
+### On a Mac
+
 Griffo requires a Mac with Apple silicon and macOS 14 Sonoma or later.
 
 Download [`Griffo-1.0.1-macos-arm64.zip`](https://github.com/elevatesoft/griffo/releases/download/v1.0.1/Griffo-1.0.1-macos-arm64.zip). Unzip it and move `Griffo.app` to Applications.
 
-### First open
+#### First open
 
 Griffo isn't notarized by Apple, so macOS blocks the first launch of the downloaded app. Only proceed if you downloaded Griffo from the official GitHub release.
 
@@ -87,13 +90,27 @@ See [Apple's first-open instructions](https://support.apple.com/en-us/102445) or
 
 To open a document, Control-click it in Finder and choose **Open With > Griffo**, or drag it onto the window.
 
-| Shortcut | Action |
-| --- | --- |
-| <kbd>⌘O</kbd> | Open a document |
-| <kbd>⌘F</kbd> | Find |
-| <kbd>⌥⌘S</kbd> | Show or hide the sidebar |
-| <kbd>⌘+</kbd> <kbd>⌘−</kbd> <kbd>⌘0</kbd> | Zoom a PDF in, out, or back to fit |
-| <kbd>⌘,</kbd> | Settings |
+### On Windows
+
+Griffo requires 64-bit Windows 11 on an Intel or AMD processor.
+
+1. Download [`Griffo-1.0.2-windows-x64.zip`](https://github.com/elevatesoft/griffo/releases/download/v1.0.2/Griffo-1.0.2-windows-x64.zip) and unzip it.
+2. Open `Griffo.exe`. There's nothing to install.
+3. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**.
+
+The warning appears because Griffo isn't code-signed. Only proceed if you downloaded Griffo from the official GitHub release. You can also [build it from source](CONTRIBUTING.md#package-a-windows-build).
+
+To open a document, drag it onto the window or press <kbd>Ctrl+O</kbd>.
+
+### Shortcuts
+
+| Mac | Windows | Action |
+| --- | --- | --- |
+| <kbd>⌘O</kbd> | <kbd>Ctrl+O</kbd> | Open a document |
+| <kbd>⌘F</kbd> | <kbd>Ctrl+F</kbd> | Find |
+| <kbd>⌥⌘S</kbd> | <kbd>Ctrl+B</kbd> | Show or hide the sidebar |
+| <kbd>⌘+</kbd> <kbd>⌘−</kbd> <kbd>⌘0</kbd> | <kbd>Ctrl++</kbd> <kbd>Ctrl+−</kbd> <kbd>Ctrl+0</kbd> | Zoom a PDF in, out, or back to fit |
+| <kbd>⌘,</kbd> | <kbd>Ctrl+,</kbd> | Settings |
 
 ## When something looks off
 
@@ -105,15 +122,16 @@ For anything else, [open an issue](https://github.com/elevatesoft/griffo/issues)
 
 ## Under the hood
 
-Griffo is a native Mac app written in Rust, with no web view. It builds on four open source projects and Apple's own frameworks:
+Griffo is a native app for Mac and Windows, written in Rust with no web view. It builds on five open source projects and each system's own frameworks:
 
 | Part | Handled by |
 | --- | --- |
 | PDF pages | [hayro](https://github.com/LaurenzV/hayro), as a [lightly patched copy](vendor/hayro/GRIFFO-PATCH.md) |
 | Word files | [zip](https://github.com/zip-rs/zip2) and [quick-xml](https://github.com/tafia/quick-xml), with Griffo's own reader on top |
 | RTF, Markdown and plain text | Griffo's own readers |
-| Window, menus and flowing text | AppKit, through [objc2](https://github.com/madsmtm/objc2) |
-| A PDF's contents list, and a check of each PDF you save after deleting pages | PDFKit, used for nothing else |
+| Window, menus and flowing text on a Mac | AppKit, through [objc2](https://github.com/madsmtm/objc2) |
+| Window, menus and flowing text on Windows | Win32, Direct2D and DirectWrite, through [windows-rs](https://github.com/microsoft/windows-rs) |
+| A PDF's contents list, and a check of each PDF you save after deleting pages | PDFKit on a Mac, used for nothing else. Griffo's own code on Windows |
 
 ### Change it
 
@@ -126,9 +144,10 @@ cargo run -- /path/to/document.pdf
 | To change | Start in |
 | --- | --- |
 | Paper, ink and highlight colors | [`src/colors.rs`](src/colors.rs) |
-| The window, sidebar, menus and settings | [`src/platform/macos.rs`](src/platform/macos.rs) and [`src/platform/macos/`](src/platform/macos) |
+| The window, sidebar, menus and settings on a Mac | [`src/platform/macos.rs`](src/platform/macos.rs) and [`src/platform/macos/`](src/platform/macos) |
+| The same on Windows | [`src/platform/windows.rs`](src/platform/windows.rs) and [`src/platform/windows/`](src/platform/windows) |
 | How each format is read | [`src/document/`](src/document) |
-| How Word, RTF, Markdown and text are laid out | [`src/view/flow.rs`](src/view/flow.rs) |
+| How Word, RTF, Markdown and text are laid out | [`src/view/flow.rs`](src/view/flow.rs) on a Mac, [`src/platform/windows/flow.rs`](src/platform/windows/flow.rs) on Windows |
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers the checks to run before a pull request, including the caps on app size and dependencies that keep Griffo small.
 
