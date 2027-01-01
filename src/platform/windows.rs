@@ -1016,24 +1016,31 @@ impl State {
                     return;
                 };
                 if !self.sidebar.outline_known() {
-                    let entries = flow
-                        .paragraphs
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, paragraph)| {
-                            Some(OutlineEntry {
-                                page: Some(index),
-                                title: String::from_utf16_lossy(&paragraph.text),
-                                depth: usize::from(paragraph.heading?.saturating_sub(1)),
+                    let entries = if flow.code {
+                        flow.names.iter().map(|(entry, _)| entry.clone()).collect()
+                    } else {
+                        flow.paragraphs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, paragraph)| {
+                                Some(OutlineEntry {
+                                    page: Some(index),
+                                    title: String::from_utf16_lossy(&paragraph.text),
+                                    depth: usize::from(paragraph.heading?.saturating_sub(1)),
+                                })
                             })
-                        })
-                        .collect();
+                            .collect()
+                    };
                     self.sidebar.set_outline(entries);
                 }
-                let slot = flow
-                    .paragraphs
-                    .partition_point(|paragraph| paragraph.y <= self.scroll)
-                    .saturating_sub(1);
+                let slot = if flow.code {
+                    flow.names
+                        .partition_point(|(_, y)| *y <= self.scroll + 0.01)
+                } else {
+                    flow.paragraphs
+                        .partition_point(|paragraph| paragraph.y <= self.scroll)
+                }
+                .saturating_sub(1);
                 self.painter
                     .prepare_outline(&mut self.sidebar, grid, slot, false, Some);
             }
@@ -1255,14 +1262,20 @@ impl State {
         let target = match &self.sheet {
             Sheet::Pdf(pdf) if slot < pdf.layout.len() => pdf.layout.frame(slot).y as f32,
             Sheet::Flow(..) => {
-                let Some(paragraph) = self
-                    .painter
-                    .flow()
-                    .and_then(|flow| flow.paragraphs.get(slot))
-                else {
+                let Some(flow) = self.painter.flow() else {
                     return;
                 };
-                paragraph.y + 64.0
+                if flow.code {
+                    let Some((_, y)) = flow.names.get(slot) else {
+                        return;
+                    };
+                    *y
+                } else {
+                    let Some(paragraph) = flow.paragraphs.get(slot) else {
+                        return;
+                    };
+                    paragraph.y + flow.padding()
+                }
             }
             _ => return,
         };
@@ -1313,7 +1326,7 @@ impl State {
                     .painter
                     .prepare_flow(&self.sheet, self.sidebar.body_grid(grid));
                 if let Some(flow) = self.painter.flow() {
-                    let top = (self.scroll - 64.0).max(0.0);
+                    let top = (self.scroll - flow.padding()).max(0.0);
                     let from = flow
                         .paragraphs
                         .partition_point(|paragraph| paragraph.y + paragraph.height <= top);
@@ -1364,13 +1377,9 @@ impl State {
             Sheet::Flow(..) => (|| {
                 let find = bar.flow.as_ref()?;
                 let hit = find.hits.get(find.current)?;
-                let paragraph = self.painter.flow()?.paragraphs.get(hit.paragraph)?;
-                let marks = text_hit::rects(
-                    &paragraph.layout,
-                    hit.start..hit.end,
-                    0.0,
-                    paragraph.y + 64.0,
-                );
+                let flow = self.painter.flow()?;
+                let paragraph = flow.paragraphs.get(hit.paragraph)?;
+                let marks = paragraph.rects(hit.start..hit.end, 0.0, paragraph.y + flow.padding());
                 let mark = marks.first()?;
                 Some((mark.top, mark.top + mark.height))
             })(),
@@ -1460,21 +1469,17 @@ impl State {
             }
             Sheet::Flow(..) => {
                 let flow = self.painter.flow()?;
-                let y = y - 64.0;
+                let y = y - flow.padding();
                 let index = flow
                     .paragraphs
                     .partition_point(|paragraph| paragraph.y + paragraph.height <= y)
                     .min(flow.paragraphs.len().saturating_sub(1));
                 let paragraph = flow.paragraphs.get(index)?;
-                let offset = text_hit::position(
-                    &paragraph.layout,
-                    x - paint::flow_margin(self.sidebar.body_grid(grid)) - paragraph.x,
+                let offset = paragraph.position(
+                    x - flow.margin(self.sidebar.body_grid(grid)) - paragraph.x,
                     y - paragraph.y,
                 )?;
-                Some(selection::Point::Flow(
-                    index,
-                    offset.min(paragraph.text.len()),
-                ))
+                Some(selection::Point::Flow(index, offset))
             }
             _ => None,
         }
@@ -1498,7 +1503,7 @@ impl Sheet {
         let headings = doc
             .blocks
             .iter()
-            .any(|block| matches!(block, Block::Paragraph(p) if p.heading.is_some()));
+            .any(|block| matches!(block, Block::Paragraph(p) if p.heading.is_some() || !p.names.is_empty()));
         Self::Flow(doc, headings)
     }
 
@@ -2608,7 +2613,7 @@ fn open_document(hwnd: HWND, state: &RefCell<State>) {
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
-        lpstrFilter: w!("Documents\0*.pdf;*.docx;*.rtf;*.md;*.markdown;*.txt\0All files\0*.*\0"),
+        lpstrFilter: w!("All files\0*.*\0Documents\0*.pdf;*.docx;*.rtf;*.md;*.markdown;*.txt\0"),
         lpstrFile: PWSTR(paths.as_mut_ptr()),
         nMaxFile: paths.len() as u32,
         Flags: OFN_ALLOWMULTISELECT
