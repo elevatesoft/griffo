@@ -90,6 +90,8 @@ pub(crate) struct Sidebar {
     /// After a deletion the next page shows no icon until the pointer moves.
     quiet: Cell<Option<Instant>>,
     pointer: Cell<(f64, f64)>,
+    /// A page was clicked with Ctrl or Shift, which GTK takes for keyboard focus on release.
+    held: Cell<bool>,
     footer: Footer,
     cache: RefCell<VecDeque<(RenderKey, Option<Image>)>>,
     showing_outline: Cell<bool>,
@@ -167,6 +169,7 @@ impl Sidebar {
                 menu_items,
                 quiet: Cell::default(),
                 pointer: Cell::default(),
+                held: Cell::default(),
                 footer,
                 cache: RefCell::default(),
                 showing_outline: Cell::new(false),
@@ -192,6 +195,12 @@ impl Sidebar {
             gtk::gtk_event_controller_set_propagation_phase(keys, gtk::GTK_PHASE_CAPTURE);
             connect!(keys, c"key-pressed", page_key, shell);
             gtk::gtk_widget_add_controller(self.page_view, keys);
+            connect!(
+                (*shell).window,
+                c"notify::focus-visible",
+                focus_shown,
+                shell
+            );
             connect!(self.menu, c"closed", menu_closed, shell);
             connect!(self.page_factory, c"setup", page_setup, shell);
             connect!(self.page_factory, c"bind", page_bind, shell);
@@ -1100,6 +1109,8 @@ unsafe extern "C" fn page_pressed(
         gtk::gtk_window_set_focus_visible(shell.window, 0);
         if let Some(slot) = slot_at(row) {
             let state = gtk::gtk_event_controller_get_current_event_state(click.cast());
+            let held = gdk4_sys::GDK_CONTROL_MASK | gdk4_sys::GDK_SHIFT_MASK;
+            sidebar.held.set(state & held != 0);
             sidebar.pick(shell, slot, state);
         }
     }
@@ -1167,6 +1178,20 @@ unsafe extern "C" fn trash_clicked(button: *mut gtk::GtkButton, data: *mut c_voi
     }
 }
 
+unsafe extern "C" fn focus_shown(
+    window: *mut gtk::GtkWindow,
+    _: *mut gobject_sys::GParamSpec,
+    data: *mut c_void,
+) {
+    unsafe {
+        if gtk::gtk_window_get_focus_visible(window) != 0
+            && (*data.cast::<Shell>()).reader.sidebar.held.take()
+        {
+            gtk::gtk_window_set_focus_visible(window, 0);
+        }
+    }
+}
+
 unsafe extern "C" fn page_key(
     _: *mut gtk::GtkEventControllerKey,
     key: u32,
@@ -1178,6 +1203,7 @@ unsafe extern "C" fn page_key(
         use gdk4_sys as gdk;
         let shell = &*data.cast::<Shell>();
         let sidebar = &shell.reader.sidebar;
+        sidebar.held.set(false);
         if state & (gdk::GDK_CONTROL_MASK | gdk::GDK_ALT_MASK | gdk::GDK_SUPER_MASK) != 0 {
             return 0;
         }
