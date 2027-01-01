@@ -55,6 +55,8 @@ struct Footer {
     last: Cell<i64>,
     tick: Cell<u32>,
     timer: Cell<u32>,
+    /// Where the page list stood, and how far the last step may have moved it.
+    place: Cell<(f64, f64)>,
 }
 
 pub(crate) struct Sidebar {
@@ -90,6 +92,8 @@ pub(crate) struct Sidebar {
     /// After a deletion the next page shows no icon until the pointer moves.
     quiet: Cell<Option<Instant>>,
     pointer: Cell<(f64, f64)>,
+    /// A page was clicked with Ctrl or Shift, which GTK takes for keyboard focus on release.
+    held: Cell<bool>,
     footer: Footer,
     cache: RefCell<VecDeque<(RenderKey, Option<Image>)>>,
     showing_outline: Cell<bool>,
@@ -167,6 +171,7 @@ impl Sidebar {
                 menu_items,
                 quiet: Cell::default(),
                 pointer: Cell::default(),
+                held: Cell::default(),
                 footer,
                 cache: RefCell::default(),
                 showing_outline: Cell::new(false),
@@ -192,6 +197,12 @@ impl Sidebar {
             gtk::gtk_event_controller_set_propagation_phase(keys, gtk::GTK_PHASE_CAPTURE);
             connect!(keys, c"key-pressed", page_key, shell);
             gtk::gtk_widget_add_controller(self.page_view, keys);
+            connect!(
+                (*shell).window,
+                c"notify::focus-visible",
+                focus_shown,
+                shell
+            );
             connect!(self.menu, c"closed", menu_closed, shell);
             connect!(self.page_factory, c"setup", page_setup, shell);
             connect!(self.page_factory, c"bind", page_bind, shell);
@@ -367,9 +378,11 @@ impl Sidebar {
                     .set(glib_sys::g_timeout_add(8000, Some(footer_expired), data));
             }
             self.footer.spring.borrow_mut().goal = if deleted > 0 { f64::from(FOOTER) } else { 0. };
-            if shell.reduced() {
-                self.advance_footer(f64::INFINITY);
-            } else if self.footer.tick.get() == 0 && self.footer.spring.borrow().moving() {
+            if self.footer.tick.get() == 0 && self.footer.spring.borrow().moving() {
+                let list = gtk::gtk_scrolled_window_get_vadjustment(self.page_view.cast());
+                self.footer
+                    .place
+                    .set((gtk::gtk_adjustment_get_value(list), 0.));
                 self.footer.last.set(0);
                 self.footer.tick.set(gtk::gtk_widget_add_tick_callback(
                     self.panel,
@@ -381,10 +394,28 @@ impl Sidebar {
         }
     }
 
+    /// GTK moves a list a little when its height changes, so this puts it back.
+    unsafe fn hold_pages(&self) {
+        unsafe {
+            let list = gtk::gtk_scrolled_window_get_vadjustment(self.page_view.cast());
+            let (place, slip) = self.footer.place.get();
+            let value = gtk::gtk_adjustment_get_value(list);
+            if (value - place).abs() <= slip {
+                gtk::gtk_adjustment_set_value(list, place);
+            } else {
+                self.footer.place.set((value, slip));
+            }
+        }
+    }
+
     unsafe fn advance_footer(&self, seconds: f64) -> bool {
         unsafe {
+            let before = self.footer.spring.borrow().at;
             let moving = self.footer.spring.borrow_mut().advance(seconds);
-            let height = self.footer.spring.borrow().at.round() as i32;
+            let after = self.footer.spring.borrow().at;
+            let height = after.round() as i32;
+            let (place, _) = self.footer.place.get();
+            self.footer.place.set((place, (after - before).abs() + 1.));
             gtk::gtk_widget_set_size_request(self.footer.space, -1, height);
             gtk::gtk_widget_set_visible(self.footer.holder, i32::from(height > 0));
             gtk::gtk_widget_queue_allocate(self.footer.holder);
@@ -857,6 +888,7 @@ unsafe fn footer(panel: *mut gtk::GtkWidget) -> Footer {
             last: Cell::default(),
             tick: Cell::default(),
             timer: Cell::default(),
+            place: Cell::default(),
         }
     }
 }
@@ -927,7 +959,7 @@ unsafe fn heading_row(
         css(line, c"outline-heading");
         gtk::gtk_widget_set_margin_start(line, 20 + columns[..level].iter().sum::<i32>());
         if gap {
-            gtk::gtk_widget_set_margin_top(line, 13);
+            gtk::gtk_widget_set_margin_top(line, 11);
         }
         if let Some(number) = &row.number {
             let number = CString::new(number.as_str()).unwrap_or_default();
@@ -1030,6 +1062,8 @@ unsafe extern "C" fn page_bind(
         let row = gtk::gtk_list_item_get_child(item);
         let slot = gtk::gtk_list_item_get_position(item) as usize;
         gobject_sys::g_object_set_data(row.cast(), SLOT.as_ptr(), (slot + 1) as *mut c_void);
+        // Focus scrolls the row fully into view, which would pull the delete icon from under a click.
+        gtk::gtk_widget_set_focus_on_click(gtk::gtk_widget_get_parent(row), 0);
         let s = gtk::gtk_string_object_get_string(gtk::gtk_list_item_get_item(item).cast());
         gtk::gtk_label_set_text(row_parts(row).0.cast(), s);
         sidebar.hover(row, false);
@@ -1064,14 +1098,20 @@ unsafe extern "C" fn page_activate(_: *mut gtk::GtkListView, slot: u32, data: *m
 unsafe extern "C" fn page_pressed(
     click: *mut gtk::GtkGestureClick,
     _: i32,
-    _: f64,
-    _: f64,
+    x: f64,
+    y: f64,
     data: *mut c_void,
 ) {
     unsafe {
         let shell = &*data.cast::<Shell>();
         let sidebar = &shell.reader.sidebar;
         let row = gtk::gtk_event_controller_get_widget(click.cast());
+        // Claiming a press on the delete icon would take the click away from it.
+        let under = gtk::gtk_widget_pick(row, x, y, gtk::GTK_PICK_DEFAULT);
+        let trash = row_parts(row).1;
+        if under == trash || (!under.is_null() && gtk::gtk_widget_is_ancestor(under, trash) != 0) {
+            return;
+        }
         gtk::gtk_gesture_set_state(click.cast(), gtk::GTK_EVENT_SEQUENCE_CLAIMED);
         let mut double = 400_i32;
         gobject_sys::g_object_get(
@@ -1092,6 +1132,8 @@ unsafe extern "C" fn page_pressed(
         gtk::gtk_window_set_focus_visible(shell.window, 0);
         if let Some(slot) = slot_at(row) {
             let state = gtk::gtk_event_controller_get_current_event_state(click.cast());
+            let held = gdk4_sys::GDK_CONTROL_MASK | gdk4_sys::GDK_SHIFT_MASK;
+            sidebar.held.set(state & held != 0);
             sidebar.pick(shell, slot, state);
         }
     }
@@ -1159,6 +1201,20 @@ unsafe extern "C" fn trash_clicked(button: *mut gtk::GtkButton, data: *mut c_voi
     }
 }
 
+unsafe extern "C" fn focus_shown(
+    window: *mut gtk::GtkWindow,
+    _: *mut gobject_sys::GParamSpec,
+    data: *mut c_void,
+) {
+    unsafe {
+        if gtk::gtk_window_get_focus_visible(window) != 0
+            && (*data.cast::<Shell>()).reader.sidebar.held.take()
+        {
+            gtk::gtk_window_set_focus_visible(window, 0);
+        }
+    }
+}
+
 unsafe extern "C" fn page_key(
     _: *mut gtk::GtkEventControllerKey,
     key: u32,
@@ -1170,6 +1226,7 @@ unsafe extern "C" fn page_key(
         use gdk4_sys as gdk;
         let shell = &*data.cast::<Shell>();
         let sidebar = &shell.reader.sidebar;
+        sidebar.held.set(false);
         if state & (gdk::GDK_CONTROL_MASK | gdk::GDK_ALT_MASK | gdk::GDK_SUPER_MASK) != 0 {
             return 0;
         }
@@ -1240,7 +1297,10 @@ unsafe extern "C" fn footer_tick(
             0 => 1. / 60.,
             last => (now - last) as f64 / 1_000_000.,
         };
-        if sidebar.advance_footer(seconds) {
+        sidebar.hold_pages();
+        let settled = !sidebar.footer.spring.borrow().moving();
+        if !settled || sidebar.footer.place.get().1 > 1. {
+            sidebar.advance_footer(seconds);
             return 1;
         }
         sidebar.footer.tick.set(0);

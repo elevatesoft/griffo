@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "griffo"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "cairo-sys-rs",
  "dispatch2",

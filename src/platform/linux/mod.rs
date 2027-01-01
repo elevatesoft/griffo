@@ -460,9 +460,9 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         let popup = gtk::gtk_popover_menu_new_from_model(commands.cast());
         gtk::gtk_popover_set_has_arrow(popup.cast(), 0);
         gtk::gtk_popover_set_offset(popup.cast(), 0, (desktop.strip() - 28) / 2);
-        order_shortcuts(popup);
         gtk::gtk_popover_menu_add_child(popup.cast(), zoom_row, c"zoom".as_ptr());
         gtk::gtk_menu_button_set_popover(menu.cast(), popup.cast());
+        connect!(popup, c"show", popup_shown, shell);
         connect!(popup, c"closed", popup_closed, shell);
         reveal::connect(stage, shell);
         connect!(strip, c"get-child-position", strip_position, shell);
@@ -580,7 +580,7 @@ unsafe fn zoom_row() -> (*mut gtk::GtkWidget, *mut gtk::GtkWidget) {
                 c"Zoom out",
                 c"win.zoom-out",
             ),
-            (value, 60, c"Reset zoom", c"win.zoom-reset"),
+            (value, 61, c"Reset zoom", c"win.zoom-reset"),
             (
                 icons::new(Icon::More, 9, 20),
                 31,
@@ -1151,6 +1151,10 @@ unsafe extern "C" fn strip_position(
             };
             return 1;
         }
+        // The title and the find field center over the page, beside an open sidebar.
+        let start = shell.reader.sidebar.divider_x() + 1;
+        let free = width - start;
+        let before = theme + 24 + 12 - start;
         let caption = |side: usize| captions[side].iter().position(|&item| item == widget);
         let (x, w, h) = if let Some(index) = caption(0) {
             (first + index as i32 * step, size, size)
@@ -1169,15 +1173,13 @@ unsafe extern "C" fn strip_position(
             } else {
                 right + 12
             };
-            let w = w.min(width - 2 * after.max(theme + 24 + 12)).max(0);
-            let w = w + (width - w) % 2;
-            ((width - w) / 2, w, 28)
+            let w = w.min(free - 2 * after.max(before)).max(0);
+            let w = w + (free - w) % 2;
+            (start + (free - w) / 2, w, 28)
         } else if widget == shell.reader.findbar.entry {
             let (status, _) = natural(shell.reader.findbar.status);
-            let w = 360
-                .min(width - 2 * (inset + status + 12).max(theme + 24 + 12))
-                .max(0);
-            ((width - w) / 2, w, 20)
+            let w = 360.min(free - 2 * (inset + status + 12).max(before)).max(0);
+            (start + (free - w) / 2, w, 20)
         } else {
             let (w, _) = natural(widget);
             (width - inset - w, w, 20)
@@ -1214,6 +1216,11 @@ unsafe extern "C" fn context_menu(
         shell.show_title();
         gtk::gtk_menu_button_popup(shell.menu.cast());
     }
+}
+
+/// GTK fills in the shortcuts after the menu is made, so they are put in order as it opens.
+unsafe extern "C" fn popup_shown(popup: *mut gtk::GtkWidget, _: *mut c_void) {
+    unsafe { order_shortcuts(popup) }
 }
 
 unsafe extern "C" fn popup_closed(_: *mut gtk::GtkPopover, data: *mut c_void) {

@@ -29,6 +29,9 @@ Run bin/griffo from this folder, or install it for your user:
     cp -r bin share ~/.local/
 
 Your desktop then lists Griffo if ~/.local/bin is in your PATH.
+To find it under Open With too, run:
+
+    update-desktop-database ~/.local/share/applications
 END
 tar --sort=name --owner=0 --group=0 --numeric-owner -C "$build" -czf "$build/$name.tar.gz" "$name"
 echo "$build/$name.tar.gz"

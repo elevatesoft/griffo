@@ -17,6 +17,8 @@ use crate::{
 use super::{super::ask, Reader, Shell};
 
 pub(in crate::platform::linux) const NOT_SAVED: &CStr = c"The PDF wasn’t saved";
+const GONE: &str =
+    "This file was moved or deleted after Griffo opened it. Use Save As to keep your changes.";
 
 /// What waits for unsaved changes to be saved or dropped.
 pub(in crate::platform::linux) enum Leave {
@@ -233,7 +235,15 @@ impl Reader {
             };
             if let Err(error) = result {
                 self.sync_edits(shell);
-                alert(shell, NOT_SAVED, &words(&error));
+                let gone = matches!(error, SaveError::SourceChanged)
+                    && self
+                        .state
+                        .borrow()
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| !path.exists());
+                let text = if gone { GONE.into() } else { words(&error) };
+                alert(shell, NOT_SAVED, &text);
                 return;
             }
             self.drop_edits(shell);
