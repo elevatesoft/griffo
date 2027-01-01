@@ -1,4 +1,17 @@
+use std::io::Read;
+
+use flate2::read::ZlibDecoder;
+
 const NEEDED: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#.,’";
+
+pub(crate) fn code() -> Vec<u8> {
+    let packed = include_bytes!("../assets/fonts/JetBrainsMono.ttf.z").as_slice();
+    let mut font = Vec::new();
+    match ZlibDecoder::new(packed).read_to_end(&mut font) {
+        Ok(_) => font,
+        Err(_) => Vec::new(),
+    }
+}
 
 pub(crate) struct Member {
     pub name: String,
@@ -65,6 +78,12 @@ mod tests {
             italic,
             width,
         }
+    }
+
+    #[test]
+    fn the_code_font_unpacks() {
+        assert_eq!(code().len(), 80_476);
+        assert!(code().starts_with(&[0, 1, 0, 0]));
     }
 
     #[test]

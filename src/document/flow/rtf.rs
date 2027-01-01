@@ -406,6 +406,7 @@ pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
     Ok(FlowDoc {
         blocks: reader.blocks,
         width: reader.meta.width,
+        ..FlowDoc::default()
     })
 }
 

@@ -8,7 +8,7 @@
 <h1 align="center">Griffo</h1>
 
 <p align="center">
-  PDF, Word, RTF, Markdown and plain text, in one 8 MB app for Mac and Windows.<br>
+  PDF, Word, RTF, Markdown, code and plain text, in one 8 MB app for Mac and Windows.<br>
   Nothing to sign in to. Nothing leaves your computer.
 </p>
 
@@ -42,6 +42,7 @@ A PDF opens in one app, a Word file in another, and a Markdown file often lands 
 - **PDFs keep their pages.** The original layout stays as it is, in one long scroll. Pinch to zoom, and type the password if the file has one.
 - **Word files fit the window.** Text, tables, images and footnotes run in one continuous column, with no page breaks in the way.
 - **Markdown loses its symbols.** Headings, lists, quotes, code and links appear formatted.
+- **Code keeps its shape.** Source and config files open in color, with long lines wrapped and the file's functions and types in the sidebar.
 - **Dark mode reaches the paper.** Griffo darkens the page itself, not only the frame around it, and usually leaves photos alone.
 
 ### Find your place
@@ -128,7 +129,7 @@ Griffo is a native app for Mac and Windows, written in Rust with no web view. It
 | --- | --- |
 | PDF pages | [hayro](https://github.com/LaurenzV/hayro), as a [lightly patched copy](vendor/hayro/GRIFFO-PATCH.md) |
 | Word files | [zip](https://github.com/zip-rs/zip2) and [quick-xml](https://github.com/tafia/quick-xml), with Griffo's own reader on top |
-| RTF, Markdown and plain text | Griffo's own readers |
+| RTF, Markdown, code and plain text | Griffo's own readers, with code set in [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) |
 | Window, menus and flowing text on a Mac | AppKit, through [objc2](https://github.com/madsmtm/objc2) |
 | Window, menus and flowing text on Windows | Win32, Direct2D and DirectWrite, through [windows-rs](https://github.com/microsoft/windows-rs) |
 | A PDF's contents list, and a check of each PDF you save after deleting pages | PDFKit on a Mac, used for nothing else. Griffo's own code on Windows |
@@ -146,6 +147,7 @@ cargo run -- /path/to/document.pdf
 | Paper, ink and highlight colors | [`src/colors.rs`](src/colors.rs) |
 | The window, sidebar, menus and settings on a Mac | [`src/platform/macos.rs`](src/platform/macos.rs) and [`src/platform/macos/`](src/platform/macos) |
 | The same on Windows | [`src/platform/windows.rs`](src/platform/windows.rs) and [`src/platform/windows/`](src/platform/windows) |
+| Which code files open, and their keywords | [`src/document/flow/code/languages.rs`](src/document/flow/code/languages.rs) |
 | How each format is read | [`src/document/`](src/document) |
 | How Word, RTF, Markdown and text are laid out | [`src/view/flow.rs`](src/view/flow.rs) on a Mac, [`src/platform/windows/flow.rs`](src/platform/windows/flow.rs) on Windows |
 

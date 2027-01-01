@@ -1,3 +1,4 @@
+mod code;
 mod docx;
 mod image;
 mod markdown;
@@ -7,6 +8,7 @@ mod text;
 use std::{fs::File, io::Read, path::Path, sync::Arc};
 
 use super::OpenError;
+pub(crate) use code::{Name, TAB, Token, hanging_columns};
 
 const MAX_FILE: usize = 32 * 1024 * 1024;
 const MAX_BLOCKS: usize = 100_000;
@@ -18,10 +20,14 @@ pub(crate) enum Format {
     Rtf,
     Text,
     Markdown,
+    Code(&'static code::Language),
 }
 
 impl Format {
     pub(crate) fn for_path(path: &Path) -> Option<Self> {
+        if let Some(language) = code::for_path(path) {
+            return Some(Self::Code(language));
+        }
         let extension = path.extension()?.to_str()?;
         [
             ("docx", Self::Docx),
@@ -39,6 +45,7 @@ impl Format {
 pub(crate) struct FlowDoc {
     pub blocks: Vec<Block>,
     pub width: Option<f64>,
+    pub code: bool,
 }
 
 impl FlowDoc {
@@ -59,6 +66,9 @@ impl FlowDoc {
             }
             return docx::read(&data, preview);
         }
+        if let Format::Code(language) = format {
+            return code::read(&data, language, preview);
+        }
         Self::parse(format, &data)
     }
 
@@ -71,6 +81,7 @@ impl FlowDoc {
             Format::Rtf => rtf::parse(data),
             Format::Text => text::parse(data),
             Format::Markdown => markdown::parse(data),
+            Format::Code(language) => code::read(data, language, None),
         }
     }
 }
@@ -86,6 +97,8 @@ pub(crate) struct Paragraph {
     pub runs: Vec<Run>,
     pub heading: Option<u8>,
     pub marker: Option<String>,
+    pub continues: bool,
+    pub names: Vec<Name>,
     pub anchors: Vec<String>,
 }
 
@@ -133,6 +146,7 @@ pub(crate) struct ParagraphStyle {
     pub line_height: Option<f64>,
     pub exact_line_height: bool,
     pub line_multiple: Option<f64>,
+    pub centered_lines: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +154,7 @@ pub(crate) struct RunStyle {
     pub font: Option<Arc<str>>,
     pub size: f64,
     pub bold: bool,
+    pub semibold: bool,
     pub italic: bool,
     pub underline: bool,
     pub strike: bool,
@@ -150,6 +165,7 @@ pub(crate) struct RunStyle {
     pub script: i8,
     pub tracking: f64,
     pub monospace: bool,
+    pub token: Option<Token>,
 }
 
 impl Default for RunStyle {
@@ -158,6 +174,7 @@ impl Default for RunStyle {
             font: None,
             size: 12.0,
             bold: false,
+            semibold: false,
             italic: false,
             underline: false,
             strike: false,
@@ -168,6 +185,7 @@ impl Default for RunStyle {
             script: 0,
             tracking: 0.0,
             monospace: false,
+            token: None,
         }
     }
 }

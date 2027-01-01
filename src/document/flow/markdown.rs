@@ -1,13 +1,17 @@
-use super::{Block, FlowDoc, Link, MAX_BLOCKS, OpenError, Paragraph, RunStyle, text};
+use super::{
+    Block, FlowDoc, Inline, Link, MAX_BLOCKS, OpenError, Paragraph, Run, RunStyle, code, text,
+};
 
-const BLOCK_AFTER: f64 = 8.0;
+const BLOCK_AFTER: f64 = 12.0;
+const LINE_HEIGHT: f64 = 18.0;
 
 pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
     let decoded = text::decode(data);
-    let source = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let source = text::normalize(&decoded);
     let mut lines = source.lines().peekable();
     let mut doc = FlowDoc::default();
-    let mut fence: Option<(u8, usize, usize)> = None;
+    let mut fence: Option<(u8, usize, &str)> = None;
+    let mut listing = String::new();
     let mut prose = String::new();
     let body = RunStyle::default();
     while let Some(line) = lines.next() {
@@ -18,27 +22,19 @@ pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
         } else {
             None
         };
-        if let Some((kind, count, start)) = fence {
+        if let Some((kind, count, info)) = fence {
             if line_fence
                 .is_some_and(|(b, n)| b == kind && n >= count && trimmed[n..].trim().is_empty())
             {
-                finish_fence(&mut doc, start);
+                finish_fence(&mut doc, info, &mut listing)?;
                 fence = None;
             } else {
-                let mut p = Paragraph::default();
-                p.push(
-                    line,
-                    &RunStyle {
-                        monospace: true,
-                        ..body.clone()
-                    },
-                    None,
-                );
-                append(&mut doc, p)?;
+                listing.push_str(line);
+                listing.push('\n');
             }
         } else if let Some((kind, count)) = line_fence {
             flush(&mut doc, &mut prose, &body)?;
-            fence = Some((kind, count, doc.blocks.len()));
+            fence = Some((kind, count, &trimmed[count..]));
         } else if trimmed.trim().is_empty() {
             flush(&mut doc, &mut prose, &body)?;
         } else if let Some((level, title)) = (leading <= 3).then(|| atx(trimmed)).flatten() {
@@ -53,7 +49,7 @@ pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
             flush(&mut doc, &mut prose, &body)?;
             let mut p = Paragraph {
                 marker: Some(format!("{marker}\t")),
-                ..Paragraph::default()
+                ..paragraph()
             };
             p.style.left = (leading.min(24) / 2) as f64 * 15.0 + 18.0;
             p.style.first = -18.0;
@@ -62,7 +58,7 @@ pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
             append(&mut doc, p)?;
         } else if let Some(quote) = trimmed.strip_prefix('>') {
             flush(&mut doc, &mut prose, &body)?;
-            let mut p = Paragraph::default();
+            let mut p = paragraph();
             p.style.left = 16.0;
             p.style.after = 2.0;
             inline(&mut p, quote.trim_start(), &body, None, 0, &mut 128);
@@ -71,17 +67,47 @@ pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
             join_line(&mut prose, line.trim_start());
         }
     }
-    if let Some((_, _, start)) = fence {
-        finish_fence(&mut doc, start);
+    if let Some((_, _, info)) = fence {
+        finish_fence(&mut doc, info, &mut listing)?;
     }
     flush(&mut doc, &mut prose, &body)?;
     Ok(doc)
 }
 
-fn finish_fence(doc: &mut FlowDoc, start: usize) {
-    if let Some(Block::Paragraph(last)) = doc.blocks.get_mut(start..).and_then(<[_]>::last_mut) {
+fn finish_fence(doc: &mut FlowDoc, info: &str, listing: &mut String) -> Result<(), OpenError> {
+    let source = std::mem::take(listing);
+    let Some(source) = source.strip_suffix('\n') else {
+        return Ok(());
+    };
+    let mut lines = vec![code::paragraph()];
+    code::highlight(code::for_fence(info), source, &mut |piece| {
+        let code::Piece::Text(token, text) = piece else {
+            return;
+        };
+        let style = code::style(token);
+        for (i, part) in text.split('\n').enumerate() {
+            if i > 0 {
+                lines.push(code::paragraph());
+            }
+            if let Some(line) = lines.last_mut() {
+                line.push(part, &style, None);
+            }
+        }
+    });
+    for line in lines.iter_mut().filter(|line| line.runs.is_empty()) {
+        line.runs.push(Run {
+            content: Inline::Text(String::new()),
+            style: code::style(code::Token::Text),
+            link: None,
+        });
+    }
+    if let Some(last) = lines.last_mut() {
         last.style.after = BLOCK_AFTER;
     }
+    for line in lines {
+        append(doc, line)?;
+    }
+    Ok(())
 }
 
 fn join_line(prose: &mut String, line: &str) {
@@ -95,6 +121,13 @@ fn join_line(prose: &mut String, line: &str) {
     }
 }
 
+fn paragraph() -> Paragraph {
+    let mut p = Paragraph::default();
+    p.style.line_height = Some(LINE_HEIGHT);
+    p.style.centered_lines = true;
+    p
+}
+
 fn append(doc: &mut FlowDoc, p: Paragraph) -> Result<(), OpenError> {
     if doc.blocks.len() >= MAX_BLOCKS {
         return Err(OpenError::TooLarge);
@@ -105,7 +138,7 @@ fn append(doc: &mut FlowDoc, p: Paragraph) -> Result<(), OpenError> {
 
 fn flush(doc: &mut FlowDoc, prose: &mut String, body: &RunStyle) -> Result<(), OpenError> {
     if !prose.is_empty() {
-        let mut p = Paragraph::default();
+        let mut p = paragraph();
         p.style.after = BLOCK_AFTER;
         inline(&mut p, prose, body, None, 0, &mut 1024);
         append(doc, p)?;
@@ -139,12 +172,19 @@ fn heading(doc: &mut FlowDoc, level: u8, title: &str) -> Result<(), OpenError> {
     };
     p.style.before = if doc.blocks.is_empty() { 0.0 } else { 10.0 };
     p.style.after = 6.0;
+    if level == 1 {
+        p.style.after = BLOCK_AFTER;
+        p.style.line_height = Some(28.5);
+        p.style.centered_lines = true;
+    }
     inline(
         &mut p,
         title,
         &RunStyle {
             bold: true,
+            semibold: level == 1,
             size: (26.0 - 2.0 * f64::from(level)).max(13.0),
+            tracking: if level == 1 { -0.48 } else { 0.0 },
             ..RunStyle::default()
         },
         None,
@@ -301,6 +341,7 @@ fn inline(
                     match first {
                         b'`' => {
                             style.monospace = true;
+                            style.size *= 0.875;
                             p.push(content, &style, link);
                         }
                         b'~' => {
@@ -360,6 +401,6 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(spacing, [8.0, 0.0, 8.0, 8.0]);
+        assert_eq!(spacing, [12.0, 0.0, 12.0, 12.0]);
     }
 }

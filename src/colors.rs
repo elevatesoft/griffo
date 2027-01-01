@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::document::Theme;
+use crate::document::{Theme, flow::Token};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rgb(pub u8, pub u8, pub u8);
@@ -36,6 +36,18 @@ pub(crate) fn paper(theme: Theme) -> Rgb {
 
 pub(crate) fn ink(theme: Theme) -> Rgb {
     by_theme((BLACK, hex(0xE6E6E6)), theme)
+}
+
+pub(crate) fn code(token: Token, theme: Theme) -> Rgb {
+    let pair = match token {
+        Token::Text => (hex(0x1A1A1A), hex(0xD6D6D6)),
+        Token::Keyword => (hex(0xB3261E), hex(0xF0A35E)),
+        Token::Name => (hex(0x1F5FCC), hex(0x7DB8F0)),
+        Token::String => (hex(0x1B7A3D), hex(0x8CCB8C)),
+        Token::Number => (hex(0x7645C4), hex(0xC9A0EC)),
+        Token::Comment => (hex(0x6B6B6B), hex(0x8A8A8A)),
+    };
+    by_theme(pair, theme)
 }
 
 pub(crate) fn by_theme(pair: (Rgb, Rgb), theme: Theme) -> Rgb {

@@ -250,7 +250,11 @@ pub(super) fn read(
         reader.relations = Relations::read(&mut reader.package, &foot_part)?;
         reader.footnotes(Xml::parse(&notes)?.root(), &mut blocks)?;
     }
-    Ok(FlowDoc { blocks, width })
+    Ok(FlowDoc {
+        blocks,
+        width,
+        ..FlowDoc::default()
+    })
 }
 
 fn send_preview<'x>(
@@ -273,7 +277,11 @@ fn send_preview<'x>(
     if !blocks.is_empty()
         && let Some(preview) = preview.take()
     {
-        preview(FlowDoc { blocks, width });
+        preview(FlowDoc {
+            blocks,
+            width,
+            ..FlowDoc::default()
+        });
     }
     Ok(read)
 }
