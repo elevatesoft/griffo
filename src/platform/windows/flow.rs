@@ -40,9 +40,7 @@ impl CodeFont {
                 let builder = factory.CreateFontSetBuilder()?;
                 builder.AddFontFile(&file)?;
                 let set = builder.CreateFontSet()?;
-                factory
-                    .CreateFontCollectionFromFontSet(&set, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC)?
-                    .cast()
+                factory.CreateFontCollectionFromFontSet(&set)?.cast()
             })();
             match collection {
                 Ok(collection) => Ok(Self {
