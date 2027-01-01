@@ -3,10 +3,11 @@ use std::{cell::Cell, ffi::CStr, mem, ptr, sync::OnceLock};
 use gdk4_sys as gdk;
 use gtk4_sys as gtk;
 
-use super::Shell;
+use super::{Shell, client::ClientArea};
 
 pub(super) const DURATION: f64 = 0.6;
 const RIM: f64 = 2.0;
+const CORNER: f64 = 16.0;
 
 /// Holds the scene and, while the theme changes, the picture of the old one.
 #[repr(C)]
@@ -71,7 +72,14 @@ unsafe extern "C" fn snapshot(stage: *mut gtk::GtkWidget, snapshot: *mut gtk::Gt
         let reveal = shell.map(|shell| shell.reveal.borrow());
         match reveal.as_ref().and_then(|reveal| reveal.as_ref()) {
             Some(frame) if shell.unwrap().client_area() == Some(frame.area) => {
-                compose(snapshot, frame.node, frame.center, frame.radius, draw);
+                draw_pieces(
+                    snapshot,
+                    frame.node,
+                    frame.area,
+                    frame.center,
+                    frame.radius,
+                    draw,
+                );
             }
             _ => draw(),
         }
@@ -111,6 +119,58 @@ unsafe fn redraw_all(stage: *mut gtk::GtkWidget, shell: &Shell, snapshot: *mut g
         gtk::gtk_snapshot_append_node(snapshot, node);
         gsk4_sys::gsk_render_node_unref(node);
     }
+}
+
+/// Draws the window in pieces, so that a piece the circle hasn't reached or has passed is drawn
+/// as it is without a reveal. Composing the two scenes softens the window's round corners.
+unsafe fn draw_pieces(
+    snapshot: *mut gtk::GtkSnapshot,
+    old: *mut gsk4_sys::GskRenderNode,
+    area: ClientArea,
+    (x, y): (f64, f64),
+    radius: f64,
+    draw_new: impl Fn(),
+) {
+    for [left, top, right, bottom] in pieces(area) {
+        let near = (left - x).max(x - right).max(0.0);
+        let near = near.hypot((top - y).max(y - bottom).max(0.0));
+        let far = (x - left).max(right - x).hypot((y - top).max(bottom - y));
+        let pixel = 1.0 / area.scale;
+        unsafe {
+            let mut piece = mem::zeroed::<gsk4_sys::GskRoundedRect>().bounds;
+            piece.origin.x = left as f32;
+            piece.origin.y = top as f32;
+            piece.size.width = (right - left) as f32;
+            piece.size.height = (bottom - top) as f32;
+            gtk::gtk_snapshot_push_clip(snapshot, &piece);
+            if near > radius + pixel {
+                gtk::gtk_snapshot_append_node(snapshot, old);
+            } else if far < radius - pixel {
+                draw_new();
+            } else {
+                compose(snapshot, old, (x, y), radius, &draw_new);
+            }
+            gtk::gtk_snapshot_pop(snapshot);
+        }
+    }
+}
+
+/// The four corners and what lies between them, as left, top, right and bottom. They meet on
+/// whole device pixels.
+fn pieces(area: ClientArea) -> [[f64; 4]; 7] {
+    let corner = (CORNER * area.scale).ceil();
+    let (width, height) = (f64::from(area.pixel_width), f64::from(area.pixel_height));
+    let (right, bottom) = (width - corner, height - corner);
+    [
+        [0.0, 0.0, corner, corner],
+        [corner, 0.0, right, corner],
+        [right, 0.0, width, corner],
+        [0.0, corner, width, bottom],
+        [0.0, bottom, corner, height],
+        [corner, bottom, right, height],
+        [right, bottom, width, height],
+    ]
+    .map(|piece| piece.map(|edge| edge / area.scale))
 }
 
 /// Clips the new scene to the circle and cuts the old one out just inside its rim. No soft
@@ -189,8 +249,29 @@ pub(super) fn progress(elapsed: f64) -> f64 {
 mod tests {
     use cairo_sys as cairo;
 
-    use super::super::client::ClientArea;
     use super::*;
+
+    #[test]
+    fn the_pieces_cover_every_pixel_once() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let area = ClientArea::new(681, 927, scale).unwrap();
+            let size = (area.pixel_width as usize, area.pixel_height as usize);
+            let mut drawn = vec![0; size.0 * size.1];
+            for piece in pieces(area) {
+                let [left, top, right, bottom] = piece.map(|edge| {
+                    let pixel = edge * scale;
+                    assert!((pixel - pixel.round()).abs() < 1e-6, "{scale}x {piece:?}");
+                    pixel.round() as usize
+                });
+                for y in top..bottom {
+                    for x in left..right {
+                        drawn[y * size.0 + x] += 1;
+                    }
+                }
+            }
+            assert!(drawn.iter().all(|&times| times == 1), "{scale}x");
+        }
+    }
 
     #[test]
     fn does_not_reveal_outside_the_circle_at_any_backing_scale() {
