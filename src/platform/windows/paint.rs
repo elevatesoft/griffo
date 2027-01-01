@@ -413,6 +413,9 @@ impl Painter {
             _ => 0.0,
         };
         let max_scroll = (content_height - (bounds.bottom - grid.snap(32.0))).max(0.0);
+        let max_scroll = flow
+            .and_then(|flow| flow.names.last())
+            .map_or(max_scroll, |(_, y)| max_scroll.max(*y));
         scene.scroll = scene.scroll.min(max_scroll);
         let paper = SheetPaint {
             device: surface.device,
