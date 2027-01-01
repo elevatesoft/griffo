@@ -5,7 +5,9 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{E_NOTIMPL, E_OUTOFMEMORY, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{
+            E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        },
         Graphics::Gdi::ClientToScreen,
         System::{
             Com::SAFEARRAY,
@@ -17,7 +19,7 @@ use windows::{
             WindowsAndMessaging::{GetWindowRect, PostMessageW},
         },
     },
-    core::{HRESULT, IUnknown, Interface, Result},
+    core::{BOOL, BSTR, HRESULT, IUnknown, Interface, PCWSTR, Result},
 };
 use windows_core::implement;
 
@@ -25,6 +27,8 @@ use super::{Grid, Sheet, State, find, menu, opening, settings, sidebar};
 
 pub(super) const FOCUS: u32 = super::WM_APP + 3;
 pub(super) const INVOKE: u32 = super::WM_APP + 4;
+
+pub(super) const TYPE: u32 = super::WM_APP + 6;
 
 const ROOT: i32 = 0;
 pub(super) const FILE: i32 = 1;
@@ -42,6 +46,7 @@ pub(super) const CONTENTS: i32 = 12;
 pub(super) const UNDO: i32 = 13;
 pub(super) const MENU_BASE: i32 = 20;
 pub(super) const ZOOM_BASE: i32 = 30;
+const MATCH: i32 = 14;
 const PAGE_BASE: i32 = 100;
 const DELETE_BASE: i32 = 500_000;
 const OUTLINE_BASE: i32 = 1_000_000;
@@ -80,12 +85,27 @@ struct Node {
     focusable: bool,
     invoke: bool,
     enabled: bool,
+    value: Option<String>,
+}
+
+struct Found {
+    status: String,
+    at: Option<(usize, usize)>,
+    text: String,
 }
 
 #[derive(Default)]
 struct Snapshot {
     nodes: Vec<Node>,
     focus: i32,
+    found: Option<Found>,
+    typed: Vec<(i32, String)>,
+}
+
+pub(super) struct Changes {
+    focus: Option<Provider>,
+    values: Vec<(Provider, String, String)>,
+    found: Option<(Provider, String)>,
 }
 
 type Tree = Arc<Mutex<Snapshot>>;
@@ -97,7 +117,7 @@ pub(super) struct Access {
 }
 
 impl Access {
-    pub fn refresh(&self, hwnd: HWND, state: &State, focus: i32) -> Option<Provider> {
+    pub fn refresh(&self, hwnd: HWND, state: &State, focus: i32) -> Option<Changes> {
         let tree = self.tree.as_ref()?;
         let mut snapshot = snapshot(hwnd, state);
         snapshot.focus = if state.active && snapshot.nodes.iter().any(|node| node.id == focus) {
@@ -105,15 +125,53 @@ impl Access {
         } else {
             ROOT
         };
+        let searching =
+            snapshot.nodes.iter().any(|node| node.id == MATCH) && snapshot.found.is_none();
         let mut current = tree.lock().ok()?;
-        let changed = snapshot.focus != current.focus;
-        let focus = snapshot.focus;
-        *current = snapshot;
-        changed.then(|| Provider {
+        let provider = |id| Provider {
             hwnd: hwnd.0 as usize,
             tree: tree.clone(),
-            id: focus,
+            id,
+        };
+        let values = snapshot
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let value = node.value.as_ref()?;
+                let before = current.nodes.iter().find(|before| before.id == node.id)?;
+                let before = before.value.as_ref().filter(|before| *before != value)?;
+                Some((provider(node.id), before.clone(), value.clone()))
+            })
+            .collect();
+        let found = snapshot
+            .found
+            .as_ref()
+            .filter(|found| {
+                current
+                    .found
+                    .as_ref()
+                    .is_none_or(|before| (&before.status, before.at) != (&found.status, found.at))
+            })
+            .map(|found| (provider(FIND), found.text.clone()));
+        let focus = (snapshot.focus != current.focus).then(|| provider(snapshot.focus));
+        if searching {
+            snapshot.found = current.found.take();
+        }
+        snapshot.typed = std::mem::take(&mut current.typed);
+        *current = snapshot;
+        Some(Changes {
+            focus,
+            values,
+            found,
         })
+    }
+
+    pub fn typed(&self) -> Vec<(i32, String)> {
+        self.tree
+            .as_ref()
+            .and_then(|tree| tree.lock().ok())
+            .map(|mut tree| std::mem::take(&mut tree.typed))
+            .unwrap_or_default()
     }
 
     pub fn close(&self) {
@@ -134,14 +192,12 @@ pub(super) fn answer(
     if lp.0 as i32 != UiaRootObjectId {
         return None;
     }
-    let tree = {
-        let mut state = state.try_borrow_mut().ok()?;
-        state.access.tree.get_or_insert_with(Tree::default).clone()
-    };
-    {
+    if state.try_borrow().ok()?.access.tree.is_none() {
+        state.try_borrow_mut().ok()?.access.tree = Some(Tree::default());
         let state = state.try_borrow().ok()?;
         state.access.refresh(hwnd, &state, focused(hwnd, &state));
     }
+    let tree = state.try_borrow().ok()?.access.tree.clone()?;
     let provider: IRawElementProviderSimple = Provider {
         hwnd: hwnd.0 as usize,
         tree,
@@ -172,16 +228,102 @@ fn focused(hwnd: HWND, state: &State) -> i32 {
 }
 
 pub(super) fn refresh(hwnd: HWND, state: &RefCell<State>) {
-    let notification = state
+    let Some(changes) = state
         .try_borrow()
         .ok()
-        .and_then(|state| state.access.refresh(hwnd, &state, focused(hwnd, &state)));
-    if let Some(provider) = notification {
-        let provider: IRawElementProviderSimple = provider.into();
-        unsafe {
+        .and_then(|state| state.access.refresh(hwnd, &state, focused(hwnd, &state)))
+    else {
+        return;
+    };
+    unsafe {
+        if let Some(provider) = changes.focus {
+            let provider: IRawElementProviderSimple = provider.into();
             let _ = UiaRaiseAutomationEvent(&provider, UIA_AutomationFocusChangedEventId);
         }
+        for (provider, before, after) in changes.values {
+            let provider: IRawElementProviderSimple = provider.into();
+            let _ = UiaRaiseAutomationPropertyChangedEvent(
+                &provider,
+                UIA_ValueValuePropertyId,
+                &before.as_str().into(),
+                &after.as_str().into(),
+            );
+        }
+        if let Some((provider, text)) = changes.found {
+            let provider: IRawElementProviderSimple = provider.into();
+            let _ = UiaRaiseNotificationEvent(
+                &provider,
+                NotificationKind_ActionCompleted,
+                NotificationProcessing_MostRecent,
+                &BSTR::from(text),
+                &BSTR::from("Griffo.Find"),
+            );
+        }
     }
+}
+
+fn found(state: &State) -> Option<Found> {
+    let bar = state.find.as_ref().filter(|bar| !bar.status.is_empty())?;
+    let (at, place) = match &state.sheet {
+        Sheet::Pdf(pdf) => bar
+            .pdf
+            .as_ref()
+            .filter(|find| find.done())
+            .and_then(|find| find.current)
+            .and_then(|at| Some((at, format!("page {}", pdf.slot_of(at.0)? + 1))))
+            .unzip(),
+        Sheet::Flow(..) => state
+            .painter
+            .flow()
+            .and_then(|flow| {
+                let find = bar.flow.as_ref()?;
+                let hit = find.hits.get(find.current)?;
+                let paragraph = flow.paragraphs.get(hit.paragraph)?;
+                let context = context(&paragraph.text, hit.start, hit.end);
+                let heading = flow.paragraphs[..hit.paragraph]
+                    .iter()
+                    .rev()
+                    .find(|above| above.heading.is_some())
+                    .filter(|_| paragraph.heading.is_none())
+                    .map(|heading| String::from_utf16_lossy(&heading.text));
+                let place = match heading {
+                    Some(heading) => format!("in {heading}: {context}"),
+                    None => context,
+                };
+                Some(((hit.paragraph, hit.start), place))
+            })
+            .unzip(),
+        _ => (None, None),
+    };
+    Some(Found {
+        status: bar.status.clone(),
+        at,
+        text: place.map_or_else(
+            || bar.status.clone(),
+            |place| format!("{}, {place}", bar.status),
+        ),
+    })
+}
+
+fn context(text: &[u16], start: usize, end: usize) -> String {
+    const AROUND: usize = 40;
+    let space = u16::from(b' ');
+    let (start, end) = (start.min(text.len()), end.min(text.len()));
+    let from = start.checked_sub(AROUND).map_or(0, |from| {
+        text[from..start]
+            .iter()
+            .position(|unit| *unit == space)
+            .map_or(start, |at| from + at + 1)
+    });
+    let to = if text.len() - end <= AROUND {
+        text.len()
+    } else {
+        text[end..end + AROUND]
+            .iter()
+            .rposition(|unit| *unit == space)
+            .map_or(end, |at| end + at)
+    };
+    String::from_utf16_lossy(&text[from..to]).trim().into()
 }
 
 fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
@@ -211,6 +353,7 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
         focusable: true,
         invoke: false,
         enabled: true,
+        value: None,
     }];
     let mut add =
         |id, name: &str, kind, (x, y, right, bottom): (f32, f32, f32, f32), focusable, invoke| {
@@ -228,10 +371,12 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                     focusable,
                     invoke,
                     enabled: focusable || kind != UIA_MenuItemControlTypeId,
+                    value: None,
                 });
             }
         };
     let button = UIA_ButtonControlTypeId;
+    let found = found(state);
     if state.owner.is_none() {
         let document = matches!(&state.sheet, Sheet::Pdf(_) | Sheet::Flow(..));
         let center = state.center();
@@ -264,6 +409,16 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
                 true,
                 false,
             );
+            if let Some(found) = &found {
+                add(
+                    MATCH,
+                    &found.text,
+                    UIA_TextControlTypeId,
+                    (width - 286.0, 6.0, width - 166.0, 26.0),
+                    false,
+                    false,
+                );
+            }
         } else {
             let label = if state.name.is_empty() {
                 "File menu".into()
@@ -496,7 +651,68 @@ fn snapshot(hwnd: HWND, state: &State) -> Snapshot {
         true,
         true,
     );
-    Snapshot { nodes, focus: ROOT }
+    for (id, value) in panel_values(state) {
+        if let Some(node) = nodes.iter_mut().find(|node| node.id == id) {
+            node.value = Some(value);
+        }
+    }
+    if let Some(bar) = &state.find
+        && let Some(node) = nodes.iter_mut().find(|node| node.id == FIND)
+    {
+        node.value = Some(String::from_utf16_lossy(&bar.query));
+    }
+    let searching = state
+        .find
+        .as_ref()
+        .and_then(|bar| bar.pdf.as_ref())
+        .is_some_and(|find| !find.done());
+    Snapshot {
+        nodes,
+        found: found.filter(|_| !searching),
+        ..Snapshot::default()
+    }
+}
+
+const COLOR_ROWS: [settings::ColorRow; 2] =
+    [settings::ColorRow::Accent, settings::ColorRow::Select];
+
+fn hex_id(index: usize) -> i32 {
+    PANEL_BASE + 27 + index as i32 * 10
+}
+
+fn hex_row(id: i32) -> Option<settings::ColorRow> {
+    (0..COLOR_ROWS.len())
+        .find(|&index| hex_id(index) == id)
+        .map(|index| COLOR_ROWS[index])
+}
+
+fn panel_values(state: &State) -> Vec<(i32, String)> {
+    let Sheet::Panel(panel) = &state.sheet else {
+        return Vec::new();
+    };
+    if panel.page != settings::Page::Settings {
+        return Vec::new();
+    }
+    COLOR_ROWS
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| (hex_id(index), panel.hex_text(row, state.shown())))
+        .collect()
+}
+
+pub(super) fn type_text(hwnd: HWND, state: &mut State) {
+    for (id, text) in state.access.typed() {
+        if id == FIND
+            && let Some(bar) = &mut state.find
+        {
+            bar.composing.clear();
+            bar.select_all();
+            bar.replace(text.encode_utf16());
+            state.search(hwnd);
+        } else if let Some(row) = hex_row(id) {
+            settings::set_hex(hwnd, state, row, &text);
+        }
+    }
 }
 
 pub(super) fn deleted_label(count: usize) -> String {
@@ -558,7 +774,7 @@ fn panel_nodes(state: &State, grid: Grid) -> Vec<PanelNode> {
                     (word.left, word.top, word.right, word.top + 20.0),
                 );
             }
-            for (index, row) in [ColorRow::Accent, ColorRow::Select].into_iter().enumerate() {
+            for (index, row) in COLOR_ROWS.into_iter().enumerate() {
                 let category = if row == ColorRow::Accent {
                     "Accent"
                 } else {
@@ -742,7 +958,8 @@ pub(super) fn reveal(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
     IRawElementProviderFragmentRoot,
-    IInvokeProvider
+    IInvokeProvider,
+    IValueProvider
 )]
 pub(super) struct Provider {
     hwnd: usize,
@@ -796,6 +1013,9 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
         self.with(|tree, index| {
             if id == UIA_InvokePatternId && tree.nodes[index].invoke {
                 let provider: IInvokeProvider = self.node(self.id).into();
+                provider.cast()
+            } else if id == UIA_ValuePatternId && tree.nodes[index].value.is_some() {
+                let provider: IValueProvider = self.node(self.id).into();
                 provider.cast()
             } else {
                 Err(E_NOTIMPL.into())
@@ -898,6 +1118,43 @@ impl IRawElementProviderFragmentRoot_Impl for Provider_Impl {
     }
 }
 
+impl IValueProvider_Impl for Provider_Impl {
+    fn SetValue(&self, value: &PCWSTR) -> Result<()> {
+        if value.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        let text = String::from_utf16_lossy(unsafe { value.as_wide() });
+        if hex_row(self.id).is_some() && crate::colors::Rgb::parse(&text).is_none() {
+            return Err(E_INVALIDARG.into());
+        }
+        self.with(|tree, index| {
+            if tree.nodes[index].value.is_some() {
+                Ok(())
+            } else {
+                Err(E_NOTIMPL.into())
+            }
+        })?;
+        if let Ok(mut tree) = self.tree.lock() {
+            tree.typed.push((self.id, text));
+        }
+        self.message(TYPE)
+    }
+
+    fn Value(&self) -> Result<BSTR> {
+        self.with(|tree, index| {
+            tree.nodes[index]
+                .value
+                .as_ref()
+                .map(BSTR::from)
+                .ok_or_else(|| E_NOTIMPL.into())
+        })
+    }
+
+    fn IsReadOnly(&self) -> Result<BOOL> {
+        Ok(false.into())
+    }
+}
+
 impl IInvokeProvider_Impl for Provider_Impl {
     fn Invoke(&self) -> Result<()> {
         self.message(INVOKE)
@@ -929,4 +1186,78 @@ pub(super) fn assert_provider(hwnd: HWND, state: &RefCell<State>) {
     let action = unsafe { control.GetPatternProvider(UIA_InvokePatternId).unwrap() };
     assert!(action.cast::<IInvokeProvider>().is_ok());
     assert!(unsafe { first.Navigate(NavigateDirection_Parent) }.is_ok());
+}
+
+#[cfg(test)]
+pub(super) struct Listener<'a> {
+    hwnd: HWND,
+    state: &'a RefCell<State>,
+}
+
+#[cfg(test)]
+impl<'a> Listener<'a> {
+    pub fn new(hwnd: HWND, state: &'a RefCell<State>) -> Self {
+        state.borrow_mut().access.tree = Some(Tree::default());
+        let listener = Self { hwnd, state };
+        listener.changes();
+        listener
+    }
+
+    fn changes(&self) -> Changes {
+        let state = self.state.borrow();
+        state
+            .access
+            .refresh(self.hwnd, &state, focused(self.hwnd, &state))
+            .unwrap()
+    }
+
+    pub fn spoken(&self) -> Option<String> {
+        self.changes().found.map(|(_, text)| text)
+    }
+
+    pub fn values(&self) -> Vec<(String, String)> {
+        self.changes()
+            .values
+            .into_iter()
+            .map(|(_, before, after)| (before, after))
+            .collect()
+    }
+
+    fn named(&self, name: &str) -> IRawElementProviderSimple {
+        let tree = self.state.borrow().access.tree.clone().unwrap();
+        let id = tree
+            .lock()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .unwrap()
+            .id;
+        Provider {
+            hwnd: self.hwnd.0 as usize,
+            tree,
+            id,
+        }
+        .into()
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        let tree = self.state.borrow().access.tree.clone().unwrap();
+        let tree = tree.lock().unwrap();
+        tree.nodes.iter().any(|node| node.name == name)
+    }
+
+    pub fn field(&self, name: &str) -> IValueProvider {
+        let pattern = unsafe { self.named(name).GetPatternProvider(UIA_ValuePatternId) };
+        pattern.unwrap().cast().unwrap()
+    }
+
+    pub fn enter(&self, name: &str, text: &str) -> Result<()> {
+        unsafe {
+            self.field(name)
+                .SetValue(&windows::core::HSTRING::from(text))?;
+        }
+        type_text(self.hwnd, &mut self.state.borrow_mut());
+        Ok(())
+    }
 }

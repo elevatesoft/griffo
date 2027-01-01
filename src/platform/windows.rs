@@ -1675,6 +1675,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     | WM_TIMER
                     | access::FOCUS
                     | access::INVOKE
+                    | access::TYPE
+                    | WM_CHAR
+                    | WM_IME_COMPOSITION
             ) {
                 access::refresh(hwnd, state);
             }
@@ -1699,6 +1702,12 @@ fn dispatch(
     if msg == access::FOCUS {
         if let Ok(mut state) = state.try_borrow_mut() {
             focus_control(hwnd, &mut state, wp.0 as i32);
+        }
+        return Some(LRESULT(0));
+    }
+    if msg == access::TYPE {
+        if let Ok(mut state) = state.try_borrow_mut() {
+            access::type_text(hwnd, &mut state);
         }
         return Some(LRESULT(0));
     }

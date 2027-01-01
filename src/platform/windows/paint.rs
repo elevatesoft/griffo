@@ -2066,6 +2066,124 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a Windows desktop slot"]
+    fn windows_text_fields_are_readable_by_screen_readers() {
+        use super::super::State;
+        use super::super::access::Listener;
+        use super::super::settings::{ColorRow, Panel, Values};
+        use std::cell::RefCell;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let folder = std::env::temp_dir().join(format!("griffo-fields-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let large = folder.join("Large.docx");
+        large_word_file(&large, false);
+        let state = RefCell::new(State::new().unwrap());
+        state.borrow_mut().reduce_motion = true;
+        let hwnd = test_window(&state);
+        let paint = || state.borrow_mut().paint(hwnd, Grid::read(hwnd), false);
+        state.borrow_mut().load(hwnd, large);
+        wait_for_reader(&state, hwnd);
+        paint();
+        let listener = Listener::new(hwnd, &state);
+        let value = |name: &str| unsafe { listener.field(name).Value() }.unwrap().to_string();
+
+        state.borrow_mut().open_find(hwnd);
+        assert_eq!(listener.spoken(), None);
+        assert_eq!(value("Find"), "");
+        assert!(
+            !unsafe { listener.field("Find").IsReadOnly() }
+                .unwrap()
+                .as_bool()
+        );
+
+        let typed = |text: &str| {
+            let mut state = state.borrow_mut();
+            let bar = state.find.as_mut().unwrap();
+            bar.select_all();
+            bar.replace(text.encode_utf16());
+            state.search(hwnd);
+        };
+        typed("paragraph 004");
+        assert_eq!(listener.values(), [(String::new(), "paragraph 004".into())]);
+        assert_eq!(value("Find"), "paragraph 004");
+
+        typed("paragraph 1199");
+        let only = "1 of 1, in Section 60: Paragraph 1199. This made-up sentence makes the file";
+        assert_eq!(listener.spoken().as_deref(), Some(only));
+        assert_eq!(listener.spoken(), None);
+        assert!(listener.has(only));
+
+        typed("paragraph 002");
+        let first = "1 of 9, in Section 1: Paragraph 0020. This made-up sentence makes the file";
+        assert_eq!(listener.spoken().as_deref(), Some(first));
+        state.borrow_mut().step_find(hwnd, true);
+        assert!(
+            listener
+                .spoken()
+                .unwrap()
+                .starts_with("2 of 9, in Section 2: Paragraph 0022.")
+        );
+
+        typed("paragraph 120");
+        assert!(
+            listener
+                .spoken()
+                .unwrap()
+                .starts_with("1 of 1, in Section 60: ")
+        );
+        typed("paragraph 1200");
+        assert_eq!(listener.spoken(), None);
+
+        typed("section 7");
+        assert_eq!(listener.spoken().as_deref(), Some("1 of 1, Section 7"));
+        typed("no such words");
+        assert_eq!(listener.spoken().as_deref(), Some("Not found"));
+        typed("");
+        assert_eq!(listener.spoken(), None);
+        assert!(!listener.has("Not found"));
+
+        listener.enter("Find", "paragraph 1200").unwrap();
+        assert!(
+            listener
+                .spoken()
+                .unwrap()
+                .starts_with("1 of 1, in Section 60: Paragraph 1200.")
+        );
+        assert_eq!(value("Find"), "paragraph 1200");
+
+        {
+            let mut state = state.borrow_mut();
+            state.find = None;
+            state.theme = Theme::Light;
+            state.contrast = None;
+            state.owner = Some(hwnd);
+            let mut values = Values::default();
+            values.colors.appearance = crate::colors::Appearance::Light;
+            state.sheet = Sheet::Panel(Panel::new(values));
+        }
+        listener.spoken();
+        assert_eq!(value("Accent hex color"), "#000000");
+        assert_eq!(value("Selection hex color"), "#D4D4D4");
+        if let Sheet::Panel(panel) = &mut state.borrow_mut().sheet {
+            panel.hex_input = Some((ColorRow::Accent, "#0B".into()));
+        }
+        assert_eq!(listener.values(), [("#000000".into(), "#0B".into())]);
+        assert_eq!(value("Accent hex color"), "#0B");
+        assert!(listener.enter("Accent hex color", "blue").is_err());
+        listener.enter("Accent hex color", "0b7a75").unwrap();
+        listener.spoken();
+        assert_eq!(value("Accent hex color"), "#0B7A75");
+        assert_eq!(value("Selection hex color"), "#D4D4D4");
+
+        state.borrow_mut().owner = None;
+        unsafe {
+            DestroyWindow(hwnd).unwrap();
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires a Windows desktop slot, locked notices, and synthetic fixtures"]
     fn windows_client_capture() {
         use super::super::SideHit;
@@ -2482,6 +2600,7 @@ mod tests {
             state.contrast = None;
             state.painter.reset_target();
         }
+        let listener = super::super::access::Listener::new(hwnd, &state);
         {
             let mut state = state.borrow_mut();
             state.toggle_sidebar(hwnd);
@@ -2493,7 +2612,9 @@ mod tests {
                 .replace("type theory".encode_utf16());
             state.search(hwnd);
         }
+        assert_eq!(listener.spoken(), None);
         wait_for_reader(&state, hwnd);
+        assert!(listener.spoken().unwrap().ends_with(", page 29"));
         {
             let mut state = state.borrow_mut();
             let bar = state.find.as_ref().unwrap();
