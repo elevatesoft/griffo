@@ -1,7 +1,8 @@
-use super::Image;
-use std::sync::Arc;
+use super::{Image, Picture};
+use std::{io::Read, sync::Arc};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_ARCHIVED: u64 = 32 * 1024 * 1024;
 const MAX_SIDE: u32 = 8192;
 const MAX_PIXELS: u32 = 16_000_000;
 pub(super) const MAX_DOCUMENT_PIXELS: u64 = 48_000_000;
@@ -19,13 +20,77 @@ pub(super) fn embedded(data: Vec<u8>) -> Option<(Image, u64)> {
     }
     Some((
         Image {
-            data: Arc::from(data),
+            data: Picture::Memory(Arc::from(data)),
             width: f64::from(w) * 0.75,
             height: f64::from(h) * 0.75,
             alt: None,
         },
         u64::from(pixels),
     ))
+}
+
+impl Picture {
+    pub(super) fn held(&self) -> usize {
+        match self {
+            Self::Memory(data) => data.len(),
+            Self::Archived(..) => 0,
+        }
+    }
+
+    pub(crate) fn key(&self) -> (usize, usize) {
+        match self {
+            Self::Memory(data) => (data.as_ptr() as usize, usize::MAX),
+            Self::Archived(archive, index) => (Arc::as_ptr(archive) as usize, *index),
+        }
+    }
+
+    pub(crate) fn load(&self) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Memory(data) => Some(data.clone()),
+            Self::Archived(archive, index) => {
+                let mut zip = archive.lock().ok()?;
+                let mut data = Vec::new();
+                zip.by_index(*index)
+                    .ok()?
+                    .take(MAX_ARCHIVED + 1)
+                    .read_to_end(&mut data)
+                    .ok()?;
+                (data.len() as u64 <= MAX_ARCHIVED && size(&data).is_some()).then(|| data.into())
+            }
+        }
+    }
+}
+
+pub(super) fn size(head: &[u8]) -> Option<(u32, u32)> {
+    let (w, h) = if head.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        (
+            u32::from_be_bytes(head.get(16..20)?.try_into().ok()?),
+            u32::from_be_bytes(head.get(20..24)?.try_into().ok()?),
+        )
+    } else {
+        let mut rest = head.strip_prefix(b"\xff\xd8")?;
+        loop {
+            rest = rest.strip_prefix(b"\xff")?;
+            let (&marker, tail) = rest.split_first()?;
+            if marker == 0xff {
+                continue;
+            }
+            if matches!(marker, 0x00 | 0xd8..=0xda) {
+                return None;
+            }
+            let length = u16::from_be_bytes(tail.get(..2)?.try_into().ok()?) as usize;
+            if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                let side = |at: usize| {
+                    Some(u32::from(u16::from_be_bytes(
+                        tail.get(at..at + 2)?.try_into().ok()?,
+                    )))
+                };
+                break (side(5)?, side(3)?);
+            }
+            rest = tail.get(length.max(2)..)?;
+        }
+    };
+    (w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && w * h <= MAX_PIXELS).then_some((w, h))
 }
 
 fn dimensions(b: &[u8]) -> Option<(u32, u32)> {

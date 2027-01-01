@@ -34,6 +34,10 @@ use crate::document::flow::{
 };
 use crate::document::{OutlineEntry, Theme};
 
+mod picture;
+
+use picture::PictureCell;
+
 const SCALE: f64 = 4.0 / 3.0;
 const MAX_HEIGHT: f64 = 100_000_000.0;
 const TOP_INSET: f64 = 64.0;
@@ -49,6 +53,7 @@ struct Heading {
     title: String,
     level: u8,
     offset: usize,
+    order: Option<usize>,
 }
 
 type Find = crate::find::FlowFind<Retained<NSString>, NSRange>;
@@ -534,13 +539,13 @@ impl FlowView {
 
     pub(crate) fn outline(&self) -> Vec<OutlineEntry> {
         let mut levels = Vec::new();
-        self.text
-            .ivars()
-            .content
-            .borrow()
-            .headings
-            .iter()
-            .enumerate()
+        let content = self.text.ivars().content.borrow();
+        let mut headings = content.headings.iter().enumerate().collect::<Vec<_>>();
+        if headings.iter().any(|(_, heading)| heading.order.is_some()) {
+            headings.sort_unstable_by_key(|(index, heading)| (heading.order, *index));
+        }
+        headings
+            .into_iter()
             .map(|(index, heading)| {
                 while levels.last().is_some_and(|&level| level >= heading.level) {
                     levels.pop();
@@ -894,13 +899,23 @@ impl Layout {
                 }
             }
         }
-        if let Some(level) = p.heading {
+        if let Some(contents) = p.contents {
+            for entry in contents {
+                self.headings.push(Heading {
+                    title: entry.title,
+                    level: entry.level,
+                    offset: start,
+                    order: Some(entry.order),
+                });
+            }
+        } else if let Some(level) = p.heading {
             let title = self.string[text_start..].trim();
             if !title.is_empty() {
                 self.headings.push(Heading {
                     title: title.chars().take(512).collect(),
                     level,
                     offset: start,
+                    order: None,
                 });
             }
         }
@@ -1142,7 +1157,7 @@ impl Layout {
                     }
                     if let Some(image) = image {
                         let key = (
-                            image.data.as_ptr(),
+                            image.data.key(),
                             image.width.to_bits(),
                             image.height.to_bits(),
                         );
@@ -1341,14 +1356,20 @@ fn make_attachment(
     image: &Image,
     width: f64,
 ) -> Option<Retained<NSTextAttachment>> {
-    let ns_image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&image.data))?;
     let scale = (width / image.width.max(1.0))
         .min(1200.0 / image.height.max(1.0))
         .min(SCALE);
-    ns_image.setSize(NSSize::new(image.width * scale, image.height * scale));
-    let cell =
-        NSTextAttachmentCell::initImageCell(NSTextAttachmentCell::alloc(mtm), Some(&ns_image));
+    let size = NSSize::new(image.width * scale, image.height * scale);
     let attachment = NSTextAttachment::new();
-    attachment.setAttachmentCell(Some(objc2::runtime::ProtocolObject::from_ref(&*cell)));
+    if let crate::document::flow::Picture::Memory(data) = &image.data {
+        let native = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(data))?;
+        native.setSize(size);
+        let cell =
+            NSTextAttachmentCell::initImageCell(NSTextAttachmentCell::alloc(mtm), Some(&native));
+        attachment.setAttachmentCell(Some(objc2::runtime::ProtocolObject::from_ref(&*cell)));
+    } else {
+        let cell = PictureCell::new(mtm, image.data.clone(), size);
+        attachment.setAttachmentCell(Some(objc2::runtime::ProtocolObject::from_ref(&*cell)));
+    }
     Some(attachment)
 }

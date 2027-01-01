@@ -2,7 +2,7 @@ use std::{borrow::Cow, iter::from_fn};
 
 use super::super::text;
 
-pub(super) enum Token<'a> {
+pub(in crate::document::flow) enum Token<'a> {
     Text(&'a str),
     Literal(&'a str),
     Start(Tag<'a>),
@@ -11,15 +11,15 @@ pub(super) enum Token<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Attributes<'a>(&'a str);
+pub(in crate::document::flow) struct Attributes<'a>(&'a str);
 
-pub(super) struct Tag<'a> {
+pub(in crate::document::flow) struct Tag<'a> {
     pub name: Cow<'a, str>,
     pub attributes: Attributes<'a>,
     pub slash: bool,
 }
 
-pub(super) struct Tokens<'a> {
+pub(in crate::document::flow) struct Tokens<'a> {
     source: &'a str,
     at: usize,
     xml: bool,
@@ -30,7 +30,7 @@ pub(super) struct Tokens<'a> {
 }
 
 impl<'a> Tokens<'a> {
-    pub(super) fn new(source: &'a str, xml: bool) -> Self {
+    pub(in crate::document::flow) fn new(source: &'a str, xml: bool) -> Self {
         let last = |c| source.rfind(c).unwrap_or(0);
         Self {
             source,
@@ -193,7 +193,7 @@ impl<'a> Iterator for Tokens<'a> {
 }
 
 impl<'a> Attributes<'a> {
-    pub(super) fn get(self, name: &str) -> Option<Cow<'a, str>> {
+    pub(in crate::document::flow) fn get(self, name: &str) -> Option<Cow<'a, str>> {
         self.pairs()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| decode(value))
@@ -236,7 +236,7 @@ impl<'a> Attributes<'a> {
     }
 }
 
-pub(super) fn decode(source: &str) -> Cow<'_, str> {
+pub(in crate::document::flow) fn decode(source: &str) -> Cow<'_, str> {
     let Some(first) = source.find('&') else {
         return Cow::Borrowed(source);
     };

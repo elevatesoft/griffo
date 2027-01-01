@@ -274,7 +274,7 @@ fn name(source: &str) -> Option<&str> {
 }
 
 impl Sheet {
-    pub(super) fn parse(source: &str) -> Self {
+    pub(in crate::document::flow) fn parse(source: &str) -> Self {
         let mut sheet = Self::default();
         let mut clean = String::with_capacity(source.len());
         let mut rest = source;

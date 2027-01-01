@@ -318,7 +318,7 @@ define_class!(
             panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[
                 ns_string!("pdf"), ns_string!("docx"), ns_string!("rtf"), ns_string!("txt"),
                 ns_string!("md"), ns_string!("markdown"), ns_string!("html"), ns_string!("htm"),
-                ns_string!("xhtml"),
+                ns_string!("xhtml"), ns_string!("epub"),
             ])));
             if panel.runModal() == NSModalResponseOK
                 && let Some(path) = panel.URL().and_then(|url| url.path())
@@ -1923,6 +1923,7 @@ fn error_detail(path: &Path, error: &OpenError) -> (String, Sheet) {
         Some(Format::Rtf) => "RTF file",
         Some(Format::Markdown) => "Markdown file",
         Some(Format::Html) => "HTML file",
+        Some(Format::Epub) => "EPUB book",
         Some(Format::Text) => "text file",
         None if pdf => "PDF",
         None => "file",
@@ -1944,6 +1945,7 @@ fn error_detail(path: &Path, error: &OpenError) -> (String, Sheet) {
             },
             Sheet::Folded,
         ),
+        OpenError::Protected => (error.to_string(), Sheet::Folded),
         OpenError::TooLarge => {
             (format!("This {kind} is larger than Griffo can open."), Sheet::Folded)
         }
@@ -2145,6 +2147,7 @@ mod tests {
             ("sample.md", "Markdown file"),
             ("sample.MARKDOWN", "Markdown file"),
             ("sample.htm", "HTML file"),
+            ("sample.epub", "EPUB book"),
             ("sample.txt", "text file"),
             ("sample", "file"),
         ] {

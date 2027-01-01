@@ -20,9 +20,10 @@ use super::{
     rtf, text,
 };
 use style::{Declarations, Display, Element, cascade};
-use token::{Attributes, Tag, Token, Tokens, decode};
+use token::{Attributes, Tag};
 
 pub(super) use style::Sheet;
+pub(super) use token::{Token, Tokens, decode};
 
 const MAX_FRAMES: usize = 256;
 const MAX_TEXTS: usize = 1_000_000;
@@ -110,7 +111,7 @@ pub(super) fn read(
     Ok(blocks)
 }
 
-fn source(data: &[u8]) -> Cow<'_, str> {
+pub(super) fn source(data: &[u8]) -> Cow<'_, str> {
     if std::str::from_utf8(data).is_ok()
         || data.starts_with(b"\xff\xfe")
         || data.starts_with(b"\xfe\xff")
@@ -213,7 +214,7 @@ impl Host for Folder {
                 }
             }
         };
-        let (pixels, bytes) = (self.pixels + pixels, self.bytes + image.data.len());
+        let (pixels, bytes) = (self.pixels + pixels, self.bytes + image.data.held());
         if pixels > image::MAX_DOCUMENT_PIXELS || bytes > MAX_IMAGES {
             return None;
         }
@@ -222,7 +223,7 @@ impl Host for Folder {
     }
 }
 
-fn percent(source: &str) -> Cow<'_, str> {
+pub(super) fn percent(source: &str) -> Cow<'_, str> {
     if !source.contains('%') {
         return Cow::Borrowed(source);
     }
@@ -240,13 +241,13 @@ fn percent(source: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn is_data(source: &str) -> bool {
+pub(super) fn is_data(source: &str) -> bool {
     source
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
 }
 
-fn data_url(source: &str) -> Option<Vec<u8>> {
+pub(super) fn data_url(source: &str) -> Option<Vec<u8>> {
     let (kind, body) = source.split_once(',')?;
     if !kind.trim_end().to_ascii_lowercase().ends_with(";base64")
         || body.len() as u64 > MAX_IMAGE * 2

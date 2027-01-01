@@ -45,6 +45,7 @@
                 <string>net.daringfireball.markdown</string>
                 <string>public.html</string>
                 <string>public.xhtml</string>
+                <string>org.idpf.epub-container</string>
             </array>
         </dict>
     </array>

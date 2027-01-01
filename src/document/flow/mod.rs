@@ -1,4 +1,5 @@
 mod docx;
+mod epub;
 mod html;
 mod image;
 mod markdown;
@@ -22,6 +23,7 @@ pub(crate) enum Format {
     Text,
     Markdown,
     Html,
+    Epub,
 }
 
 impl Format {
@@ -36,6 +38,7 @@ impl Format {
             ("html", Self::Html),
             ("htm", Self::Html),
             ("xhtml", Self::Html),
+            ("epub", Self::Epub),
         ]
         .into_iter()
         .find_map(|(ext, format)| extension.eq_ignore_ascii_case(ext).then_some(format))
@@ -54,6 +57,9 @@ impl FlowDoc {
         format: Format,
         preview: Option<&mut dyn FnMut(FlowDoc)>,
     ) -> Result<Self, OpenError> {
+        if matches!(format, Format::Epub) {
+            return epub::open(path, preview);
+        }
         let mut data = Vec::new();
         File::open(path)
             .map_err(OpenError::Io)?
@@ -94,6 +100,7 @@ impl FlowDoc {
             Format::Text => text::parse(data),
             Format::Markdown => markdown::parse(data),
             Format::Html => html::parse(data, file),
+            Format::Epub => Err(OpenError::Unsupported),
         }
     }
 }
@@ -108,8 +115,15 @@ pub(crate) struct Paragraph {
     pub style: ParagraphStyle,
     pub runs: Vec<Run>,
     pub heading: Option<u8>,
+    pub contents: Option<Vec<Contents>>,
     pub marker: Option<String>,
     pub anchors: Vec<String>,
+}
+
+pub(crate) struct Contents {
+    pub title: String,
+    pub level: u8,
+    pub order: usize,
 }
 
 impl Paragraph {
@@ -226,8 +240,14 @@ impl Link {
 }
 
 #[derive(Clone)]
+pub(crate) enum Picture {
+    Memory(Arc<[u8]>),
+    Archived(epub::Archive, usize),
+}
+
+#[derive(Clone)]
 pub(crate) struct Image {
-    pub data: Arc<[u8]>,
+    pub data: Picture,
     pub width: f64,
     pub height: f64,
     pub alt: Option<String>,
