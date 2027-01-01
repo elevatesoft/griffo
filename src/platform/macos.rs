@@ -39,7 +39,8 @@ use objc2_app_kit::{
     NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSNotification, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
+    NSArray, NSDictionary, NSNotification, NSPoint, NSRect, NSSize, NSString, NSURL,
+    NSUserDefaults, ns_string,
 };
 
 use crate::{
@@ -169,6 +170,7 @@ struct Parts {
 
 #[derive(Default)]
 struct AppState {
+    launch: RefCell<Vec<PathBuf>>,
     documents: RefCell<Vec<Retained<Document>>>,
     opened: Cell<u64>,
     settings: RefCell<Option<(Retained<NSWindow>, Retained<settings::Settings>)>>,
@@ -194,6 +196,11 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn applicationDidFinishLaunching(&self, _: &NSNotification) {
+            let paths = self.ivars().launch.take();
+            if !paths.is_empty() {
+                NSApplication::sharedApplication(self.mtm()).activate();
+                self.open(paths, None);
+            }
             if self.current().is_none() {
                 self.add().ensure_empty();
             }
@@ -444,6 +451,11 @@ pub(crate) fn run() {
     let paths = arguments::files(std::env::args_os().skip(1));
     autoreleasepool(|_| {
         let mtm = MainThreadMarker::new().unwrap();
+        let defaults = NSDictionary::from_slices(
+            &[ns_string!("NSTreatUnknownArgumentsAsOpen")],
+            &[ns_string!("NO") as &AnyObject],
+        );
+        unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&defaults) };
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         let delegate: Retained<App> = unsafe {
@@ -456,10 +468,7 @@ pub(crate) fn run() {
         app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         prefs::apply_appearance(mtm);
         menus(&app, &delegate);
-        if !paths.is_empty() {
-            app.activate();
-            delegate.open(paths, None);
-        }
+        delegate.ivars().launch.replace(paths);
         app.run();
         app.setDelegate(None);
         DELEGATE.with_borrow_mut(|slot| *slot = None);
@@ -695,7 +704,11 @@ impl App {
         let documents = self.documents();
         documents
             .iter()
-            .rfind(|document| document.window().is_some())
+            .rfind(|document| {
+                document
+                    .window()
+                    .is_some_and(|window| window.isVisible() || window.isMiniaturized())
+            })
             .or(documents.last())
             .cloned()
     }
