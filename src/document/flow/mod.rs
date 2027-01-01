@@ -207,6 +207,7 @@ pub(crate) struct RunStyle {
     pub script: i8,
     pub tracking: f64,
     pub monospace: bool,
+    pub muted: bool,
     pub token: Option<Token>,
 }
 
@@ -227,6 +228,7 @@ impl Default for RunStyle {
             script: 0,
             tracking: 0.0,
             monospace: false,
+            muted: false,
             token: None,
         }
     }
@@ -248,6 +250,18 @@ pub(crate) struct Math {
     pub source: String,
     pub formula: crate::math::Formula,
     pub display: bool,
+}
+
+impl Math {
+    pub(crate) fn source_style(base: &RunStyle, display: bool) -> RunStyle {
+        RunStyle {
+            monospace: true,
+            muted: true,
+            token: None,
+            size: if display { 9.75 } else { 10.5 },
+            ..base.clone()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

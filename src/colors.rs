@@ -38,6 +38,10 @@ pub(crate) fn ink(theme: Theme) -> Rgb {
     by_theme((BLACK, hex(0xE6E6E6)), theme)
 }
 
+pub(crate) fn secondary(theme: Theme) -> Rgb {
+    by_theme((hex(0x6B6B6B), hex(0x9A9A9A)), theme)
+}
+
 pub(crate) fn formula(rgb: Option<u32>, background: Rgb, theme: Theme) -> Rgb {
     let start = rgb.map_or_else(|| ink(theme), hex);
     if start.contrast(background) >= 4.5 {

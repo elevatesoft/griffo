@@ -32,7 +32,7 @@ use objc2_foundation::{
     NSStringCompareOptions, ns_string,
 };
 
-use crate::colors::{Prefs, Rgb, code as code_ink, ink as paper_ink, paper};
+use crate::colors::{Prefs, Rgb, code as code_ink, ink as paper_ink, paper, secondary};
 use crate::document::flow::{
     Alignment, Block, FlowDoc, Image, Inline, Link, Math, Paragraph, RunStyle, TAB, Table,
     TableWidth, Token, hanging_columns,
@@ -107,6 +107,7 @@ struct FormulaSpot {
 enum Ink {
     Text(Option<u32>),
     Code(Token),
+    Muted,
 }
 
 #[derive(Default)]
@@ -137,13 +138,13 @@ define_class!(
         fn places_line(
             &self,
             manager: &NSLayoutManager,
-            fragment: NonNull<NSRect>,
             _: NonNull<NSRect>,
+            used: NonNull<NSRect>,
             baseline: NonNull<f64>,
             _: &NSTextContainer,
             glyphs: NSRange,
         ) -> bool {
-            self.center_line(manager, baseline, fragment, glyphs)
+            self.center_line(manager, baseline, unsafe { used.as_ref().size.height }, glyphs)
         }
     }
 
@@ -204,7 +205,7 @@ impl ReaderText {
         &self,
         manager: &NSLayoutManager,
         baseline: NonNull<f64>,
-        fragment: NonNull<NSRect>,
+        used_height: f64,
         glyphs: NSRange,
     ) -> bool {
         let storage = &self.ivars().storage;
@@ -231,8 +232,7 @@ impl ReaderText {
                 0.0
             };
             top += space;
-            let line_size = unsafe { fragment.as_ref().size.height };
-            if math && line_size > style.minimumLineHeight() + space + 1.0 {
+            if math && used_height > style.minimumLineHeight() {
                 return false;
             }
         }
@@ -339,13 +339,26 @@ impl ReaderText {
         if self.ivars().dark.replace(Some(dark)) == Some(dark) {
             return;
         }
+        let state = self.ivars();
+        let handling_scroll = state.revealing.replace(true);
+        let scroll = self.enclosingScrollView().map(|scroll| {
+            let clip = scroll.contentView();
+            let origin = clip.bounds().origin;
+            (scroll, clip, origin)
+        });
         self.setBackgroundColor(&gray(if dark { 0x1a } else { 0xff }));
-        if let Some(scroll) = self.enclosingScrollView() {
+        if let Some((scroll, _, _)) = &scroll {
             scroll.setBackgroundColor(&gray(if dark { 0x1a } else { 0xff }));
         }
-        let state = self.ivars();
         state.content.borrow().paint.apply(&state.storage, dark);
         self.refresh_marks();
+        if let Some((scroll, clip, origin)) = scroll
+            && clip.bounds().origin != origin
+        {
+            clip.scrollToPoint(origin);
+            scroll.reflectScrolledClipView(&clip);
+        }
+        state.revealing.set(handling_scroll);
     }
 
     fn theme(&self) -> Theme {
@@ -521,6 +534,7 @@ impl Paint {
                         token,
                         if dark { Theme::Dark } else { Theme::Light },
                     )),
+                    Ink::Muted => color(secondary(if dark { Theme::Dark } else { Theme::Light })),
                 });
             unsafe {
                 storage.addAttribute_value_range(NSForegroundColorAttributeName, fg, range);
@@ -1199,13 +1213,10 @@ impl Layout {
                         self.formulas.push((range, math, drawing, inset));
                         self.runs.push((range, r.style, r.link, None));
                     } else {
-                        let mut style = r.style;
                         if math.display {
                             p.style.align = Alignment::Left;
                         }
-                        style.monospace = true;
-                        style.token = Some(Token::Comment);
-                        style.size = if math.display { 9.75 } else { 10.5 };
+                        let style = Math::source_style(&r.style, math.display);
                         self.text_run(&math.source, style, r.link, fonts);
                     }
                 }
@@ -1560,7 +1571,11 @@ impl Layout {
                     }
                 }
             });
-            let ink = r.token.map_or(Ink::Text(r.color), Ink::Code);
+            let ink = if r.muted {
+                Ink::Muted
+            } else {
+                r.token.map_or(Ink::Text(r.color), Ink::Code)
+            };
             if let Some((last, fg, bg)) = paint.ranges.last_mut()
                 && *fg == ink
                 && *bg == r.background
