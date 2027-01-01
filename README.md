@@ -95,7 +95,7 @@ To open a document, Control-click it in Finder and choose **Open With > Griffo**
 
 Griffo requires 64-bit Windows 11 on an Intel or AMD processor.
 
-1. Download [`Griffo-1.0.2-windows-x64.zip`](https://github.com/elevatesoft/griffo/releases/download/v1.0.2/Griffo-1.0.2-windows-x64.zip) and unzip it.
+1. Download [`Griffo-1.0.3-windows-x64.zip`](https://github.com/elevatesoft/griffo/releases/download/v1.0.3/Griffo-1.0.3-windows-x64.zip) and unzip it.
 2. Open `Griffo.exe`. There's nothing to install.
 3. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**.
 
