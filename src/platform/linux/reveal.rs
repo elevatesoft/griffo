@@ -193,16 +193,34 @@ fn side([left, top, right, bottom]: [f64; 4], (x, y): (f64, f64), radius: f64, p
     }
 }
 
-/// The window without its round corners and its last two device pixels on each side, as left,
-/// top, right and bottom. The pieces overlap by a device pixel or more.
+/// Device pixels in the smallest step that is whole in layout units too, such as 5 at 1.25x. GTK's
+/// newer renderers blur a scene that is clipped anywhere else. Scales without a short step get 1.
+fn step(scale: f64) -> f64 {
+    (1..=8)
+        .map(f64::from)
+        .find(|step| ((step / scale).round() * scale - step).abs() < 1e-6)
+        .unwrap_or(1.0)
+}
+
+/// Where the pieces meet along one side of the window, in device pixels: the end of its first soft
+/// edge and of its first corner, then the start of its last corner and of its last soft edge.
+fn seams(length: i32, scale: f64) -> [f64; 4] {
+    let step = step(scale);
+    let near = |distance: f64| (distance / step).ceil() * step;
+    let far = |distance: f64| ((f64::from(length) - distance) / step).floor() * step;
+    let corner = (CORNER * scale).ceil();
+    [near(2.0), near(corner), far(corner), far(2.0)]
+}
+
+/// The window without its round corners and at least its last two device pixels on each side, as
+/// left, top, right and bottom.
 fn opaque_pieces(area: ClientArea) -> [[f64; 4]; 3] {
-    let corner = (CORNER * area.scale).ceil();
-    let (width, height) = (f64::from(area.pixel_width), f64::from(area.pixel_height));
-    let (right, bottom) = (width - corner, height - corner);
+    let [left, first, last, right] = seams(area.pixel_width, area.scale);
+    let [top, upper, lower, bottom] = seams(area.pixel_height, area.scale);
     [
-        [corner - 1.0, 2.0, right + 1.0, corner + 1.0],
-        [2.0, corner - 1.0, width - 2.0, bottom + 1.0],
-        [corner - 1.0, bottom - 1.0, right + 1.0, height - 2.0],
+        [first, top, last, upper],
+        [left, upper, right, lower],
+        [first, lower, last, bottom],
     ]
     .map(|piece| piece.map(|edge| edge / area.scale))
 }
@@ -210,27 +228,29 @@ fn opaque_pieces(area: ClientArea) -> [[f64; 4]; 3] {
 /// The round corners. They reach past the window, as cutting a soft edge where it ends would
 /// soften it twice.
 fn corners(area: ClientArea) -> [[f64; 4]; 4] {
-    let corner = (CORNER * area.scale).ceil();
+    let [_, first, last, _] = seams(area.pixel_width, area.scale);
+    let [_, upper, lower, _] = seams(area.pixel_height, area.scale);
     let (width, height) = (f64::from(area.pixel_width), f64::from(area.pixel_height));
     [
-        [-2.0, -2.0, corner, corner],
-        [width - corner, -2.0, width + 2.0, corner],
-        [-2.0, height - corner, corner, height + 2.0],
-        [width - corner, height - corner, width + 2.0, height + 2.0],
+        [-2.0, -2.0, first, upper],
+        [last, -2.0, width + 2.0, upper],
+        [-2.0, lower, first, height + 2.0],
+        [last, lower, width + 2.0, height + 2.0],
     ]
     .map(|piece| piece.map(|edge| edge / area.scale))
 }
 
-/// The window's top, bottom, left and right edges between the corners.
+/// The window's top, bottom, left and right edges between the corners. They reach a device pixel
+/// under the pieces beside them.
 fn edges(area: ClientArea) -> [[f64; 4]; 4] {
-    let corner = (CORNER * area.scale).ceil();
+    let [left, first, last, right] = seams(area.pixel_width, area.scale);
+    let [top, upper, lower, bottom] = seams(area.pixel_height, area.scale);
     let (width, height) = (f64::from(area.pixel_width), f64::from(area.pixel_height));
-    let (right, bottom) = (width - corner, height - corner);
     [
-        [corner - 1.0, -2.0, right + 1.0, 3.0],
-        [corner - 1.0, height - 3.0, right + 1.0, height + 2.0],
-        [-2.0, corner - 1.0, 3.0, bottom + 1.0],
-        [width - 3.0, corner - 1.0, width + 2.0, bottom + 1.0],
+        [first - 1.0, -2.0, last + 1.0, top + 1.0],
+        [first - 1.0, bottom - 1.0, last + 1.0, height + 2.0],
+        [-2.0, upper - 1.0, left + 1.0, lower + 1.0],
+        [right - 1.0, upper - 1.0, width + 2.0, lower + 1.0],
     ]
     .map(|piece| piece.map(|edge| edge / area.scale))
 }
@@ -377,7 +397,14 @@ mod tests {
 
     #[test]
     fn the_pieces_cover_the_window_and_keep_its_edge_apart() {
-        for (scale, radius) in [(1.0, 0.0), (1.25, 205.0), (1.5, 681.0), (2.0, 1300.0)] {
+        for (scale, radius) in [
+            (1.0, 0.0),
+            (1.25, 205.0),
+            (4.0 / 3.0, 400.0),
+            (1.5, 681.0),
+            (1.75, 900.0),
+            (2.0, 1300.0),
+        ] {
             let area = ClientArea::new(681, 927, scale).unwrap();
             let (width, height) = (area.pixel_width as usize, area.pixel_height as usize);
             let (center, pixel) = ((28.0, 23.0), 1.0 / scale);
@@ -386,6 +413,9 @@ mod tests {
             let soft = corners(area).into_iter().chain(edges);
             let opaque = opaque_pieces(area).into_iter().map(|piece| (piece, true));
             let mut drawn = vec![(0, 0); width * height];
+            for edge in opaque_pieces(area).into_iter().flatten() {
+                assert!((edge - edge.round()).abs() < 1e-6, "{scale}x {edge}");
+            }
             for (piece, opaque) in opaque.chain(soft.map(|piece| (piece, false))) {
                 let [left, top, right, bottom] =
                     piece.map(|edge| (edge * scale).round().max(0.0) as usize);
