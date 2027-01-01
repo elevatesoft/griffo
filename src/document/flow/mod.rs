@@ -1,4 +1,5 @@
 mod docx;
+mod html;
 mod image;
 mod markdown;
 mod rtf;
@@ -11,6 +12,8 @@ use super::OpenError;
 const MAX_FILE: usize = 32 * 1024 * 1024;
 const MAX_BLOCKS: usize = 100_000;
 const MAX_DEPTH: usize = 64;
+const PREVIEW_ABOVE: usize = 1000;
+const PREVIEW_BLOCKS: usize = 40;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Format {
@@ -18,6 +21,7 @@ pub(crate) enum Format {
     Rtf,
     Text,
     Markdown,
+    Html,
 }
 
 impl Format {
@@ -29,6 +33,9 @@ impl Format {
             ("txt", Self::Text),
             ("md", Self::Markdown),
             ("markdown", Self::Markdown),
+            ("html", Self::Html),
+            ("htm", Self::Html),
+            ("xhtml", Self::Html),
         ]
         .into_iter()
         .find_map(|(ext, format)| extension.eq_ignore_ascii_case(ext).then_some(format))
@@ -59,10 +66,25 @@ impl FlowDoc {
             }
             return docx::read(&data, preview);
         }
-        Self::parse(format, &data)
+        let mut doc = Self::parse(format, &data, Some(path))?;
+        if matches!(format, Format::Html)
+            && doc.blocks.len() > PREVIEW_ABOVE
+            && let Some(preview) = preview
+        {
+            let rest = doc.blocks.split_off(PREVIEW_BLOCKS);
+            let width = doc.width;
+            preview(std::mem::replace(
+                &mut doc,
+                Self {
+                    blocks: rest,
+                    width,
+                },
+            ));
+        }
+        Ok(doc)
     }
 
-    fn parse(format: Format, data: &[u8]) -> Result<Self, OpenError> {
+    fn parse(format: Format, data: &[u8], file: Option<&Path>) -> Result<Self, OpenError> {
         if data.len() > MAX_FILE {
             return Err(OpenError::TooLarge);
         }
@@ -71,6 +93,7 @@ impl FlowDoc {
             Format::Rtf => rtf::parse(data),
             Format::Text => text::parse(data),
             Format::Markdown => markdown::parse(data),
+            Format::Html => html::parse(data, file),
         }
     }
 }

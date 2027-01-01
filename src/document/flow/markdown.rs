@@ -139,19 +139,16 @@ fn heading(doc: &mut FlowDoc, level: u8, title: &str) -> Result<(), OpenError> {
     };
     p.style.before = if doc.blocks.is_empty() { 0.0 } else { 10.0 };
     p.style.after = 6.0;
-    inline(
-        &mut p,
-        title,
-        &RunStyle {
-            bold: true,
-            size: (26.0 - 2.0 * f64::from(level)).max(13.0),
-            ..RunStyle::default()
-        },
-        None,
-        0,
-        &mut 128,
-    );
+    inline(&mut p, title, &heading_style(level), None, 0, &mut 128);
     append(doc, p)
+}
+
+pub(super) fn heading_style(level: u8) -> RunStyle {
+    RunStyle {
+        bold: true,
+        size: (26.0 - 2.0 * f64::from(level)).max(13.0),
+        ..RunStyle::default()
+    }
 }
 
 fn fence_start(line: &str) -> Option<(u8, usize)> {

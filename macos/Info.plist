@@ -43,6 +43,8 @@
                 <string>public.rtf</string>
                 <string>public.plain-text</string>
                 <string>net.daringfireball.markdown</string>
+                <string>public.html</string>
+                <string>public.xhtml</string>
             </array>
         </dict>
     </array>

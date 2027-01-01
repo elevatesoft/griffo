@@ -150,7 +150,7 @@ impl Relations {
     }
 }
 
-fn relative(part: &str, target: &str) -> Option<String> {
+pub(super) fn relative(part: &str, target: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(target.len());
     let mut tail = target.as_bytes();
     while let Some((&byte, rest)) = tail.split_first() {
