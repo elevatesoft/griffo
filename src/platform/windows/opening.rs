@@ -110,7 +110,7 @@ impl Failure {
             Some(Format::Docx) => "DOCX file",
             Some(Format::Rtf) => "RTF file",
             Some(Format::Markdown) => "Markdown file",
-            Some(Format::Text) => "text file",
+            Some(Format::Text | Format::Code(_)) => "text file",
             None if pdf => "PDF",
             _ => "file",
         };

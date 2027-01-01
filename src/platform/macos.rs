@@ -33,10 +33,10 @@ use objc2_app_kit::{
     NSApplicationTerminateReply, NSBackingStoreType, NSBeep, NSColor, NSControl,
     NSControlTextEditingDelegate, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
     NSEventModifierFlags, NSMenu, NSMenuItem, NSMenuItemValidation, NSModalResponseOK, NSOpenPanel,
-    NSPasteboardTypeFileURL, NSSavePanel, NSScreen, NSScrollView, NSSecureTextField,
-    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowDelegate,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSOpenSavePanelDelegate, NSPasteboardTypeFileURL, NSSavePanel, NSScreen, NSScrollView,
+    NSSecureTextField, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowAnimationBehavior,
+    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSDictionary, NSNotification, NSPoint, NSRect, NSSize, NSString, NSURL,
@@ -64,6 +64,7 @@ use reveal::{Outgoing, REVEAL};
 use sidebar::Sidebar;
 
 const FLOW_APPEND_BLOCKS: usize = 192;
+const CODE_APPEND_BLOCKS: usize = 48;
 const FLOW_APPEND_DELAY: Duration = Duration::from_millis(12);
 
 thread_local! {
@@ -233,6 +234,13 @@ define_class!(
         }
     }
 
+    unsafe impl NSOpenSavePanelDelegate for App {
+        #[unsafe(method(panel:shouldEnableURL:))]
+        fn panel_enables(&self, _: &AnyObject, url: &NSURL) -> bool {
+            opens(url)
+        }
+    }
+
     unsafe impl NSMenuItemValidation for App {
         #[unsafe(method(validateMenuItem:))]
         fn validate(&self, item: &NSMenuItem) -> bool {
@@ -246,7 +254,7 @@ define_class!(
     impl App {
         #[unsafe(method(openDocument:))]
         fn open_document(&self, _: Option<&NSObject>) {
-            self.open(choose_files(self.mtm()), None);
+            self.open(choose_files(self), None);
         }
 
         #[unsafe(method(showSettings:))]
@@ -377,7 +385,7 @@ define_class!(
     impl Document {
         #[unsafe(method(openDocument:))]
         fn open_document(&self, _: Option<&NSObject>) {
-            with_app(|app| { app.open(choose_files(self.mtm()), Some(self)); });
+            with_app(|app| { app.open(choose_files(app), Some(self)); });
         }
 
         #[unsafe(method(revealDocument:))]
@@ -518,21 +526,15 @@ fn each_document(f: impl Fn(&Document)) {
     });
 }
 
-fn choose_files(mtm: MainThreadMarker) -> Vec<PathBuf> {
-    let panel = NSOpenPanel::openPanel(mtm);
+fn choose_files(app: &App) -> Vec<PathBuf> {
+    let panel = NSOpenPanel::openPanel(app.mtm());
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
     panel.setAllowsMultipleSelection(true);
-    #[allow(deprecated)]
-    panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[
-        ns_string!("pdf"),
-        ns_string!("docx"),
-        ns_string!("rtf"),
-        ns_string!("txt"),
-        ns_string!("md"),
-        ns_string!("markdown"),
-    ])));
-    if panel.runModal() != NSModalResponseOK {
+    unsafe { panel.setDelegate(Some(ProtocolObject::from_ref(app))) };
+    let result = panel.runModal();
+    unsafe { panel.setDelegate(None) };
+    if result != NSModalResponseOK {
         return Vec::new();
     }
     panel
@@ -1106,7 +1108,7 @@ impl Document {
                         .path
                         .as_deref()
                         .and_then(Format::for_path)
-                        .is_some_and(|format| matches!(format, Format::Docx));
+                        .is_some_and(|format| matches!(format, Format::Docx | Format::Code(_)));
                     sidebar.set_headings(flow.outline(), current, docx);
                 } else {
                     sidebar.set_heading(current);
@@ -1922,7 +1924,12 @@ impl Document {
             let Some(mut tail) = reader.flow_tail.take() else {
                 return;
             };
-            let blocks = tail.by_ref().take(FLOW_APPEND_BLOCKS).collect();
+            let count = if reader.flow.as_ref().is_some_and(FlowView::is_code) {
+                CODE_APPEND_BLOCKS
+            } else {
+                FLOW_APPEND_BLOCKS
+            };
+            let blocks = tail.by_ref().take(count).collect();
             let more = tail.len() > 0;
             reader.flow_tail = more.then_some(tail);
             reader.flow_tail_scheduled = more;
@@ -1931,7 +1938,7 @@ impl Document {
         if let Some(flow) = flow {
             flow.append(FlowDoc {
                 blocks,
-                width: None,
+                ..FlowDoc::default()
             });
             self.enable_flow_sidebar(&flow);
             self.follow();
@@ -2276,7 +2283,7 @@ fn error_detail(path: &Path, error: &OpenError) -> (String, Sheet) {
         Some(Format::Docx) => "DOCX file",
         Some(Format::Rtf) => "RTF file",
         Some(Format::Markdown) => "Markdown file",
-        Some(Format::Text) => "text file",
+        Some(Format::Text | Format::Code(_)) => "text file",
         None if pdf => "PDF",
         None => "file",
     };
@@ -2305,6 +2312,20 @@ fn error_detail(path: &Path, error: &OpenError) -> (String, Sheet) {
         }
         error => (error.to_string(), Sheet::Blank),
     }
+}
+
+fn opens(url: &NSURL) -> bool {
+    let Some(path) = url.path() else {
+        return false;
+    };
+    if url.hasDirectoryPath() && !NSWorkspace::sharedWorkspace().isFilePackageAtPath(&path) {
+        return true;
+    }
+    let path = PathBuf::from(path.to_string());
+    Format::for_path(&path).is_some()
+        || path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -2553,6 +2574,8 @@ mod tests {
             ("sample.md", "Markdown file"),
             ("sample.MARKDOWN", "Markdown file"),
             ("sample.txt", "text file"),
+            ("sample.rs", "text file"),
+            ("Makefile", "text file"),
             ("sample", "file"),
         ] {
             let path = std::path::Path::new(name);

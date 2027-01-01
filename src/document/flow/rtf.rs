@@ -406,6 +406,7 @@ pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
     Ok(FlowDoc {
         blocks: reader.blocks,
         width: reader.meta.width,
+        ..FlowDoc::default()
     })
 }
 
@@ -842,7 +843,7 @@ impl Reader {
         }
         let original_end = self.paragraph.runs.last().map(|r| match &r.content {
             Inline::Text(text) => text.len(),
-            Inline::Image(_) => 0,
+            Inline::Image(_) | Inline::Math(_) => 0,
         });
         let original_runs = self.paragraph.runs.len();
         self.walk(content, &mut child)?;
