@@ -200,7 +200,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        super::{replace_existing, tests::Folder},
+        super::{copy_unedited, replace_existing, tests::Folder},
         *,
     };
     use crate::document::FixedPdf;
@@ -338,5 +338,23 @@ mod tests {
         assert_eq!(FixedPdf::open(&target, None).unwrap().pages().len(), 1);
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(folder.names(), ["made up.pdf", "target.pdf"]);
+    }
+
+    #[test]
+    fn save_as_on_an_unedited_file_copies_its_bytes_and_never_replaces() {
+        let folder = Folder::new("unedited");
+        let (path, bytes) = folder.pdf();
+        fs::set_permissions(&path, Permissions::from_mode(0o440)).unwrap();
+        let copy = folder.0.join("copy.pdf");
+        copy_unedited(&path, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        assert_eq!(fs::metadata(&copy).unwrap().mode() & 0o777, 0o640);
+        fs::write(&copy, "another file").unwrap();
+        assert!(matches!(
+            copy_unedited(&path, &copy),
+            Err(SaveError::Exists)
+        ));
+        assert_eq!(fs::read(&copy).unwrap(), b"another file");
+        assert_eq!(folder.names(), ["copy.pdf", "made up.pdf"]);
     }
 }

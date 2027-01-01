@@ -18,9 +18,10 @@ pub(super) enum Icon {
     Chevron,
     Less,
     More,
+    Trash,
 }
 
-const ICONS: [Icon; 12] = [
+const ICONS: [Icon; 13] = [
     Icon::Sidebar,
     Icon::Moon,
     Icon::Sun,
@@ -33,6 +34,7 @@ const ICONS: [Icon; 12] = [
     Icon::Chevron,
     Icon::Less,
     Icon::More,
+    Icon::Trash,
 ];
 
 pub(super) unsafe fn new(icon: Icon, width: i32, height: i32) -> *mut gtk::GtkWidget {
@@ -196,6 +198,15 @@ unsafe fn paint(cr: *mut cairo::cairo_t, icon: Icon, fine: bool) {
                 if matches!(icon, Icon::More) {
                     line(cr, &[(0.0, -4.5), (0.0, 4.5)]);
                 }
+                cairo::cairo_stroke(cr);
+            }
+            Icon::Trash => {
+                round(1.1);
+                line(cr, &[(-4.4, -2.9), (4.4, -2.9)]);
+                line(cr, &[(-1.5, -2.9), (-1.5, -4.3), (1.5, -4.3), (1.5, -2.9)]);
+                line(cr, &[(-3.4, -2.9), (-2.9, 4.3), (2.9, 4.3), (3.4, -2.9)]);
+                line(cr, &[(-1.1, -0.8), (-1.1, 2.3)]);
+                line(cr, &[(1.1, -0.8), (1.1, 2.3)]);
                 cairo::cairo_stroke(cr);
             }
             Icon::Chevron => {

@@ -169,6 +169,15 @@ pub(super) fn check_destination(destination: &Path) -> Result<(), SaveError> {
 
 pub(super) fn publish_copy(destination: &Path, bytes: &[u8], mode: u32) -> Result<(), SaveError> {
     let (temporary, staged) = stage(destination, bytes)?;
+    publish(&temporary, &staged, destination, mode)
+}
+
+fn publish(
+    temporary: &TempFile,
+    staged: &File,
+    destination: &Path,
+    mode: u32,
+) -> Result<(), SaveError> {
     staged
         .set_permissions(fs::Permissions::from_mode(mode))
         .map_err(SaveError::Io)?;
@@ -180,6 +189,16 @@ pub(super) fn publish_copy(destination: &Path, bytes: &[u8], mode: u32) -> Resul
     #[cfg(target_os = "linux")]
     sync_folder(destination);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn copy_unedited(source: &Path, destination: &Path) -> Result<(), SaveError> {
+    check_destination(destination)?;
+    let mut source = File::open(source).map_err(SaveError::Io)?;
+    let mode = source.metadata().map_err(SaveError::Io)?.mode() & 0o777;
+    let (temporary, mut staged) = stage(destination, &[])?;
+    io::copy(&mut source, &mut staged).map_err(SaveError::Io)?;
+    publish(&temporary, &staged, destination, mode | 0o200)
 }
 
 #[cfg(target_os = "linux")]

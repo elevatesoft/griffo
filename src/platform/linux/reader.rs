@@ -1,3 +1,4 @@
+pub(super) mod editing;
 mod errors;
 mod findbar;
 mod flow;
@@ -18,8 +19,11 @@ use gio_sys as gio;
 use gtk4_sys as gtk;
 
 use crate::{
-    document::Theme,
-    reader::worker::{self, Background, Opened, Queue, Request, Response},
+    document::{SaveError, Theme},
+    reader::{
+        save::Saves,
+        worker::{self, Background, Opened, Queue, Request, Response},
+    },
 };
 
 use super::{Shell, connect, css};
@@ -37,6 +41,8 @@ pub(super) struct Reader {
     error: errors::ErrorView,
     monitor: Cell<*mut gio::GFileMonitor>,
     drag: Cell<(f64, f64)>,
+    pointer: Cell<(f64, f64)>,
+    pinch: Cell<f64>,
     scroll_end: Cell<u32>,
     pending_theme: Cell<Option<Theme>>,
     state: RefCell<State>,
@@ -52,6 +58,11 @@ struct State {
     pdf: Option<pdf::Pdf>,
     token: u64,
     query: u64,
+    path: Option<PathBuf>,
+    saves: Saves<editing::Leave>,
+    editable: Option<Result<(), SaveError>>,
+    /// The saved file is opening in place of the one on screen.
+    reloading: bool,
 }
 
 impl Reader {
@@ -125,6 +136,8 @@ impl Reader {
                 error,
                 monitor: Cell::new(ptr::null_mut()),
                 drag: Cell::default(),
+                pointer: Cell::default(),
+                pinch: Cell::new(1.),
                 scroll_end: Cell::new(0),
                 pending_theme: Cell::new(None),
                 state: RefCell::default(),
@@ -152,9 +165,17 @@ impl Reader {
             connect!(self.canvas, c"resize", resized, shell);
             connect!(self.scroll, c"value-changed", scrolled, shell);
             let wheel =
-                gtk::gtk_event_controller_scroll_new(gtk::GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+                gtk::gtk_event_controller_scroll_new(gtk::GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
             connect!(wheel, c"scroll", wheel_scrolled, shell);
             gtk::gtk_widget_add_controller(self.canvas, wheel);
+            let motion = gtk::gtk_event_controller_motion_new();
+            connect!(motion, c"enter", pointer_moved, shell);
+            connect!(motion, c"motion", pointer_moved, shell);
+            gtk::gtk_widget_add_controller(self.canvas, motion);
+            let pinch = gtk::gtk_gesture_zoom_new();
+            connect!(pinch, c"begin", pinch_started, shell);
+            connect!(pinch, c"scale-changed", pinched, shell);
+            gtk::gtk_widget_add_controller(self.canvas, pinch.cast());
             let key = gtk::gtk_event_controller_key_new();
             connect!(key, c"key-pressed", page_key, shell);
             gtk::gtk_widget_add_controller(self.canvas, key);
@@ -174,6 +195,7 @@ impl Reader {
 
     pub fn disconnect(&self) {
         self.flow.stop();
+        self.sidebar.stop();
         self.stop_monitor();
         let source = self.source.replace(0);
         if source != 0 {
@@ -245,23 +267,21 @@ impl Reader {
                 return;
             }
             if let Some(request) = state.queue.take_open() {
-                state.pdf = None;
                 state.token = state.token.wrapping_add(1);
                 state.queue.working = true;
-                drop(state);
-                self.finish_theme(shell);
-                self.stop_monitor();
-                self.error.hide();
-                if let Request::Open(path, _) = &request {
-                    self.show_path(shell, path);
+                if !state.reloading {
+                    drop(state);
+                    self.clear(shell);
+                    if let Request::Open(path, _) = &request {
+                        self.show_path(shell, path);
+                    }
                 }
-                self.sidebar.close(shell);
-                self.sidebar.reset(0);
-                self.set_position(None);
-                self.findbar.hide(shell);
-                self.flow.clear();
-                document_find(shell, false);
-                self.show_empty(c"Opening…");
+                let _ = self.tx.send(request);
+                return;
+            }
+            let token = state.token;
+            if let Some(request) = state.saves.begin(token) {
+                state.queue.working = true;
                 let _ = self.tx.send(request);
                 return;
             }
@@ -295,6 +315,30 @@ impl Reader {
                 queue.working = true;
                 let _ = self.tx.send(request);
             }
+        }
+    }
+
+    unsafe fn clear(&self, shell: &Shell) {
+        unsafe {
+            {
+                let mut state = self.state.borrow_mut();
+                state.pdf = None;
+                state.path = None;
+                state.saves = Saves::default();
+                state.editable = None;
+            }
+            self.finish_theme(shell);
+            self.stop_monitor();
+            self.error.hide();
+            self.sidebar.close(shell);
+            self.sidebar.reset(0);
+            self.sidebar.show_footer(shell, 0);
+            self.set_position(None);
+            self.findbar.hide(shell);
+            self.flow.clear();
+            document_find(shell, false);
+            self.show_empty(c"Opening…");
+            self.sync_edits(shell);
         }
     }
 
@@ -406,6 +450,57 @@ impl Reader {
         }
     }
 
+    /// Looks for the same words again after the pages changed.
+    unsafe fn find_again(&self, shell: &Shell) {
+        unsafe {
+            if gtk::gtk_widget_get_visible(self.findbar.entry) != 0 {
+                let text = gtk::gtk_editable_get_text(self.findbar.entry.cast());
+                let text = std::ffi::CStr::from_ptr(text).to_string_lossy();
+                self.find_changed(shell, &text);
+            }
+        }
+    }
+
+    /// Zooms about a point on the canvas, or about its middle.
+    pub unsafe fn zoom(&self, shell: &Shell, factor: Option<f64>, at: Option<(f64, f64)>) {
+        unsafe {
+            let (width, page) = (
+                f64::from(gtk::gtk_widget_get_width(self.canvas)),
+                f64::from(gtk::gtk_widget_get_height(self.canvas)),
+            );
+            if width <= 0. || page <= 0. {
+                return;
+            }
+            let at = at.unwrap_or((width / 2., page / 2.));
+            let top = gtk::gtk_adjustment_get_value(self.scroll);
+            let moved = self.state.borrow_mut().pdf.as_mut().and_then(|pdf| {
+                let top = pdf.change_zoom(factor, at, top)?;
+                Some((top, pdf.layout.height))
+            });
+            if let Some((top, total)) = moved {
+                self.move_to(top, total, page);
+                self.sync_edits(shell);
+                self.refresh(shell);
+            }
+        }
+    }
+
+    unsafe fn move_to(&self, top: f64, total: f64, page: f64) {
+        unsafe {
+            gtk::gtk_adjustment_configure(
+                self.scroll,
+                top,
+                0.,
+                total.max(page),
+                40.,
+                (page * 0.9).max(1.),
+                page,
+            );
+            gtk::gtk_widget_set_visible(self.bar, i32::from(total > page));
+            gtk::gtk_widget_queue_draw(self.canvas);
+        }
+    }
+
     pub unsafe fn step_find(&self, forward: bool) {
         unsafe {
             if gtk::gtk_widget_get_visible(self.flow.scroll) != 0 {
@@ -451,13 +546,20 @@ impl Reader {
         }
     }
 
-    pub unsafe fn jump(&self, _: &Shell, slot: usize) {
+    pub unsafe fn jump(&self, slot: usize) {
         unsafe {
             if gtk::gtk_widget_get_visible(self.flow.scroll) != 0 {
                 self.flow.jump(slot);
                 self.focus();
                 return;
             }
+            self.go_to(slot);
+            gtk::gtk_widget_grab_focus(self.canvas);
+        }
+    }
+
+    unsafe fn go_to(&self, slot: usize) {
+        unsafe {
             let top = self
                 .state
                 .borrow()
@@ -466,13 +568,13 @@ impl Reader {
                 .and_then(|pdf| (slot < pdf.layout.len()).then(|| pdf.layout.frame(slot).y));
             if let Some(top) = top {
                 gtk::gtk_adjustment_set_value(self.scroll, top);
-                gtk::gtk_widget_grab_focus(self.canvas);
             }
         }
     }
 
     unsafe fn show_path(&self, shell: &Shell, path: &Path) {
         use std::os::unix::ffi::OsStrExt;
+        self.state.borrow_mut().path = Some(path.to_owned());
         unsafe {
             let basename = path
                 .file_name()
@@ -517,13 +619,32 @@ impl Reader {
             match response {
                 Response::Opened(path, result) => {
                     state.queue.opened();
+                    let reloading = std::mem::take(&mut state.reloading);
                     if pending {
                         return;
+                    }
+                    if reloading {
+                        let same = matches!((&result, &state.pdf), (Ok(Opened::Pdf(pages)), Some(pdf))
+                            if pages.len() == pdf.pages.len());
+                        drop(state);
+                        if same && let Ok(Opened::Pdf(pages)) = result {
+                            self.reopened(shell, &path, pages);
+                            return;
+                        }
+                        let leave = self.state.borrow_mut().saves.after_save.take();
+                        self.clear(shell);
+                        self.show_path(shell, &path);
+                        if let Some(leave) = leave {
+                            self.leave(shell, leave);
+                            return;
+                        }
+                        state = self.state.borrow_mut();
                     }
                     match result {
                         Ok(Opened::Pdf(pages)) => {
                             let count = pages.len();
                             state.pdf = Some(pdf::Pdf::new(pages, margin_mode(shell)));
+                            state.queue.check_wanted = true;
                             state.queue.outline_wanted = true;
                             drop(state);
                             self.sidebar.reset(count);
@@ -534,6 +655,7 @@ impl Reader {
                             gtk::gtk_widget_grab_focus(self.canvas);
                             shell.resize(680, 880);
                             gtk::gtk_adjustment_set_value(self.scroll, 0.);
+                            self.sync_edits(shell);
                             self.layout(
                                 shell,
                                 gtk::gtk_widget_get_width(self.canvas),
@@ -553,6 +675,11 @@ impl Reader {
                     }
                 }
                 Response::Rendered(key, result) if !pending => {
+                    let unreadable = result.is_err()
+                        && state
+                            .pdf
+                            .as_mut()
+                            .is_some_and(|pdf| pdf.unreadable.insert(key.page));
                     if state.queue.thumbnail {
                         self.sidebar.receive(key, result.ok());
                     } else if let Some(pdf) = &mut state.pdf {
@@ -578,6 +705,20 @@ impl Reader {
                             gtk::gtk_widget_queue_draw(self.canvas);
                         }
                     }
+                    if unreadable {
+                        self.sync_edits(shell);
+                    }
+                }
+                Response::Editability(token, result) if token == state.token => {
+                    state.editable = Some(result);
+                    drop(state);
+                    self.sync_edits(shell);
+                }
+                Response::SavedCopy(token, result) | Response::SavedInPlace(token, result)
+                    if token == state.token =>
+                {
+                    drop(state);
+                    self.saved(shell, result);
                 }
                 Response::Outline(token, outline) if !pending && token == state.token => {
                     drop(state);
@@ -615,6 +756,37 @@ impl Reader {
         }
     }
 
+    /// Puts the saved file in place of the one on screen, at the same place and zoom.
+    unsafe fn reopened(&self, shell: &Shell, path: &Path, pages: Vec<crate::document::Page>) {
+        unsafe {
+            let (top, page) = (
+                gtk::gtk_adjustment_get_value(self.scroll),
+                gtk::gtk_adjustment_get_page_size(self.scroll),
+            );
+            let count = pages.len();
+            let (top, total, leave) = {
+                let mut state = self.state.borrow_mut();
+                let mut pdf = pdf::Pdf::new(pages, margin_mode(shell));
+                let top = state.pdf.take().map_or(0., |before| pdf.adopt(before, top));
+                let total = pdf.layout.height;
+                state.pdf = Some(pdf);
+                state.editable = None;
+                state.queue.check_wanted = true;
+                state.queue.outline_wanted = true;
+                (top, total, state.saves.after_save.take())
+            };
+            self.show_path(shell, path);
+            self.sidebar.reopen(count);
+            self.move_to(top, total, page);
+            self.sync_edits(shell);
+            self.refresh(shell);
+            self.find_again(shell);
+            if let Some(leave) = leave {
+                self.leave(shell, leave);
+            }
+        }
+    }
+
     unsafe fn show_flow(&self, shell: &Shell, doc: crate::document::flow::FlowDoc) {
         unsafe {
             let visible = gtk::gtk_widget_get_visible(self.flow.scroll) != 0;
@@ -643,17 +815,7 @@ impl Reader {
                 (top, total) = pdf.resize(f64::from(width), top);
             }
             drop(state);
-            gtk::gtk_adjustment_configure(
-                self.scroll,
-                top,
-                0.,
-                total.max(page),
-                40.,
-                (page * 0.9).max(1.),
-                page,
-            );
-            gtk::gtk_widget_set_visible(self.bar, i32::from(total > page));
-            gtk::gtk_widget_queue_draw(self.canvas);
+            self.move_to(top, total, page);
             self.update_position();
             self.pump(shell);
         }
@@ -731,7 +893,10 @@ pub(super) unsafe fn open_file(shell: &Shell, file: *mut gio::GFile) {
         }
         let local = PathBuf::from(OsStr::from_bytes(CStr::from_ptr(path).to_bytes()));
         glib_sys::g_free(path.cast());
-        shell.reader.open(shell, local, None);
+        let reader = &shell.reader;
+        if reader.may_leave(shell, editing::Leave::Open(local.clone())) {
+            reader.open(shell, local, None);
+        }
     }
 }
 
@@ -845,21 +1010,66 @@ unsafe extern "C" fn scroll_finished(data: *mut c_void) -> i32 {
 
 unsafe extern "C" fn wheel_scrolled(
     controller: *mut gtk::GtkEventControllerScroll,
-    _: f64,
+    dx: f64,
     dy: f64,
     data: *mut c_void,
 ) -> i32 {
     unsafe {
         let shell = &*data.cast::<Shell>();
-        let scroll = shell.reader.scroll;
-        let unit = gtk::gtk_event_controller_scroll_get_unit(controller);
-        let delta = if unit == gdk4_sys::GDK_SCROLL_UNIT_WHEEL {
-            dy * 40.
+        let reader = &shell.reader;
+        let wheel = gtk::gtk_event_controller_scroll_get_unit(controller)
+            == gdk4_sys::GDK_SCROLL_UNIT_WHEEL;
+        let step = if wheel { 40. } else { 1. };
+        let keys = gtk::gtk_event_controller_get_current_event_state(controller.cast());
+        if keys & gdk4_sys::GDK_CONTROL_MASK != 0 {
+            let factor = 1.25_f64.powf(-dy * step / 40.);
+            reader.zoom(shell, Some(factor), Some(reader.pointer.get()));
+            return 1;
+        }
+        let (dx, dy) = if keys & gdk4_sys::GDK_SHIFT_MASK != 0 {
+            (dx + dy, 0.)
         } else {
-            dy
+            (dx, dy)
         };
-        gtk::gtk_adjustment_set_value(scroll, gtk::gtk_adjustment_get_value(scroll) + delta);
+        if dx != 0.
+            && let Some(pdf) = &mut reader.state.borrow_mut().pdf
+        {
+            pdf.pan_by(dx * step);
+            gtk::gtk_widget_queue_draw(reader.canvas);
+        }
+        let top = gtk::gtk_adjustment_get_value(reader.scroll);
+        gtk::gtk_adjustment_set_value(reader.scroll, top + dy * step);
         1
+    }
+}
+
+unsafe extern "C" fn pointer_moved(
+    _: *mut gtk::GtkEventControllerMotion,
+    x: f64,
+    y: f64,
+    data: *mut c_void,
+) {
+    unsafe { (*data.cast::<Shell>()).reader.pointer.set((x, y)) }
+}
+
+unsafe extern "C" fn pinch_started(
+    _: *mut gtk::GtkGesture,
+    _: *mut gdk4_sys::GdkEventSequence,
+    data: *mut c_void,
+) {
+    unsafe { (*data.cast::<Shell>()).reader.pinch.set(1.) }
+}
+
+unsafe extern "C" fn pinched(pinch: *mut gtk::GtkGestureZoom, scale: f64, data: *mut c_void) {
+    unsafe {
+        let shell = &*data.cast::<Shell>();
+        let reader = &shell.reader;
+        if scale > 0. {
+            let factor = scale / reader.pinch.replace(scale);
+            let (mut x, mut y) = reader.pointer.get();
+            gtk::gtk_gesture_get_bounding_box_center(pinch.cast(), &mut x, &mut y);
+            reader.zoom(shell, Some(factor), Some((x, y)));
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+mod ask;
 mod chrome;
 mod client;
 mod dialogs;
@@ -76,6 +77,14 @@ struct Shell {
     theme_icon: *mut gtk::GtkWidget,
     menu: *mut gtk::GtkWidget,
     title: *mut gtk::GtkLabel,
+    /// "— Edited" after the title, and the dot that shows it at rest.
+    note: *mut gtk::GtkWidget,
+    dot: *mut gtk::GtkWidget,
+    zoom_row: *mut gtk::GtkWidget,
+    zoom_value: *mut gtk::GtkLabel,
+    asking: Cell<*mut gtk::GtkWindow>,
+    /// Asks the session not to end while changes are unsaved.
+    inhibit: Cell<u32>,
     message: *mut gtk::GtkLabel,
     reader: reader::Reader,
     picked: Cell<*mut gio::GFile>,
@@ -182,14 +191,7 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         if gdk::gdk_display_is_composited(gtk::gtk_widget_get_display(window)) == 0 {
             css(window, c"flat");
         }
-        css(
-            window,
-            match desktop {
-                Desktop::Gnome => c"gnome",
-                Desktop::Plasma => c"plasma",
-                Desktop::Server => c"server",
-            },
-        );
+        css(window, desktop.class());
         let provider = gtk::gtk_css_provider_new();
         gtk::gtk_css_provider_load_from_data(
             provider,
@@ -242,7 +244,13 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         let title_box = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 6);
         let title = gtk::gtk_label_new(c"Griffo".as_ptr());
         gtk::gtk_label_set_ellipsize(title.cast(), pango_sys::PANGO_ELLIPSIZE_MIDDLE);
-        gtk::gtk_box_append(title_box.cast(), title);
+        let named = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
+        let note = gtk::gtk_label_new(ptr::null());
+        css(note, c"note");
+        gtk::gtk_widget_set_visible(note, 0);
+        gtk::gtk_box_append(named.cast(), title);
+        gtk::gtk_box_append(named.cast(), note);
+        gtk::gtk_box_append(title_box.cast(), named);
         gtk::gtk_box_append(title_box.cast(), icons::new(Icon::Chevron, 8, 20));
         gtk::gtk_menu_button_set_child(menu.cast(), title_box);
         gtk::gtk_menu_button_set_has_frame(menu.cast(), 0);
@@ -269,11 +277,17 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         gtk::gtk_label_set_xalign(message.cast(), 0.0);
         gtk::gtk_label_set_wrap(message.cast(), 1);
         gtk::gtk_box_append(body.cast(), message);
+        let dot = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
+        css(dot, c"unsaved");
+        gtk::gtk_widget_set_can_target(dot, 0);
+        gtk::gtk_widget_set_visible(dot, 0);
+        let (zoom_row, zoom_value) = zoom_row();
         let reader = reader::Reader::new(scene, body, message.cast(), offer);
         for child in [
             reader.sidebar.divider,
             reader.sidebar.button,
             theme,
+            dot,
             menu,
             reader.findbar.entry,
             reader.position,
@@ -302,6 +316,12 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             theme_icon,
             menu,
             title: title.cast(),
+            note,
+            dot,
+            zoom_row,
+            zoom_value: zoom_value.cast(),
+            asking: Cell::new(ptr::null_mut()),
+            inhibit: Cell::new(0),
             message: message.cast(),
             reader,
             picked: Cell::new(ptr::null_mut()),
@@ -334,14 +354,17 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
             (c"maximize", None),
             (c"theme", None),
             (c"sidebar", Some(c"<Control>1")),
-            (c"save", None),
-            (c"save-as", None),
-            (c"print", None),
+            (c"save", Some(c"<Control>s")),
+            (c"save-as", Some(c"<Control><Shift>s")),
+            (c"undo", Some(c"<Control>z")),
+            (c"delete-pages", None),
             (c"find", Some(c"<Control>f")),
             (c"find-next", Some(c"<Control>g")),
             (c"find-previous", Some(c"<Control><Shift>g")),
             (c"find-close", None),
-            (c"zoom", None),
+            (c"zoom-in", None),
+            (c"zoom-out", None),
+            (c"zoom-reset", None),
         ];
         for (name, accelerator) in actions {
             let action = gio::g_simple_action_new(name.as_ptr(), ptr::null());
@@ -352,12 +375,15 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
                     b"show-folder"
                         | b"save"
                         | b"save-as"
-                        | b"print"
+                        | b"undo"
+                        | b"delete-pages"
                         | b"find"
                         | b"find-next"
                         | b"find-previous"
                         | b"find-close"
-                        | b"zoom"
+                        | b"zoom-in"
+                        | b"zoom-out"
+                        | b"zoom-reset"
                 )),
             );
             connect!(action, c"activate", action_activated, shell);
@@ -373,24 +399,50 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
                 );
             }
         }
+        for (name, keys) in [
+            (
+                c"win.zoom-in",
+                [c"<Control>plus", c"<Control>equal", c"<Control>KP_Add"],
+            ),
+            (
+                c"win.zoom-out",
+                [
+                    c"<Control>minus",
+                    c"<Control>underscore",
+                    c"<Control>KP_Subtract",
+                ],
+            ),
+            (
+                c"win.zoom-reset",
+                [c"<Control>0", c"<Control>KP_0", c"<Control>KP_Insert"],
+            ),
+        ] {
+            let keys = keys.map(CStr::as_ptr);
+            gtk::gtk_application_set_accels_for_action(
+                app,
+                name.as_ptr(),
+                [keys[0], keys[1], keys[2], ptr::null()].as_ptr(),
+            );
+        }
         let commands = gio::g_menu_new();
         for items in [
             &[
                 (c"Open…", c"win.open", c"<Control>o"),
                 (c"Save", c"win.save", c"<Control>s"),
                 (c"Save As…", c"win.save-as", c"<Control><Shift>s"),
-                (c"Print…", c"win.print", c"<Control>p"),
                 (c"Show in Folder", c"win.show-folder", c""),
             ][..],
-            &[
-                (c"Find…", c"win.find", c"<Control>f"),
-                (c"Zoom", c"win.zoom", c""),
-            ][..],
+            &[(c"Find…", c"win.find", c"<Control>f"), (c"Zoom", c"", c"")][..],
             &[(c"Preferences", c"win.preferences", c"<Control>comma")][..],
         ] {
             let section = gio::g_menu_new();
             for (label, action, key) in items {
-                let item = gio::g_menu_item_new(label.as_ptr(), action.as_ptr());
+                let action = if action.is_empty() {
+                    ptr::null()
+                } else {
+                    action.as_ptr()
+                };
+                let item = gio::g_menu_item_new(label.as_ptr(), action);
                 if !key.is_empty() {
                     let key = glib_sys::g_variant_new_string(key.as_ptr());
                     gio::g_menu_item_set_attribute_value(item, c"accel".as_ptr(), key);
@@ -409,13 +461,14 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         gtk::gtk_popover_set_has_arrow(popup.cast(), 0);
         gtk::gtk_popover_set_offset(popup.cast(), 0, (desktop.strip() - 28) / 2);
         order_shortcuts(popup);
-        gtk::gtk_popover_menu_add_child(popup.cast(), zoom_row(), c"zoom".as_ptr());
+        gtk::gtk_popover_menu_add_child(popup.cast(), zoom_row, c"zoom".as_ptr());
         gtk::gtk_menu_button_set_popover(menu.cast(), popup.cast());
         connect!(popup, c"closed", popup_closed, shell);
         reveal::connect(stage, shell);
         connect!(strip, c"get-child-position", strip_position, shell);
         connect!(window, c"notify::focus-widget", focus_changed, shell);
         connect!(window, c"unrealize", unrealized, shell);
+        connect!(window, c"close-request", close_requested, shell);
         gobject_sys::g_object_unref(commands.cast());
         let motion = gtk::gtk_event_controller_motion_new();
         gtk::gtk_event_controller_set_propagation_phase(motion, gtk::GTK_PHASE_CAPTURE);
@@ -510,7 +563,7 @@ unsafe fn order_shortcuts(widget: *mut gtk::GtkWidget) {
     }
 }
 
-unsafe fn zoom_row() -> *mut gtk::GtkWidget {
+unsafe fn zoom_row() -> (*mut gtk::GtkWidget, *mut gtk::GtkWidget) {
     unsafe {
         let row = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
         css(row, c"zoom-row");
@@ -519,16 +572,64 @@ unsafe fn zoom_row() -> *mut gtk::GtkWidget {
         gtk::gtk_widget_set_hexpand(name, 1);
         gtk::gtk_label_set_xalign(name.cast(), 0.0);
         gtk::gtk_box_append(row.cast(), name);
-        gtk::gtk_box_append(row.cast(), icons::new(Icon::Less, 9, 20));
         let value = gtk::gtk_label_new(c"100%".as_ptr());
-        gtk::gtk_widget_set_size_request(value, 82, -1);
-        gtk::gtk_box_append(row.cast(), value);
-        gtk::gtk_box_append(row.cast(), icons::new(Icon::More, 9, 20));
-        row
+        for (child, width, name, action) in [
+            (
+                icons::new(Icon::Less, 9, 20),
+                31,
+                c"Zoom out",
+                c"win.zoom-out",
+            ),
+            (value, 60, c"Reset zoom", c"win.zoom-reset"),
+            (
+                icons::new(Icon::More, 9, 20),
+                31,
+                c"Zoom in",
+                c"win.zoom-in",
+            ),
+        ] {
+            let button = gtk::gtk_button_new();
+            gtk::gtk_button_set_child(button.cast(), child);
+            gtk::gtk_widget_set_size_request(button, width, -1);
+            gtk::gtk_widget_set_focus_on_click(button, 0);
+            gtk::gtk_actionable_set_action_name(button.cast(), action.as_ptr());
+            label(button, name);
+            gtk::gtk_box_append(row.cast(), button);
+        }
+        (row, value)
     }
 }
 
 impl Shell {
+    unsafe fn show_zoom(&self, available: bool, percent: &CStr) {
+        unsafe {
+            gtk::gtk_widget_set_sensitive(self.zoom_row, i32::from(available));
+            gtk::gtk_label_set_text(self.zoom_value, percent.as_ptr());
+        }
+    }
+
+    unsafe fn show_edited(&self, note: &CStr, edited: bool) {
+        unsafe {
+            gtk::gtk_label_set_text(self.note.cast(), note.as_ptr());
+            gtk::gtk_widget_set_visible(self.note, i32::from(!note.is_empty()));
+            gtk::gtk_widget_set_visible(self.dot, i32::from(edited));
+            let app = gtk::gtk_window_get_application(self.window);
+            if app.is_null() {
+                return;
+            }
+            if edited && self.inhibit.get() == 0 {
+                self.inhibit.set(gtk::gtk_application_inhibit(
+                    app,
+                    self.window,
+                    gtk::GTK_APPLICATION_INHIBIT_LOGOUT,
+                    c"A document has unsaved changes.".as_ptr(),
+                ));
+            } else if !edited && self.inhibit.get() != 0 {
+                gtk::gtk_application_uninhibit(app, self.inhibit.replace(0));
+            }
+        }
+    }
+
     unsafe fn disconnect_scale(&self) {
         let (surface, id) = self.scale_signal.replace((ptr::null_mut(), 0));
         if id != 0 {
@@ -718,6 +819,7 @@ impl Shell {
             } else {
                 (Icon::Moon, c"Switch to dark")
             };
+            ask::sync_theme(self);
             icons::set(self.theme_icon, icon);
             label(self.theme, name);
             if changed {
@@ -846,6 +948,13 @@ unsafe extern "C" fn system_changed(
     }
 }
 
+unsafe extern "C" fn close_requested(_: *mut gtk::GtkWindow, data: *mut c_void) -> i32 {
+    unsafe {
+        let shell = &*data.cast::<Shell>();
+        i32::from(!shell.reader.may_leave(shell, reader::editing::Leave::Close))
+    }
+}
+
 unsafe extern "C" fn unrealized(_: *mut gtk::GtkWidget, data: *mut c_void) {
     let shell = unsafe { &*data.cast::<Shell>() };
     unsafe {
@@ -861,6 +970,7 @@ unsafe extern "C" fn unrealized(_: *mut gtk::GtkWidget, data: *mut c_void) {
         portal::disconnect(shell);
         shell.disconnect_scale();
         shell.reader.disconnect();
+        shell.reader.sidebar.close_menu();
     }
 }
 
@@ -885,6 +995,16 @@ unsafe extern "C" fn action_activated(
     unsafe {
         match CStr::from_ptr(gio::g_action_get_name(action.cast())).to_bytes() {
             b"open" => dialogs::open(shell),
+            b"save" => shell.reader.save(shell),
+            b"save-as" => dialogs::save_as(shell),
+            b"undo" => shell.reader.undo_deletion(shell),
+            b"delete-pages" => {
+                let pages = shell.reader.sidebar.targeted.take();
+                shell.reader.delete_pages(shell, &pages);
+            }
+            b"zoom-in" => shell.reader.zoom(shell, Some(1.25), None),
+            b"zoom-out" => shell.reader.zoom(shell, Some(0.8), None),
+            b"zoom-reset" => shell.reader.zoom(shell, None, None),
             b"show-folder" => dialogs::show_folder(shell),
             b"retry" => shell.reader.retry(shell),
             b"open-associated" => shell.reader.open_associated(shell),
@@ -1009,6 +1129,25 @@ unsafe extern "C" fn strip_position(
                 y: 0,
                 width: 1,
                 height,
+            };
+            return 1;
+        }
+        if widget == shell.dot {
+            let gap = if shell.desktop == Desktop::Plasma {
+                7
+            } else {
+                10
+            };
+            let x = match (left, right) {
+                (0, 0) => width - 26,
+                (left, 0) => left + 12,
+                (_, right) => width - right - gap - 6,
+            };
+            *allocation = gtk::GtkAllocation {
+                x,
+                y: (height - 6) / 2,
+                width: 6,
+                height: 6,
             };
             return 1;
         }

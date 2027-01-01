@@ -329,7 +329,7 @@ impl FixedPdf {
             .source
             .as_ref()
             .map_or(0o600, file_save::Source::copy_mode);
-        file_save::publish_copy(path, copy.bytes(), mode)
+        file_save::publish_copy(path, copy.bytes(), mode | 0o200)
     }
 
     #[cfg(target_os = "linux")]

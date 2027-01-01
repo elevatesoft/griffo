@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     ops::Range,
 };
 
@@ -31,6 +31,10 @@ pub(super) struct Pdf {
     pub margins: Margins,
     refused: HashSet<usize>,
     needs_layout: bool,
+    pub unreadable: BTreeSet<usize>,
+    viewport: f64,
+    zoom: f64,
+    pan: f64,
 }
 
 struct Selection {
@@ -256,7 +260,94 @@ impl Pdf {
             margins,
             refused: HashSet::new(),
             needs_layout: false,
+            unreadable: BTreeSet::new(),
+            viewport: 1.,
+            zoom: 1.,
+            pan: 0.,
         }
+    }
+
+    pub fn zoom(&self) -> f64 {
+        self.zoom
+    }
+
+    /// Zooms about a point in the view and returns the new scroll position.
+    pub fn change_zoom(
+        &mut self,
+        factor: Option<f64>,
+        (x, y): (f64, f64),
+        top: f64,
+    ) -> Option<f64> {
+        let next = factor.map_or(1., |factor| (self.zoom * factor).clamp(0.5, 4.));
+        if !next.is_finite() || next == self.zoom {
+            return None;
+        }
+        let anchor = (x - self.left()) / self.layout.width;
+        self.zoom = next;
+        let (at, _) = self.resize(self.viewport, top + y);
+        self.pan = self.layout.width * anchor - x;
+        self.pan_by(0.);
+        Some((at - y).max(0.))
+    }
+
+    pub fn pan_by(&mut self, amount: f64) {
+        self.pan = (self.pan + amount).clamp(0., (self.layout.width - self.viewport).max(0.));
+    }
+
+    /// Where the page's left edge falls in the view.
+    fn left(&self) -> f64 {
+        (self.viewport - self.layout.width).max(0.) / 2. - self.pan
+    }
+
+    fn slot_of(&self, index: usize) -> Option<usize> {
+        self.indices.binary_search(&index).ok()
+    }
+
+    /// Shows other pages of the same file and keeps the page in view where it is.
+    pub fn set_pages(&mut self, pages: Vec<Page>, top: f64) -> f64 {
+        const INTO: f64 = 0.5;
+        let at = top + INTO;
+        let place = self
+            .layout
+            .anchor(at)
+            .map(|(slot, _)| (self.indices[slot], self.layout.page_point(slot, (0., at)).1));
+        self.indices = pages.iter().map(|page| page.index).collect();
+        self.pages = pages;
+        self.cache
+            .retain(|(key, _)| self.indices.binary_search(&key.page).is_ok());
+        self.bytes = self.cache.iter().map(|(_, image)| image.bytes).sum();
+        self.find = None;
+        self.selection = None;
+        self.needs_layout = true;
+        self.resize(self.viewport, 0.);
+        let Some((index, source)) = place else {
+            return 0.;
+        };
+        if let Some(slot) = self.slot_of(index) {
+            return (self.layout.source_y(slot, source) - INTO).max(0.);
+        }
+        let next = self.indices.partition_point(|&page| page < index);
+        self.layout.frame(next.min(self.pages.len() - 1)).y
+    }
+
+    /// Takes the place, zoom and rendered pages of the document this one was saved from.
+    pub fn adopt(&mut self, before: Self, top: f64) -> f64 {
+        let (slot, fraction) = before.layout.anchor(top).unwrap_or_default();
+        self.zoom = before.zoom;
+        self.resize(before.viewport, 0.);
+        self.pan = before.pan;
+        self.pan_by(0.);
+        self.bytes = before.bytes;
+        self.cache = before
+            .cache
+            .into_iter()
+            .filter_map(|(key, image)| {
+                let page = before.indices.binary_search(&key.page).ok()?;
+                Some((RenderKey { page, ..key }, image))
+            })
+            .collect();
+        let frame = self.layout.frame(slot.min(self.pages.len() - 1));
+        frame.y + frame.height * fraction
     }
 
     pub fn change_margins(&mut self, mode: Mode, top: f64, height: f64) -> bool {
@@ -296,6 +387,7 @@ impl Pdf {
     }
 
     pub fn select_start(&mut self, x: f64, y: f64) {
+        let x = x - self.left();
         self.selection = self.layout.page_at(y).map(|slot| Selection {
             slot,
             start: self.layout.page_point(slot, (x, y)),
@@ -304,6 +396,7 @@ impl Pdf {
     }
 
     pub fn select_end(&mut self, x: f64, y: f64) {
+        let x = x - self.left();
         if let Some(selection) = &mut self.selection {
             selection.end = Some(self.layout.page_point(selection.slot, (x, y)));
         }
@@ -336,7 +429,7 @@ impl Pdf {
     pub fn find_y(&self) -> Option<f64> {
         let find = self.find.as_ref()?;
         let (page, _) = find.current?;
-        let slot = self.indices.binary_search(&page).ok()?;
+        let slot = self.slot_of(page)?;
         let rect = find.current_hit()?.rects.first()?;
         Some(self.layout.source_y(slot, rect.y))
     }
@@ -399,13 +492,16 @@ impl Pdf {
         }
     }
 
-    pub fn resize(&mut self, width: f64, mut top: f64) -> (f64, f64) {
+    pub fn resize(&mut self, viewport: f64, mut top: f64) -> (f64, f64) {
+        let width = viewport * self.zoom;
+        self.viewport = viewport;
         if width != self.layout.width || self.needs_layout {
             self.needs_layout = false;
             let anchor = self
                 .layout
                 .anchor(top)
                 .map(|(slot, _)| (slot, self.layout.page_point(slot, (0., top)).1));
+            self.pan *= width / self.layout.width;
             self.layout =
                 Layout::with_crops(&self.pages, width, self.margins.width_fraction(), |page| {
                     if self.refused.contains(&page.index) {
@@ -419,6 +515,7 @@ impl Pdf {
             }
             self.failed.clear();
         }
+        self.pan_by(0.);
         (top, self.layout.height)
     }
 
@@ -546,6 +643,7 @@ impl Pdf {
     ) {
         unsafe {
             let (pixels, _, visible) = self.plan(top, height, scale);
+            let left = self.left();
             for slot in visible {
                 let page = self.layout.page(slot).index;
                 let key = RenderKey {
@@ -564,6 +662,7 @@ impl Pdf {
                     let safe =
                         image.safe_crop(self.layout.page(slot), self.layout.crop(slot), theme);
                     let mut image_frame = self.layout.image_frame(slot, safe);
+                    image_frame.x += left;
                     image_frame.y -= top;
                     image.draw(cr, image_frame);
                     self.marks(cr, slot, image, image_frame, theme, &marks);
@@ -624,5 +723,57 @@ mod tests {
         let (slot, _) = pdf.layout.anchor(after).unwrap();
         assert_eq!(slot, 1);
         assert!((pdf.layout.page_point(slot, (0., after)).1 - 320.).abs() < 1e-9);
+    }
+
+    fn three() -> Pdf {
+        let pages = [0, 1, 2].map(|index| Page {
+            index,
+            width: 612.,
+            height: 792.,
+        });
+        let mut pdf = Pdf::new(pages.to_vec(), Mode::Original);
+        pdf.resize(680., 0.);
+        pdf
+    }
+
+    #[test]
+    fn zoom_keeps_the_point_under_the_pointer_and_its_limits() {
+        let mut pdf = three();
+        let (at, top) = ((500., 300.), 1000.);
+        let point = |pdf: &Pdf, top: f64| {
+            let y = top + at.1;
+            let slot = pdf.layout.page_at(y).unwrap();
+            (slot, pdf.layout.page_point(slot, (at.0 - pdf.left(), y)))
+        };
+        let before = point(&pdf, top);
+        let zoomed = pdf.change_zoom(Some(1.25), at, top).unwrap();
+        let after = point(&pdf, zoomed);
+        assert_eq!(before.0, after.0);
+        assert!((before.1.0 - after.1.0).abs() < 1e-6);
+        assert!((before.1.1 - after.1.1).abs() < 1e-6);
+        assert!((pdf.change_zoom(None, at, zoomed).unwrap() - top).abs() < 1e-6);
+        assert_eq!(pdf.left(), 0.);
+        pdf.change_zoom(Some(0.01), at, top);
+        assert_eq!((pdf.zoom(), pdf.left()), (0.5, 170.));
+        pdf.change_zoom(Some(100.), at, top);
+        assert_eq!(pdf.zoom(), 4.);
+    }
+
+    #[test]
+    fn deleting_keeps_the_page_in_view_and_saving_keeps_the_place() {
+        let mut pdf = three();
+        let all = pdf.pages.clone();
+        let top = pdf.layout.source_y(2, 100.);
+        let after = pdf.set_pages(all[1..].to_vec(), top);
+        assert_eq!(pdf.indices, [1, 2]);
+        assert!((after - pdf.layout.source_y(1, 100.)).abs() < 1e-6);
+        assert!((pdf.set_pages(all.clone(), after) - top).abs() < 1e-6);
+        assert_eq!(pdf.set_pages(all[..2].to_vec(), top), pdf.layout.frame(1).y);
+
+        let top = pdf.layout.source_y(1, 200.);
+        let top = pdf.change_zoom(Some(1.25), (0., 0.), top).unwrap();
+        let mut saved = Pdf::new(all[..2].to_vec(), Mode::Original);
+        assert!((saved.adopt(pdf, top) - top).abs() < 1e-6);
+        assert_eq!(saved.zoom(), 1.25);
     }
 }

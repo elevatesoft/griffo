@@ -58,14 +58,7 @@ pub(super) unsafe fn open(shell: &Shell) {
         gtk::gtk_window_set_hide_on_close(window, 1);
         gtk::gtk_window_set_resizable(window, 0);
         css(window.cast(), c"griffo");
-        css(
-            window.cast(),
-            match shell.desktop {
-                Desktop::Gnome => c"gnome",
-                Desktop::Plasma => c"plasma",
-                Desktop::Server => c"server",
-            },
-        );
+        css(window.cast(), shell.desktop.class());
         if shell.desktop != Desktop::Server {
             let placeholder = gtk::gtk_box_new(gtk::GTK_ORIENTATION_HORIZONTAL, 0);
             gtk::gtk_widget_set_visible(placeholder, 0);
@@ -699,7 +692,7 @@ fn c_string(value: &str) -> CString {
     CString::new(value.replace('\0', "")).unwrap_or_default()
 }
 
-unsafe fn button(value: &str) -> *mut gtk::GtkWidget {
+pub(super) unsafe fn button(value: &str) -> *mut gtk::GtkWidget {
     unsafe {
         let widget = gtk::gtk_button_new_with_label(c_string(value).as_ptr());
         gtk::gtk_widget_set_focus_on_click(widget, 0);
@@ -708,7 +701,7 @@ unsafe fn button(value: &str) -> *mut gtk::GtkWidget {
     }
 }
 
-unsafe fn text(value: &str) -> *mut gtk::GtkWidget {
+pub(super) unsafe fn text(value: &str) -> *mut gtk::GtkWidget {
     unsafe {
         let widget = gtk::gtk_label_new(c_string(value).as_ptr());
         gtk::gtk_label_set_xalign(widget.cast(), 0.0);
@@ -716,7 +709,7 @@ unsafe fn text(value: &str) -> *mut gtk::GtkWidget {
     }
 }
 
-unsafe fn put(
+pub(super) unsafe fn put(
     body: *mut gtk::GtkWidget,
     child: *mut gtk::GtkWidget,
     x: i32,
@@ -730,7 +723,7 @@ unsafe fn put(
     }
 }
 
-unsafe fn clicked(widget: *mut gtk::GtkWidget, callback: impl Fn() + 'static) {
+pub(super) unsafe fn clicked(widget: *mut gtk::GtkWidget, callback: impl Fn() + 'static) {
     use std::rc::Rc;
     type Callback = Rc<dyn Fn()>;
     unsafe extern "C" fn click(_: *mut gtk::GtkButton, data: *mut c_void) {

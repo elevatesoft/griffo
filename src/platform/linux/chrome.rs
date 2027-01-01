@@ -23,6 +23,14 @@ impl Desktop {
         }
     }
 
+    pub fn class(self) -> &'static std::ffi::CStr {
+        match self {
+            Self::Gnome => c"gnome",
+            Self::Plasma => c"plasma",
+            Self::Server => c"server",
+        }
+    }
+
     pub fn strip(self) -> i32 {
         match self {
             Self::Gnome => 46,
