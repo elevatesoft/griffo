@@ -207,6 +207,8 @@ pub(super) const MACROS: &[&str] = &[
     r"set 1 \{\,#1\,\}",
     r"Set 1 \left\{\:#1\:\right\}",
     r"boxed 1 \fbox{$\displaystyle{#1}$}",
+    r"substack 1 \begin{subarray}{c}#1\end{subarray}",
+    r"mathstrut 0 \vphantom{(}",
     r"Alpha 0 \mathrm{A}",
     r"Beta 0 \mathrm{B}",
     r"Epsilon 0 \mathrm{E}",

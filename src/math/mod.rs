@@ -100,6 +100,34 @@ mod tests {
     }
 
     #[test]
+    fn stacked_limits_centered_boxes_and_struts_use_native_layout() {
+        let sum = drawing(r"\sum_{\substack{i<n\\j<m}} x_{ij}", true, 360.0);
+        let explicit = drawing(
+            r"\sum_{\begin{subarray}{c}i<n\\j<m\end{subarray}} x_{ij}",
+            true,
+            360.0,
+        );
+        assert_eq!(sum, explicit);
+        assert!(sum.descent > drawing(r"\sum_{i<n} x_{ij}", true, 360.0).descent);
+
+        let boxed = drawing(r"\hbox{cost $x^2$}", true, 360.0);
+        assert_eq!(boxed, drawing(r"\text{cost $x^2$}", true, 360.0));
+        let centered = drawing(r"\vcenter{\hbox{$\frac{a}{b}$}}", true, 360.0);
+        assert!(((centered.ascent - centered.descent) * 0.5 - 22.0 * 0.258).abs() < 1e-9);
+        assert!(
+            centered
+                .shapes
+                .iter()
+                .any(|(s, _)| matches!(s, Shape::Rule { .. }))
+        );
+
+        let strut = drawing(r"\mathstrut", true, 360.0);
+        assert!(strut.shapes.is_empty());
+        assert_eq!(strut.width, 0.0);
+        assert!(strut.ascent > 0.0 && strut.descent > 0.0);
+    }
+
+    #[test]
     fn named_symbols_have_outlines_and_unsupported_input_is_not_rewritten() {
         let font = font::font();
         for table in [

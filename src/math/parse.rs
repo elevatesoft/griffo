@@ -112,6 +112,7 @@ pub(super) enum Node {
         ascent: bool,
         descent: bool,
     },
+    VCenter(List),
     Raise(f64, List),
     Lap(f64, List),
     Rule {
@@ -941,7 +942,7 @@ impl Parser<'_> {
             "enspace" | "enskip" => 9.0,
             "quad" => 18.0,
             "qquad" => 36.0,
-            "/" | "relax" | "allowbreak" | "nobreak" | "displaylimits" | "mathstrut" => 0.0,
+            "/" | "relax" | "allowbreak" | "nobreak" | "displaylimits" => 0.0,
             _ => f64::NAN,
         };
         if !space.is_nan() {
@@ -1199,6 +1200,8 @@ impl Parser<'_> {
                 let raise = self.dimension()?;
                 one(Node::Raise(raise, self.text(Face::Roman)?))
             }
+            "hbox" => one(Node::Group(Class::Ord, self.text(Face::Roman)?)),
+            "vcenter" => one(Node::VCenter(self.argument()?)),
             "rule" => {
                 let raise = match self.optional() {
                     Some(tokens) => length(&text_of(&tokens)?)?,
