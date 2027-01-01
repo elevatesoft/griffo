@@ -1,16 +1,19 @@
-use std::{cell::Cell, mem, ptr, sync::OnceLock};
+use std::{cell::Cell, ffi::CStr, mem, ptr, sync::OnceLock};
 
+use gdk4_sys as gdk;
 use gtk4_sys as gtk;
 
 use super::Shell;
 
 pub(super) const DURATION: f64 = 0.6;
+const RIM: f64 = 2.0;
 
 /// Holds the scene and, while the theme changes, the picture of the old one.
 #[repr(C)]
 struct Stage {
     parent: gtk::GtkWidget,
     shell: Cell<*const Shell>,
+    flip: Cell<bool>,
 }
 
 pub(super) unsafe fn stage(scene: *mut gtk::GtkWidget) -> *mut gtk::GtkWidget {
@@ -72,11 +75,46 @@ unsafe extern "C" fn snapshot(stage: *mut gtk::GtkWidget, snapshot: *mut gtk::Gt
             }
             _ => draw(),
         }
+        drop(reveal);
+        if let Some(shell) = shell {
+            redraw_all(stage, shell, snapshot);
+        }
     }
 }
 
-/// Draws the old scene whole and the new one only inside the circle, so that no
-/// antialiased edge of the window can show the new theme early.
+/// GTK's software renderer leaves a see-through line where a partial redraw ends between two
+/// device pixels. An invisible node that differs each time makes it redraw the window.
+unsafe fn redraw_all(stage: *mut gtk::GtkWidget, shell: &Shell, snapshot: *mut gtk::GtkSnapshot) {
+    unsafe {
+        let Some(area) = shell.client_area().filter(|area| area.scale.fract() != 0.0) else {
+            return;
+        };
+        let renderer = gtk::gtk_native_get_renderer(shell.window.cast());
+        if renderer.is_null()
+            || CStr::from_ptr(gobject_sys::g_type_name_from_instance(renderer.cast()))
+                != c"GskCairoRenderer"
+        {
+            return;
+        }
+        let flip = &(*stage.cast::<Stage>()).flip;
+        flip.set(!flip.get());
+        let clear = gdk::GdkRGBA {
+            red: if flip.get() { 1.0 } else { 0.0 },
+            green: 0.0,
+            blue: 0.0,
+            alpha: 0.0,
+        };
+        let mut bounds = mem::zeroed::<gsk4_sys::GskRoundedRect>().bounds;
+        bounds.size.width = area.outer().0 as f32;
+        bounds.size.height = area.outer().1 as f32;
+        let node = gsk4_sys::gsk_color_node_new(&clear, &bounds).cast();
+        gtk::gtk_snapshot_append_node(snapshot, node);
+        gsk4_sys::gsk_render_node_unref(node);
+    }
+}
+
+/// Clips the new scene to the circle and cuts the old one out just inside its rim. No soft
+/// edge of the window then mixes the two, and the rim itself keeps an opaque backing.
 unsafe fn compose(
     snapshot: *mut gtk::GtkSnapshot,
     old: *mut gsk4_sys::GskRenderNode,
@@ -85,20 +123,40 @@ unsafe fn compose(
     draw_new: impl FnOnce(),
 ) {
     unsafe {
+        let circle = |radius: f64| {
+            let mut circle: gsk4_sys::GskRoundedRect = mem::zeroed();
+            circle.bounds.origin.x = (x - radius) as f32;
+            circle.bounds.origin.y = (y - radius) as f32;
+            circle.bounds.size.width = (radius * 2.0) as f32;
+            circle.bounds.size.height = (radius * 2.0) as f32;
+            for corner in &mut circle.corner {
+                corner.width = radius as f32;
+                corner.height = radius as f32;
+            }
+            circle
+        };
+        let hole = circle((radius - RIM).max(0.0));
+        if radius > RIM {
+            gtk::gtk_snapshot_push_mask(snapshot, gsk4_sys::GSK_MASK_MODE_INVERTED_ALPHA);
+            gtk::gtk_snapshot_push_rounded_clip(snapshot, &hole);
+            let black = gdk::GdkRGBA {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            };
+            gtk::gtk_snapshot_append_color(snapshot, &black, &hole.bounds);
+            gtk::gtk_snapshot_pop(snapshot);
+            gtk::gtk_snapshot_pop(snapshot);
+        }
         gtk::gtk_snapshot_append_node(snapshot, old);
+        if radius > RIM {
+            gtk::gtk_snapshot_pop(snapshot);
+        }
         if radius <= 0.0 {
             return;
         }
-        let mut circle: gsk4_sys::GskRoundedRect = mem::zeroed();
-        circle.bounds.origin.x = (x - radius) as f32;
-        circle.bounds.origin.y = (y - radius) as f32;
-        circle.bounds.size.width = (radius * 2.0) as f32;
-        circle.bounds.size.height = (radius * 2.0) as f32;
-        for corner in &mut circle.corner {
-            corner.width = radius as f32;
-            corner.height = radius as f32;
-        }
-        gtk::gtk_snapshot_push_rounded_clip(snapshot, &circle);
+        gtk::gtk_snapshot_push_rounded_clip(snapshot, &circle(radius));
         draw_new();
         gtk::gtk_snapshot_pop(snapshot);
     }
@@ -127,7 +185,6 @@ mod tests {
 
     use super::super::client::ClientArea;
     use super::*;
-    use gdk4_sys as gdk;
 
     #[test]
     fn does_not_reveal_outside_the_circle_at_any_backing_scale() {
@@ -198,6 +255,54 @@ mod tests {
                     cairo::cairo_surface_destroy(surface);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn soft_pixels_inside_the_circle_show_only_the_new_theme() {
+        unsafe { gtk::gtk_init_check() };
+        unsafe {
+            let mut bounds = mem::zeroed::<gsk4_sys::GskRoundedRect>().bounds;
+            bounds.size.width = 100.0;
+            bounds.size.height = 100.0;
+            let fill = |red, blue| {
+                let color = gdk::GdkRGBA {
+                    red,
+                    green: 0.0,
+                    blue,
+                    alpha: 0.5,
+                };
+                gsk4_sys::gsk_color_node_new(&color, &bounds).cast()
+            };
+            let (old, new) = (fill(1.0, 0.0), fill(0.0, 1.0));
+            let snapshot = gtk::gtk_snapshot_new();
+            compose(snapshot, old, (50.0, 50.0), 40.0, || {
+                gtk::gtk_snapshot_append_node(snapshot, new)
+            });
+            let node = gtk::gtk_snapshot_free_to_node(snapshot);
+            let surface = cairo::cairo_image_surface_create(cairo::FORMAT_A_RGB32, 100, 100);
+            let cr = cairo::cairo_create(surface);
+            gsk4_sys::gsk_render_node_draw(node, cr);
+            for node in [node, old, new] {
+                gsk4_sys::gsk_render_node_unref(node);
+            }
+            cairo::cairo_destroy(cr);
+            cairo::cairo_surface_flush(surface);
+            let stride = cairo::cairo_image_surface_get_stride(surface) as usize;
+            let data = std::slice::from_raw_parts(
+                cairo::cairo_image_surface_get_data(surface),
+                stride * 100,
+            );
+            let pixel = |x: usize, y: usize| {
+                let start = y * stride + x * 4;
+                let [_, red, _, blue] =
+                    u32::from_ne_bytes(data[start..start + 4].try_into().unwrap()).to_be_bytes();
+                (red > 0, blue > 0)
+            };
+            assert_eq!(pixel(50, 50), (false, true));
+            assert_eq!(pixel(20, 50), (false, true));
+            assert_eq!(pixel(2, 2), (true, false));
+            cairo::cairo_surface_destroy(surface);
         }
     }
 }
