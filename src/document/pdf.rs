@@ -13,8 +13,8 @@ mod apple;
 mod content_bounds;
 #[cfg(any(not(target_os = "macos"), test))]
 mod copy_check;
-#[cfg(target_os = "macos")]
-mod file_save;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod file_save;
 #[cfg(windows)]
 #[path = "pdf/file_save_windows.rs"]
 pub(crate) mod file_save;
@@ -55,7 +55,7 @@ pub(crate) struct FixedPdf {
     pages: Vec<Page>,
     failed_geometry: Vec<usize>,
     outline: std::sync::OnceLock<Vec<OutlineEntry>>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     source: Option<file_save::Source>,
 }
 
@@ -84,13 +84,13 @@ fn has_header(bytes: &[u8]) -> bool {
 
 impl FixedPdf {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, OpenError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let (requested, resolved) = {
             let requested = std::path::absolute(path).map_err(OpenError::Io)?;
             let resolved = std::fs::canonicalize(&requested).map_err(OpenError::Io)?;
             (requested, resolved)
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let path = resolved.as_path();
         let mut file = File::open(path).map_err(OpenError::Io)?;
         let meta = file.metadata().map_err(OpenError::Io)?;
@@ -123,6 +123,13 @@ impl FixedPdf {
             document.source = Some(source);
             Ok(document)
         }
+        #[cfg(target_os = "linux")]
+        {
+            let source = file_save::Source::for_open(requested, resolved, &meta);
+            let mut document = Self::from_bytes(bytes, password)?;
+            document.source = Some(source).filter(|source| source.check().is_ok());
+            Ok(document)
+        }
         #[cfg(windows)]
         {
             let mut document = Self::from_bytes(bytes, password)?;
@@ -131,7 +138,7 @@ impl FixedPdf {
                 .filter(|source| source.check().is_ok());
             Ok(document)
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         Self::from_bytes(bytes, password)
     }
 
@@ -204,7 +211,7 @@ impl FixedPdf {
             pages,
             failed_geometry,
             outline,
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             source: None,
         })
     }
@@ -232,22 +239,22 @@ impl FixedPdf {
         search::find(&self.glyphs(index), query)
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub fn check_editability(&self) -> Result<(), SaveError> {
         Err(SaveError::Unsupported)
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub fn save_copy(&self, _path: &Path, _keep: &[usize]) -> Result<(), SaveError> {
         Err(SaveError::Unsupported)
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub fn replace_original(&self, _keep: &[usize], _gate: &SaveGate) -> Result<(), SaveError> {
         Err(SaveError::Unsupported)
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn check_editability(&self) -> Result<(), SaveError> {
         self.check_editability_inner()
     }
@@ -322,6 +329,25 @@ impl FixedPdf {
         let original = self.pdf.data().as_ref();
         let bytes = self.rewrite(keep)?;
         source.replace(original, &bytes, gate)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn save_copy(&self, path: &Path, keep: &[usize]) -> Result<(), SaveError> {
+        file_save::check_destination(path)?;
+        let copy = self.verified_copy(keep)?;
+        let mode = self
+            .source
+            .as_ref()
+            .map_or(0o600, file_save::Source::copy_mode);
+        file_save::publish_copy(path, copy.bytes(), mode | 0o200)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn replace_original(&self, keep: &[usize], gate: &SaveGate) -> Result<(), SaveError> {
+        let source = self.source.as_ref().ok_or(SaveError::SourceChanged)?;
+        source.check()?;
+        let copy = self.verified_copy(keep)?;
+        source.replace(copy.original(), copy.bytes(), gate)
     }
 
     #[cfg(windows)]
