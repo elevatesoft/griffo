@@ -66,7 +66,7 @@ use windows::{
                     CloseGestureInfoHandle, GESTUREINFO, GID_ZOOM, GetGestureInfo, HGESTUREINFO,
                 },
             },
-            Shell::HDROP,
+            Shell::{HDROP, ShellExecuteW},
             WindowsAndMessaging::*,
         },
     },
@@ -471,7 +471,13 @@ impl State {
                 self.sheet = Sheet::flow(doc);
                 if !unsafe { IsZoomed(hwnd).as_bool() } {
                     let (width, height) = self.initial_size();
-                    resize_window(hwnd, Grid::read(hwnd), width, height, self.cascade.take());
+                    resize_placed_window(
+                        hwnd,
+                        Grid::read(hwnd),
+                        width,
+                        height,
+                        self.cascade.take(),
+                    );
                 }
                 invalidate(hwnd);
             }
@@ -565,7 +571,7 @@ impl State {
                     }
                     if !keep_frame && !unsafe { IsZoomed(hwnd).as_bool() } {
                         let (width, height) = self.initial_size();
-                        resize_window(hwnd, grid, width, height, self.cascade.take());
+                        resize_placed_window(hwnd, grid, width, height, self.cascade.take());
                     }
                     invalidate(hwnd);
                 }
@@ -1546,7 +1552,7 @@ fn run_window() -> Result<()> {
             state.borrow_mut().load(hwnd, path);
         }
         let (width, height) = state.borrow().initial_size();
-        resize_window(hwnd, grid, width, height, cascade);
+        resize_placed_window(hwnd, grid, width, height, cascade);
         let (theme, contrast) = (state.borrow().shown(), state.borrow().contrast);
         set_border(hwnd, theme, contrast);
         state.borrow_mut().border = Some(theme);
@@ -2619,7 +2625,11 @@ fn open_document(hwnd: HWND, state: &RefCell<State>) {
     }
 }
 
-fn resize_window(
+fn resize_window(hwnd: HWND, grid: Grid, width: f32, height: f32) {
+    resize_placed_window(hwnd, grid, width, height, None);
+}
+
+fn resize_placed_window(
     hwnd: HWND,
     grid: Grid,
     width: f32,
