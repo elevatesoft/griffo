@@ -1,6 +1,6 @@
 # Contributing to Griffo
 
-Report problems in [Issues](https://github.com/elevatesoft/griffo/issues). Include your macOS version, the Griffo version, what you did and what happened. Issues are public, so don't attach private documents.
+Report problems in [Issues](https://github.com/elevatesoft/griffo/issues). Include your Mac, Windows or Linux version, the Griffo version, what you did and what happened. On Linux, also name your distribution and desktop, such as GNOME or KDE Plasma. Issues are public, so don't attach private documents.
 
 Contributions are licensed under the same [MIT License](LICENSE) as Griffo.
 
