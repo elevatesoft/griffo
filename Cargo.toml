@@ -1,12 +1,12 @@
 [package]
 name = "griffo"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [package.metadata.griffo]
-build = 3
+build = 4
 
 [dependencies]
 flate2 = "=1.2.0"

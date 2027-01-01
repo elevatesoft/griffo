@@ -44,7 +44,7 @@ It uses the size-optimized `windows-release` profile and enforces an 8 MiB
 executable limit. The executable is at
 `target\x86_64-pc-windows-msvc\windows-release\griffo.exe`. On Windows,
 Griffo opens every supported format, deletes PDF pages and saves the result.
-Print isn’t available yet.
+There is no Print command.
 
 To check the Windows code from a Mac, add the Rust target and set
 `RC=/usr/bin/true`. This skips the icon and manifest, so it can’t replace a
@@ -54,6 +54,20 @@ build on Windows:
 rustup target add x86_64-pc-windows-msvc
 RC=/usr/bin/true cargo check --locked --target x86_64-pc-windows-msvc
 ```
+
+## Package a Windows build
+
+Set the version as described for macOS below, then run:
+
+```powershell
+.\scripts\release-windows.ps1
+```
+
+It runs `build-windows.ps1`, checks that the version in the file properties
+matches `Cargo.toml`, and writes `Griffo-<version>-windows-x64.zip` under
+`target\dist` with `Griffo.exe` and the license. It prints the ZIP’s size,
+SHA-256 checksum and path. The other notices are in the app, under **About >
+Licenses**. The app isn’t signed, and the script doesn’t publish anything.
 
 ## Package a macOS build
 

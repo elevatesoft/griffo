@@ -2,6 +2,18 @@
 
 Changes in each public release of Griffo.
 
+## [1.0.2] - 2027-01-01
+
+Griffo now runs on 64-bit Windows 11 as well as the Mac. Nothing changes for Mac users in this version.
+
+### On Windows
+- Opens the same files as the Mac app: PDF, Word (`.docx`), RTF, Markdown and plain text.
+- Has the sidebar, Find, dark pages, page margins, colors and interface font from the Mac app.
+- Deletes PDF pages with Undo, Save and Save as. If a save fails, the original file stays as it was.
+- Follows Windows contrast themes and the Windows setting for animations.
+- Can be used from the keyboard and describes its controls to screen readers.
+- Needs no installer: unzip it and open `Griffo.exe`.
+
 ## [1.0.1] - 2026-12-30
 
 - Fixed a thin strip at the window edge that could switch themes before the reveal reached it.
@@ -29,5 +41,6 @@ The first release, for Macs with Apple silicon and macOS 14 or later.
 - Appearance, Reduce motion, Page margins, accent and selection colors, and the interface font.
 - About shows the version and the licenses of the libraries Griffo uses.
 
+[1.0.2]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.2
 [1.0.1]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.1
 [1.0.0]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.0

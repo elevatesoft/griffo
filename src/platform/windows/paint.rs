@@ -2140,13 +2140,13 @@ mod tests {
                 wait_for_reader(&state, hwnd);
                 capture("commands", theme);
             }
-            for expected in [2, 4, 5, 6, 7, 0] {
+            for expected in [2, 3, 4, 5, 6, 0] {
                 send(WM_KEYDOWN, VK_DOWN.0 as usize, 0);
                 assert_eq!(selected(), Some(expected));
             }
-            click(308.0, 254.0);
+            click(308.0, 222.0);
             assert_eq!(zoom(), 1.25);
-            click(262.0, 254.0);
+            click(262.0, 222.0);
             assert_eq!(zoom(), 1.0);
             click(150.0, 85.0);
             assert!(state.borrow().menu.is_some());
@@ -2157,7 +2157,7 @@ mod tests {
             click(500.0, 600.0);
             assert!(state.borrow().menu.is_none() && state.borrow().selection.is_none());
             click(90.0, 16.0);
-            click(150.0, 222.0);
+            click(150.0, 190.0);
             assert!(state.borrow().menu.is_none() && state.borrow().find.is_some());
             state.borrow_mut().find = None;
             let before = zoom();
@@ -2951,7 +2951,7 @@ mod tests {
                 name: "",
                 note: "",
                 unsaved: false,
-                commands: [false; 8],
+                commands: [false; 7],
                 center,
                 active: true,
                 hover: None,
