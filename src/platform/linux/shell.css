@@ -156,6 +156,7 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
     font-weight: 400;
 }
 .griffo .scene popover.delete-menu modelbutton { min-width: 122px; }
+.griffo .scene popover.delete-menu scrollbar > range > trough > slider { min-height: 0; margin: 0; }
 .griffo .scene popover separator {
     min-height: 1px;
     margin: 4px 0;
