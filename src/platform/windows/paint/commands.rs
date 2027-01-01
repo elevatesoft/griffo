@@ -51,7 +51,7 @@ impl SheetPaint<'_> {
             self.set(self.tone(theme, Role::Paper, 0xFF, 0x26));
             self.device
                 .FillRoundedRectangle(&shape(edge, 0.0, 8.0 - edge), self.brush);
-            for top in [169.0, 242.0].into_iter().filter(|_| menu.commands()) {
+            for top in [137.0, 210.0].into_iter().filter(|_| menu.commands()) {
                 let top = snap(y + top);
                 self.fill(
                     rect(x + edge, top, snap(x + width) - edge, top + edge),
