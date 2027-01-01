@@ -1,6 +1,17 @@
-use std::path::PathBuf;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+use std::time::Duration;
+use std::{path::PathBuf, time::Instant};
 
-use crate::{document::SaveError, edits::Edits};
+use crate::{
+    document::{SaveError, SaveGate},
+    edits::Edits,
+};
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) const SLOW_SAVE: &str = "This is taking longer than usual. If you close now, the save may not finish. The original file won’t be damaged.";
 
 use super::worker::Request;
 
@@ -24,6 +35,8 @@ pub(crate) struct Saves<L> {
     pub replacing: Option<Replacement>,
     queued: Option<Queued>,
     saving: Option<PathBuf>,
+    started: Option<Instant>,
+    gate: SaveGate,
 }
 
 impl<L> Default for Saves<L> {
@@ -34,6 +47,8 @@ impl<L> Default for Saves<L> {
             replacing: None,
             queued: None,
             saving: None,
+            started: None,
+            gate: SaveGate::default(),
         }
     }
 }
@@ -45,6 +60,8 @@ impl<L> Saves<L> {
 
     pub fn queue(&mut self, path: PathBuf, copy: bool, keep: Vec<usize>) {
         self.queued = Some(Queued { path, copy, keep });
+        self.started = Some(Instant::now());
+        self.gate = SaveGate::default();
     }
 
     pub fn begin(&mut self, document: u64) -> Option<Request> {
@@ -53,7 +70,7 @@ impl<L> Saves<L> {
         Some(if copy {
             Request::SaveCopy(document, path, keep)
         } else {
-            Request::SaveInPlace(document, keep)
+            Request::SaveInPlace(document, keep, self.gate.clone())
         })
     }
 
@@ -62,11 +79,30 @@ impl<L> Saves<L> {
     }
 
     pub fn finish(&mut self) -> Finished<L> {
+        self.started = None;
         Finished {
             path: self.saving.take(),
             leave: self.after_save.take(),
             replacing: self.replacing.take(),
         }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl<L> Saves<L> {
+    pub fn close_wait(&self, now: Instant) -> Option<Duration> {
+        self.started
+            .filter(|_| self.busy())
+            .map(|started| CLOSE_WAIT.saturating_sub(now.saturating_duration_since(started)))
+    }
+
+    pub fn abandon(&mut self) -> bool {
+        if !self.gate.abandon() {
+            self.started = None;
+            return false;
+        }
+        *self = Self::default();
+        true
     }
 }
 
@@ -132,5 +168,56 @@ mod tests {
         assert!(!saves.busy());
         assert!(saves.edits.edited());
         assert_eq!(saves.edits.undo(), Some(vec![page, other]));
+    }
+
+    fn stuck() -> (Saves<&'static str>, SaveGate) {
+        let mut saves = Saves::default();
+        saves.queue("original.pdf".into(), false, vec![1]);
+        saves.after_save = Some("close");
+        let Some(Request::SaveInPlace(3, _, gate)) = saves.begin(3) else {
+            panic!("the save did not start");
+        };
+        (saves, gate)
+    }
+
+    #[test]
+    fn closing_is_offered_only_after_the_wait() {
+        assert!(Saves::<()>::default().close_wait(Instant::now()).is_none());
+        let (mut saves, _) = stuck();
+        let started = saves.started.unwrap();
+        let after = |seconds| started + Duration::from_secs(seconds);
+        assert_eq!(saves.close_wait(started), Some(CLOSE_WAIT));
+        assert_eq!(saves.close_wait(after(9)), Some(Duration::from_secs(1)));
+        assert_eq!(saves.close_wait(after(10)), Some(Duration::ZERO));
+        assert_eq!(saves.close_wait(after(600)), Some(Duration::ZERO));
+        saves.finish();
+        assert!(saves.close_wait(after(600)).is_none());
+    }
+
+    #[test]
+    fn an_abandoned_save_never_replaces_the_original() {
+        let (mut saves, gate) = stuck();
+        assert!(saves.abandon());
+        assert!(!saves.busy());
+        assert!(!saves.edits.edited());
+        assert!(matches!(gate.replace(), Err(SaveError::Io(_))));
+    }
+
+    #[test]
+    fn a_replacement_that_started_is_never_abandoned() {
+        let (mut saves, gate) = stuck();
+        gate.replace().unwrap();
+        assert!(!saves.abandon());
+        assert!(saves.busy());
+        assert!(saves.close_wait(Instant::now()).is_none());
+        assert_eq!(saves.finish().leave, Some("close"));
+    }
+
+    #[test]
+    fn a_save_that_has_not_started_can_be_abandoned() {
+        let mut saves = Saves::<()>::default();
+        saves.queue("original.pdf".into(), false, vec![1]);
+        assert!(saves.abandon());
+        assert!(saves.begin(3).is_none());
     }
 }

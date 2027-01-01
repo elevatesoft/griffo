@@ -508,7 +508,7 @@ pub(super) struct ItemState {
     frame: Cell<NSRect>,
     enabled: Cell<bool>,
     view: Weak<NSView>,
-    press: fn(usize),
+    press: fn(&NSView, usize),
     action: RefCell<Option<String>>,
 }
 
@@ -525,8 +525,8 @@ define_class!(
         #[unsafe(method(accessibilityPerformPress))]
         fn press(&self) -> bool {
             let enabled = self.ivars().enabled.get();
-            if enabled {
-                (self.ivars().press)(self.ivars().index);
+            if enabled && let Some(view) = self.ivars().view.load() {
+                (self.ivars().press)(&view, self.ivars().index);
             }
             enabled
         }
@@ -538,7 +538,9 @@ define_class!(
 
         #[unsafe(method(deletePages:))]
         fn delete_pages(&self, _: Option<&AnyObject>) -> bool {
-            super::delete_from(self.ivars().index);
+            if let Some(view) = self.ivars().view.load() {
+                super::delete_from(&view, self.ivars().index);
+            }
             true
         }
 
@@ -556,7 +558,12 @@ define_class!(
 );
 
 impl Item {
-    fn new(view: &NSView, index: usize, entry: &Entry, press: fn(usize)) -> Retained<Self> {
+    fn new(
+        view: &NSView,
+        index: usize,
+        entry: &Entry,
+        press: fn(&NSView, usize),
+    ) -> Retained<Self> {
         let this = view.mtm().alloc::<Self>().set_ivars(ItemState {
             index,
             name: entry.name.clone(),
@@ -599,7 +606,7 @@ pub(super) fn list_items(
     cache: &Items,
     view: &NSView,
     entries: &[Entry],
-    press: fn(usize),
+    press: fn(&NSView, usize),
 ) -> Retained<NSArray<Item>> {
     let mut items = cache.borrow_mut();
     let same = items.len() == entries.len()

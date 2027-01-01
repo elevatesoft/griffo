@@ -7,7 +7,10 @@ pub(crate) use pdf::VerifiedCopy;
 pub(crate) use pdf::file_save::{copy_unedited, replace_existing};
 pub(crate) use pdf::{FixedPdf, raster_bytes};
 
-use std::{fmt, io};
+use std::{
+    fmt, io,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Page {
@@ -64,6 +67,31 @@ pub(crate) struct PageContentBounds {
 #[derive(Debug, PartialEq)]
 pub(crate) struct SearchHit {
     pub rects: Vec<PageRect>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SaveGate(Arc<OnceLock<Claim>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    Replacing,
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    Abandoned,
+}
+
+impl SaveGate {
+    pub fn replace(&self) -> Result<(), SaveError> {
+        if *self.0.get_or_init(|| Claim::Replacing) == Claim::Replacing {
+            Ok(())
+        } else {
+            Err(SaveError::Io(io::ErrorKind::Interrupted.into()))
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    pub fn abandon(&self) -> bool {
+        *self.0.get_or_init(|| Claim::Abandoned) == Claim::Abandoned
+    }
 }
 
 #[derive(Debug)]

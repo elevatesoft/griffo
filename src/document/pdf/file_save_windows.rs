@@ -23,7 +23,7 @@ use windows::{
     core::PCWSTR,
 };
 
-use super::{SaveError, VerifiedCopy};
+use super::{SaveError, SaveGate, VerifiedCopy};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
@@ -81,7 +81,7 @@ impl Source {
         }
     }
 
-    pub(super) fn replace(&self, copy: &VerifiedCopy) -> Result<(), SaveError> {
+    pub(super) fn replace(&self, copy: &VerifiedCopy, gate: &SaveGate) -> Result<(), SaveError> {
         self.check()?;
         let mut source = hold(&self.resolved).map_err(SaveError::Io)?;
         self.check_held(&source)?;
@@ -98,6 +98,7 @@ impl Source {
         let staged = stage(&self.resolved, copy.bytes())?;
         self.check_held(&source)?;
         self.check()?;
+        gate.replace()?;
         exchange(&self.resolved, &staged.0, self.stamp)?;
         Ok(())
     }
@@ -366,6 +367,31 @@ mod tests {
         let output = Command::new("icacls").arg(path).output().unwrap();
         assert!(output.status.success());
         String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_failure_before_exchange_does_not_claim_the_original() {
+        let folder = Folder::new("gate");
+        let (path, original) = folder.pdf();
+        let pdf = FixedPdf::open(&path, None).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path)
+            .unwrap();
+        let gate = SaveGate::default();
+        assert!(matches!(
+            pdf.replace_original(&[0, 2], &gate),
+            Err(SaveError::Io(_))
+        ));
+        assert!(gate.abandon());
+        drop(held);
+        assert!(matches!(
+            pdf.replace_original(&[0, 2], &gate),
+            Err(SaveError::Io(error)) if error.kind() == io::ErrorKind::Interrupted
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(folder.names(), ["made up.pdf"]);
     }
 
     #[test]

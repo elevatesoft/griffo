@@ -28,7 +28,7 @@ use crate::{
 };
 
 use super::{
-    App,
+    Document,
     canvas::bitmap_image,
     control::{
         Control, Entry, FADE, Item, Items, arrived_by_keyboard, describe, focus_ring, is_focused,
@@ -123,7 +123,7 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             self.paint(dirty);
-            super::pump();
+            super::pump(self);
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
@@ -135,7 +135,7 @@ define_class!(
         #[unsafe(method(clipDidScroll:))]
         fn clip_did_scroll(&self, _: &NSNotification) {
             self.follow_pointer();
-            super::pump();
+            super::pump(self);
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -175,7 +175,7 @@ define_class!(
             let targets = s.hovered.filter(|_| inside).map(|slot| s.selection.targets(slot));
             drop(s);
             self.setNeedsDisplay(true);
-            if let Some(targets) = targets { super::delete_pages(&targets); }
+            if let Some(targets) = targets { super::delete_pages(self, &targets); }
         }
 
         #[unsafe(method(advanceMotion:))]
@@ -196,7 +196,7 @@ define_class!(
         #[unsafe(method(deleteFromMenu:))]
         fn delete_from_menu(&self, _: Option<&AnyObject>) {
             let targets = std::mem::take(&mut self.ivars().borrow_mut().menu);
-            super::delete_pages(&targets);
+            super::delete_pages(self, &targets);
         }
 
         #[unsafe(method(mouseDown:))]
@@ -413,7 +413,7 @@ impl Pages {
 
     pub fn delete_from(&self, slot: usize) {
         let targets = self.ivars().borrow().selection.targets(slot);
-        super::delete_pages(&targets);
+        super::delete_pages(self, &targets);
     }
 
     fn set_current(&self, slot: usize) {
@@ -455,7 +455,7 @@ impl Pages {
         drop(s);
         self.setNeedsDisplay(true);
         if jump {
-            super::go_to(slot);
+            super::go_to(self, slot);
         }
     }
 
@@ -477,14 +477,14 @@ impl Pages {
             s.selection.select(slot, extend);
             drop(s);
             self.setNeedsDisplay(true);
-            super::go_to(slot);
+            super::go_to(self, slot);
         };
         match character as u32 {
             NSUpArrowFunctionKey => go(current.saturating_sub(1)),
             NSDownArrowFunctionKey => go((current + 1).min(count.saturating_sub(1))),
             0x7F | 0x08 | NSDeleteFunctionKey => {
                 let selected = self.ivars().borrow().selection.selected.clone();
-                super::delete_pages(&selected);
+                super::delete_pages(self, &selected);
             }
             0x1B => {
                 self.ivars().borrow_mut().selection.selected.clear();
@@ -1014,7 +1014,7 @@ impl Contents {
         s.slot = Some(slot);
         drop(s);
         self.place();
-        super::go_to(slot);
+        super::go_to(self, slot);
     }
 
     #[allow(non_upper_case_globals)]
@@ -1208,7 +1208,7 @@ define_class!(
 impl Sidebar {
     pub fn new(
         mtm: MainThreadMarker,
-        app: &App,
+        document: &Document,
         pages: Vec<Page>,
         height: f64,
         flowing: bool,
@@ -1244,7 +1244,7 @@ impl Sidebar {
             None,
             sel!(showContents:),
         );
-        let undo = Control::link(mtm, "Undo", 20.0, 0.0, Some(app), sel!(undoDeletion:));
+        let undo = Control::link(mtm, "Undo", 20.0, 0.0, Some(document), sel!(undoDeletion:));
         let state = SidebarState {
             pages: list,
             contents,
@@ -1345,7 +1345,7 @@ impl Sidebar {
     fn choose(&self, contents: bool) {
         prefs::set_shows_contents(contents);
         self.arrange();
-        super::pump();
+        super::pump(self);
     }
 
     pub fn refit(&self) {

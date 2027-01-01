@@ -20,7 +20,7 @@ use objc2_app_kit::{
     NSTextAlignment, NSTextAttachment, NSTextAttachmentCell, NSTextBlock, NSTextBlockDimension,
     NSTextBlockLayer, NSTextBlockValueType, NSTextContainer, NSTextStorage, NSTextTab, NSTextTable,
     NSTextTableBlock, NSTextTableLayoutAlgorithm, NSTextView, NSToolTipAttributeName,
-    NSUnderlineStyleAttributeName, NSViewBoundsDidChangeNotification,
+    NSUnderlineStyleAttributeName, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSIntersectsRect, NSMutableAttributedString, NSNotification,
@@ -62,7 +62,7 @@ struct TextState {
     find: RefCell<Option<Find>>,
     pinned: Cell<Option<(usize, f64)>>,
     revealing: Cell<bool>,
-    scrolled: Cell<Option<fn()>>,
+    scrolled: Cell<Option<fn(&NSView)>>,
 }
 
 struct TextContent {
@@ -131,7 +131,7 @@ define_class!(
         fn clip_changed(&self, _: &NSNotification) {
             if !self.ivars().revealing.get()
                 && let Some(scrolled) = self.ivars().scrolled.get() {
-                scrolled();
+                scrolled(self);
             }
         }
 
@@ -556,7 +556,7 @@ impl FlowView {
             .collect()
     }
 
-    pub(crate) fn watch_scroll(&self, scrolled: fn()) {
+    pub(crate) fn watch_scroll(&self, scrolled: fn(&NSView)) {
         self.text.ivars().scrolled.set(Some(scrolled));
         if let Some(scroll) = self.text.enclosingScrollView() {
             let clip = scroll.contentView();

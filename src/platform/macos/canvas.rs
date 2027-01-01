@@ -7,8 +7,10 @@ use std::{
 };
 
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, rc::Retained,
-    runtime::NSObjectProtocol, sel,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
+    rc::Retained,
+    runtime::{AnyObject, NSObjectProtocol},
+    sel,
 };
 use objc2_app_kit::{
     NSBezierPath, NSBitmapImageRep, NSClipView, NSColorSpace, NSCompositingOperation,
@@ -36,6 +38,7 @@ use crate::{
 };
 
 use super::{
+    control::later,
     layout::{native, rect},
     paper::{Notice, Weight, color, hairline, label, secondary, theme},
     prefs,
@@ -95,7 +98,7 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             self.paint(dirty);
-            super::pump();
+            super::pump(self);
         }
 
         #[unsafe(method(viewDidChangeBackingProperties))]
@@ -113,8 +116,8 @@ define_class!(
         #[unsafe(method(clipDidScroll:))]
         fn clip_did_scroll(&self, _: &NSNotification) {
             self.setNeedsDisplayInRect(self.visibleRect());
-            super::scrolled();
-            super::pump();
+            super::scrolled(self);
+            super::pump(self);
         }
 
         #[unsafe(method(keyDown:))]
@@ -139,11 +142,14 @@ define_class!(
                 std::mem::take(&mut s.deferred_layout) || changed
             };
             if changed {
-                super::pdf_margins_changed();
+                super::pdf_margins_changed(self);
             } else {
-                super::pump();
+                super::pump(self);
             }
         }
+
+        #[unsafe(method(marginsRefused:))]
+        fn margins_refused(&self, _: Option<&AnyObject>) { super::pdf_margins_changed(self); }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
@@ -158,7 +164,7 @@ define_class!(
             });
             drop(s);
             self.setNeedsDisplay(true);
-            super::pump();
+            super::pump(self);
         }
 
         #[unsafe(method(mouseDragged:))]
@@ -775,7 +781,7 @@ impl Canvas {
             if s.live_scroll {
                 s.deferred_layout = true;
             } else {
-                dispatch2::DispatchQueue::main().exec_async(super::pdf_margins_changed);
+                later(self, sel!(marginsRefused:), 0.0);
             }
         }
     }
