@@ -9,7 +9,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::SaveError;
+use super::{SaveError, SaveGate};
 
 #[derive(PartialEq, Eq)]
 struct Stamp {
@@ -69,7 +69,12 @@ impl Source {
             .map_or(self.copy_mode, |meta| meta.mode() & 0o777)
     }
 
-    pub(super) fn replace(&self, original: &[u8], bytes: &[u8]) -> Result<(), SaveError> {
+    pub(super) fn replace(
+        &self,
+        original: &[u8],
+        bytes: &[u8],
+        gate: &SaveGate,
+    ) -> Result<(), SaveError> {
         self.path_still_matches()?;
         let mut source = File::open(&self.resolved).map_err(|_| SaveError::SourceChanged)?;
         self.check_fd(&source)?;
@@ -97,6 +102,7 @@ impl Source {
         }
         self.check_fd(&source)?;
         self.path_still_matches()?;
+        gate.replace()?;
         fs::rename(&temporary.0, &self.resolved).map_err(SaveError::Io)
     }
 

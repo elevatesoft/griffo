@@ -42,7 +42,7 @@ use hayro::{
     vello_cpu::color::{AlphaColor, palette::css::WHITE},
 };
 
-use super::{Glyph, OpenError, OutlineEntry, Page, Raster, SaveError, SearchHit, Theme};
+use super::{Glyph, OpenError, OutlineEntry, Page, Raster, SaveError, SaveGate, SearchHit, Theme};
 
 const FILE_LIMIT: u64 = 256 * 1024 * 1024;
 const PAGE_LIMIT: usize = 20_000;
@@ -233,7 +233,7 @@ impl FixedPdf {
     }
 
     #[cfg(not(any(target_os = "macos", windows)))]
-    pub fn save_in_place(&self, _keep: &[usize]) -> Result<(), SaveError> {
+    pub fn replace_original(&self, _keep: &[usize], _gate: &SaveGate) -> Result<(), SaveError> {
         Err(SaveError::Unsupported)
     }
 
@@ -305,13 +305,13 @@ impl FixedPdf {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
+    pub fn replace_original(&self, keep: &[usize], gate: &SaveGate) -> Result<(), SaveError> {
         let source = self.source.as_ref().ok_or(SaveError::Unsupported)?;
         source.check()?;
         self.check_save(keep)?;
         let original = self.pdf.data().as_ref();
         let bytes = self.rewrite(keep)?;
-        source.replace(original, &bytes)
+        source.replace(original, &bytes, gate)
     }
 
     #[cfg(windows)]
@@ -321,10 +321,17 @@ impl FixedPdf {
     }
 
     #[cfg(windows)]
-    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
+    pub fn replace_original(&self, keep: &[usize], gate: &SaveGate) -> Result<(), SaveError> {
         let source = self.source.as_ref().ok_or(SaveError::SourceChanged)?;
         source.check()?;
-        source.replace(&self.verified_copy(keep)?)
+        let copy = self.verified_copy(keep)?;
+        gate.replace()?;
+        source.replace(&copy)
+    }
+
+    #[cfg(test)]
+    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
+        self.replace_original(keep, &SaveGate::default())
     }
 
     #[cfg(any(not(target_os = "macos"), test))]

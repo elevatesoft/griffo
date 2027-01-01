@@ -48,7 +48,7 @@ use crate::{
     document::{OpenError, Page, SaveError, Theme},
     reader::{
         margins::Mode as MarginMode,
-        save::{Finished, Saves, reason, refusal},
+        save::{Finished, SLOW_SAVE, Saves, reason, refusal},
         worker::{self, Background, Opened as OpenedDocument, Queue, Request, Response},
     },
     view::flow::FlowView,
@@ -90,6 +90,7 @@ struct Reader {
     flow_preview: bool,
     queue: Queue,
     saves: Saves<Leave>,
+    slow_save: Option<Retained<NSAlert>>,
     path: Option<PathBuf>,
     problem: Option<Problem>,
     token: u64,
@@ -419,6 +420,15 @@ define_class!(
 
         #[unsafe(method(hideTitle:))]
         fn hide_title(&self, _: Option<&AnyObject>) { self.fade_title(); }
+
+        #[unsafe(method(offerToClose:))]
+        fn offer_to_close_later(&self, _: Option<&AnyObject>) { self.offer_to_close(); }
+
+        #[unsafe(method(keepWaiting:))]
+        fn keep_waiting(&self, _: Option<&AnyObject>) { self.end_offer_to_close(); }
+
+        #[unsafe(method(closeAnyway:))]
+        fn close_anyway(&self, _: Option<&AnyObject>) { self.leave_slow_save(); }
 
         #[unsafe(method(checkProblem:))]
         fn check_problem(&self, _: Option<&AnyObject>) { self.recheck_problem(); }
@@ -1010,6 +1020,7 @@ impl App {
     }
 
     fn saved(&self, result: Result<(), SaveError>) {
+        self.end_offer_to_close();
         let Finished {
             path,
             leave,
@@ -1028,6 +1039,10 @@ impl App {
         };
         if let Err(error) = result {
             self.show_saving(false);
+            let window = self.ivars().reader.borrow().window.clone();
+            if let Some(window) = window.filter(|window| !window.isVisible()) {
+                window.makeKeyAndOrderFront(None);
+            }
             self.alert("The PDF wasn’t saved", &refusal(&error));
             return;
         }
@@ -1081,6 +1096,7 @@ impl App {
         };
         if busy {
             self.ivars().reader.borrow_mut().saves.after_save = Some(leave());
+            self.offer_to_close();
             return false;
         }
         if count == 0 {
@@ -1108,8 +1124,83 @@ impl App {
         if answer == NSAlertFirstButtonReturn {
             self.ivars().reader.borrow_mut().saves.after_save = Some(leave());
             self.save();
+            self.offer_to_close();
         }
         false
+    }
+
+    fn offer_to_close(&self) {
+        cancel_later(self, sel!(offerToClose:));
+        let (wait, window, name) = {
+            let s = self.ivars().reader.borrow();
+            if s.slow_save.is_some()
+                || !matches!(s.saves.after_save, Some(Leave::Close | Leave::Quit))
+            {
+                return;
+            }
+            let (Some(wait), Some(window)) = (s.saves.close_wait(Instant::now()), s.window.clone())
+            else {
+                return;
+            };
+            let name = s.path.as_deref().map(file_name).unwrap_or_default();
+            (wait, window, name)
+        };
+        if !wait.is_zero() {
+            later(self, sel!(offerToClose:), wait.as_secs_f64());
+            return;
+        }
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&NSString::from_str(&format!(
+            "Griffo is still saving {name}"
+        )));
+        alert.setInformativeText(&NSString::from_str(SLOW_SAVE));
+        for (title, action) in [
+            ("Keep Waiting", sel!(keepWaiting:)),
+            ("Close Anyway", sel!(closeAnyway:)),
+        ] {
+            let button = alert.addButtonWithTitle(&NSString::from_str(title));
+            unsafe {
+                button.setTarget(Some(self));
+                button.setAction(Some(action));
+            }
+        }
+        alert.layout();
+        window.makeKeyAndOrderFront(None);
+        let none = std::ptr::null::<AnyObject>();
+        unsafe {
+            let _: () =
+                objc2::msg_send![&*window, beginSheet: &*alert.window(), completionHandler: none];
+        }
+        self.ivars().reader.borrow_mut().slow_save = Some(alert);
+    }
+
+    fn end_offer_to_close(&self) {
+        cancel_later(self, sel!(offerToClose:));
+        let (alert, window) = {
+            let mut s = self.ivars().reader.borrow_mut();
+            (s.slow_save.take(), s.window.clone())
+        };
+        if let (Some(alert), Some(window)) = (alert, window) {
+            window.endSheet(&alert.window());
+            alert.window().orderOut(None);
+        }
+    }
+
+    fn leave_slow_save(&self) {
+        self.end_offer_to_close();
+        let window = {
+            let mut s = self.ivars().reader.borrow_mut();
+            if s.saves.abandon() {
+                None
+            } else {
+                s.saves.after_save = Some(Leave::Quit);
+                s.window.clone()
+            }
+        };
+        match window {
+            Some(window) => window.orderOut(None),
+            None => NSApplication::sharedApplication(self.mtm()).terminate(None),
+        }
     }
 
     fn show_panel(&self, about: bool) {
