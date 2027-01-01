@@ -13,7 +13,7 @@ mod typeface;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fs::File,
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -102,6 +102,8 @@ struct Reader {
 }
 
 const PAGE_DELETION: bool = true;
+const MANY: usize = 10;
+const STEP: f64 = 22.0;
 
 enum Leave {
     Close,
@@ -200,12 +202,12 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(application:openFiles:))]
         fn application_openFiles(&self, sender: &NSApplication, filenames: &NSArray<NSString>) {
-            if let Some(path) = filenames.firstObject() {
-                self.open(PathBuf::from(path.to_string()));
-                sender.replyToOpenOrPrint(NSApplicationDelegateReply::Success);
+            let paths = filenames.to_vec().iter().map(|path| PathBuf::from(path.to_string())).collect();
+            sender.replyToOpenOrPrint(if self.open(paths, None) {
+                NSApplicationDelegateReply::Success
             } else {
-                sender.replyToOpenOrPrint(NSApplicationDelegateReply::Failure);
-            }
+                NSApplicationDelegateReply::Cancel
+            });
         }
 
         #[allow(non_snake_case)]
@@ -237,7 +239,7 @@ define_class!(
     impl App {
         #[unsafe(method(openDocument:))]
         fn open_document(&self, _: Option<&NSObject>) {
-            if let Some(path) = choose_file(self.mtm()) { self.open(path); }
+            self.open(choose_files(self.mtm()), None);
         }
 
         #[unsafe(method(showSettings:))]
@@ -324,16 +326,16 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(draggingEntered:))]
         fn draggingEntered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if dropped_file(sender).is_some() { NSDragOperation::Copy } else { NSDragOperation::None }
+            if dropped_files(sender).is_empty() { NSDragOperation::None } else { NSDragOperation::Copy }
         }
 
         #[allow(non_snake_case)]
         #[unsafe(method(performDragOperation:))]
         fn performDragOperation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            if let Some(path) = dropped_file(sender) {
-                self.request_open(path);
-                true
-            } else { false }
+            let paths = dropped_files(sender);
+            let accepted = !paths.is_empty();
+            with_app(|app| { app.open(paths, Some(self)); });
+            accepted
         }
     }
 
@@ -368,7 +370,7 @@ define_class!(
     impl Document {
         #[unsafe(method(openDocument:))]
         fn open_document(&self, _: Option<&NSObject>) {
-            if let Some(path) = choose_file(self.mtm()) { self.request_open(path); }
+            with_app(|app| { app.open(choose_files(self.mtm()), Some(self)); });
         }
 
         #[unsafe(method(revealDocument:))]
@@ -439,9 +441,7 @@ define_class!(
 );
 
 pub(crate) fn run() {
-    let path = arguments::files(std::env::args_os().skip(1))
-        .into_iter()
-        .next();
+    let paths = arguments::files(std::env::args_os().skip(1));
     autoreleasepool(|_| {
         let mtm = MainThreadMarker::new().unwrap();
         let app = NSApplication::sharedApplication(mtm);
@@ -456,9 +456,9 @@ pub(crate) fn run() {
         app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         prefs::apply_appearance(mtm);
         menus(&app, &delegate);
-        if let Some(path) = path {
+        if !paths.is_empty() {
             app.activate();
-            delegate.add().queue_open(path, None);
+            delegate.open(paths, None);
         }
         app.run();
         app.setDelegate(None);
@@ -509,11 +509,11 @@ fn each_document(f: impl Fn(&Document)) {
     });
 }
 
-fn choose_file(mtm: MainThreadMarker) -> Option<PathBuf> {
+fn choose_files(mtm: MainThreadMarker) -> Vec<PathBuf> {
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
-    panel.setAllowsMultipleSelection(false);
+    panel.setAllowsMultipleSelection(true);
     #[allow(deprecated)]
     panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[
         ns_string!("pdf"),
@@ -523,10 +523,16 @@ fn choose_file(mtm: MainThreadMarker) -> Option<PathBuf> {
         ns_string!("md"),
         ns_string!("markdown"),
     ])));
-    (panel.runModal() == NSModalResponseOK)
-        .then(|| panel.URL().and_then(|url| url.path()))
-        .flatten()
+    if panel.runModal() != NSModalResponseOK {
+        return Vec::new();
+    }
+    panel
+        .URLs()
+        .to_vec()
+        .iter()
+        .filter_map(|url| url.path())
         .map(|path| PathBuf::from(path.to_string()))
+        .collect()
 }
 
 fn pump(view: &NSView) {
@@ -686,7 +692,12 @@ impl App {
     }
 
     fn current(&self) -> Option<Retained<Document>> {
-        self.ivars().documents.borrow().last().cloned()
+        let documents = self.documents();
+        documents
+            .iter()
+            .rfind(|document| document.window().is_some())
+            .or(documents.last())
+            .cloned()
     }
 
     fn with_current(&self, f: impl FnOnce(&Document)) {
@@ -741,10 +752,32 @@ impl App {
         }
     }
 
-    fn open(&self, path: PathBuf) {
-        self.current()
-            .unwrap_or_else(|| self.add())
-            .request_open(path);
+    fn open(&self, paths: Vec<PathBuf>, into: Option<&Document>) -> bool {
+        let mut paths = distinct(paths);
+        if paths.is_empty() || (paths.len() > MANY && !self.confirm(paths.len())) {
+            return false;
+        }
+        let first = paths.remove(0);
+        if let Some(document) = into {
+            document.request_open(first);
+        } else {
+            self.current()
+                .unwrap_or_else(|| self.add())
+                .request_open(first);
+        }
+        for path in paths {
+            self.add().queue_open(path, None);
+        }
+        true
+    }
+
+    fn confirm(&self, count: usize) -> bool {
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&NSString::from_str(&format!("Open {count} files?")));
+        alert.setInformativeText(ns_string!("Each file opens in its own window."));
+        alert.addButtonWithTitle(ns_string!("Open"));
+        alert.addButtonWithTitle(ns_string!("Cancel"));
+        alert.runModal() == NSAlertFirstButtonReturn
     }
 
     fn may_quit(&self) -> bool {
@@ -1954,6 +1987,18 @@ impl Document {
             size.height,
         );
         let frame = restore.as_ref().map_or(frame, |restore| restore.frame);
+        let mut frame = frame;
+        if first_window {
+            with_app(|app| {
+                let last = app.current().and_then(|document| document.window());
+                if let Some(last) =
+                    last.filter(|last| !last.styleMask().contains(NSWindowStyleMask::FullScreen))
+                {
+                    frame = offset(frame, last.frame(), available);
+                }
+                app.raise(self);
+            });
+        }
         let window = existing.unwrap_or_else(|| {
             let window = unsafe {
                 NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -2169,14 +2214,20 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
-fn dropped_file(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
-    let value = sender
-        .draggingPasteboard()
-        .stringForType(unsafe { NSPasteboardTypeFileURL })?;
-    NSURL::URLWithString(&value)
-        .filter(|url| url.isFileURL())?
-        .path()
-        .map(|path| PathBuf::from(path.to_string()))
+fn dropped_files(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<PathBuf> {
+    let items = sender.draggingPasteboard().pasteboardItems();
+    items
+        .map(|items| items.to_vec())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| {
+            let value = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+            NSURL::URLWithString(&value)
+                .filter(|url| url.isFileURL())?
+                .path()
+                .map(|path| PathBuf::from(path.to_string()))
+        })
+        .collect()
 }
 
 fn file_url(path: &Path) -> Retained<NSURL> {
@@ -2273,6 +2324,27 @@ fn other_app(path: &Path) -> Option<String> {
         app.file_stem()
             .map(|name| name.to_string_lossy().into_owned())
     })?
+}
+
+fn distinct(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())))
+        .collect()
+}
+
+fn offset(frame: NSRect, last: NSRect, visible: NSRect) -> NSRect {
+    let (width, height) = (frame.size.width, frame.size.height);
+    let mut x = last.origin.x + STEP;
+    if x + width > visible.origin.x + visible.size.width {
+        x = visible.origin.x;
+    }
+    let mut y = last.origin.y + last.size.height - STEP - height;
+    if y < visible.origin.y {
+        y = visible.origin.y + visible.size.height - height;
+    }
+    rect(x, y, width, height)
 }
 
 fn widened(frame: NSRect, moved: f64, grown: f64) -> NSRect {
@@ -2426,6 +2498,35 @@ mod tests {
         assert_eq!(room.part(SIDEBAR), (room, SIDEBAR));
         let frame = rect(100., 50., 680., 912.);
         assert_eq!(widened(widened(frame, 100., 240.), -100., -240.), frame);
+    }
+
+    #[test]
+    fn new_windows_step_away_from_the_last_one_and_stay_on_screen() {
+        let screen = rect(0., 0., 1600., 1000.);
+        let first = rect(460., 44., 680., 912.);
+        let mut last = first;
+        let mut corners = vec![(460., 44.)];
+        for _ in 0..40 {
+            last = offset(first, last, screen);
+            assert_eq!(last.size, first.size);
+            assert!(last.origin.x >= 0. && last.origin.x + 680. <= 1600.);
+            assert!(last.origin.y >= 0. && last.origin.y + 912. <= 1000.);
+            assert!(!corners.contains(&(last.origin.x, last.origin.y)));
+            corners.push((last.origin.x, last.origin.y));
+        }
+    }
+
+    #[test]
+    fn a_file_listed_twice_opens_once() {
+        let folder = std::env::temp_dir();
+        let missing = PathBuf::from("/missing/a.pdf");
+        let paths = vec![
+            folder.clone(),
+            missing.clone(),
+            folder.join("."),
+            missing.clone(),
+        ];
+        assert_eq!(distinct(paths), [folder, missing]);
     }
 
     #[test]
