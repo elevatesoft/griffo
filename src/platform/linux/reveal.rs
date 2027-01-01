@@ -90,8 +90,9 @@ unsafe extern "C" fn snapshot(stage: *mut gtk::GtkWidget, snapshot: *mut gtk::Gt
     }
 }
 
-/// GTK's software renderer leaves a see-through line where a partial redraw ends between two
-/// device pixels. An invisible node that differs each time makes it redraw the window.
+/// GTK's software renderer and its first OpenGL one leave a see-through line where a partial
+/// redraw ends between two device pixels. An invisible node that differs each time makes them
+/// redraw the window.
 unsafe fn redraw_all(stage: *mut gtk::GtkWidget, shell: &Shell, snapshot: *mut gtk::GtkSnapshot) {
     unsafe {
         let Some(area) = shell.client_area().filter(|area| area.scale.fract() != 0.0) else {
@@ -99,8 +100,9 @@ unsafe fn redraw_all(stage: *mut gtk::GtkWidget, shell: &Shell, snapshot: *mut g
         };
         let renderer = gtk::gtk_native_get_renderer(shell.window.cast());
         if renderer.is_null()
-            || CStr::from_ptr(gobject_sys::g_type_name_from_instance(renderer.cast()))
-                != c"GskCairoRenderer"
+            || ![c"GskCairoRenderer", c"GskGLRenderer"].contains(&CStr::from_ptr(
+                gobject_sys::g_type_name_from_instance(renderer.cast()),
+            ))
         {
             return;
         }
