@@ -124,55 +124,156 @@ unsafe fn redraw_all(stage: *mut gtk::GtkWidget, shell: &Shell, snapshot: *mut g
 }
 
 /// Draws the window in pieces, so that a piece the circle hasn't reached or has passed is drawn
-/// as it is without a reveal. Composing the two scenes softens the window's round corners.
+/// as it is without a reveal. Only the soft pixels at the window's edge need the old scene cut
+/// out, which blurs text at a fractional scale.
+///
+/// At a fractional scale a piece can end inside a device pixel and let a little of the old scene
+/// through there. So the soft pieces come first, then the old scene in the opaque middle, and
+/// last the circle there, a pixel wider.
 unsafe fn draw_pieces(
     snapshot: *mut gtk::GtkSnapshot,
     old: *mut gsk4_sys::GskRenderNode,
     area: ClientArea,
-    (x, y): (f64, f64),
+    center: (f64, f64),
     radius: f64,
     draw_new: impl Fn(),
 ) {
-    for [left, top, right, bottom] in pieces(area) {
-        let near = (left - x).max(x - right).max(0.0);
-        let near = near.hypot((top - y).max(y - bottom).max(0.0));
-        let far = (x - left).max(right - x).hypot((y - top).max(bottom - y));
-        let pixel = 1.0 / area.scale;
-        unsafe {
-            let mut piece = mem::zeroed::<gsk4_sys::GskRoundedRect>().bounds;
-            piece.origin.x = left as f32;
-            piece.origin.y = top as f32;
-            piece.size.width = (right - left) as f32;
-            piece.size.height = (bottom - top) as f32;
-            gtk::gtk_snapshot_push_clip(snapshot, &piece);
-            if near > radius + pixel {
-                gtk::gtk_snapshot_append_node(snapshot, old);
-            } else if far < radius - pixel {
-                draw_new();
-            } else {
-                compose(snapshot, old, (x, y), radius, &draw_new);
-            }
-            gtk::gtk_snapshot_pop(snapshot);
+    let pixel = 1.0 / area.scale;
+    let clipped = |piece: [f64; 4], draw: &dyn Fn()| unsafe {
+        gtk::gtk_snapshot_push_clip(snapshot, &rect(piece).bounds);
+        draw();
+        gtk::gtk_snapshot_pop(snapshot);
+    };
+    let draw_old = || unsafe { gtk::gtk_snapshot_append_node(snapshot, old) };
+    let edges = edges(area).into_iter().enumerate();
+    let edges = edges.flat_map(|(index, edge)| cut(edge, index > 1, center, radius, pixel));
+    for piece in corners(area).into_iter().chain(edges) {
+        clipped(piece, &|| match side(piece, center, radius, pixel) {
+            Side::Inside => draw_new(),
+            Side::Outside => draw_old(),
+            Side::Rim => unsafe { compose(snapshot, old, center, radius, &draw_new) },
+        });
+    }
+    let wide = opaque_pieces(area).map(|[left, top, right, bottom]| {
+        [left - pixel, top - pixel, right + pixel, bottom + pixel]
+    });
+    for (piece, wide) in opaque_pieces(area).into_iter().zip(wide) {
+        if side(wide, center, radius, pixel) != Side::Inside {
+            clipped(piece, &draw_old);
+        }
+    }
+    for wide in wide {
+        match side(wide, center, radius, pixel) {
+            Side::Inside => clipped(wide, &draw_new),
+            Side::Outside => {}
+            Side::Rim => clipped(wide, &|| unsafe {
+                draw_circle(snapshot, center, radius, &draw_new);
+            }),
         }
     }
 }
 
-/// The four corners and what lies between them, as left, top, right and bottom. They meet on
-/// whole device pixels.
-fn pieces(area: ClientArea) -> [[f64; 4]; 7] {
+#[derive(PartialEq)]
+enum Side {
+    Inside,
+    Outside,
+    Rim,
+}
+
+fn side([left, top, right, bottom]: [f64; 4], (x, y): (f64, f64), radius: f64, pixel: f64) -> Side {
+    let near = (left - x).max(x - right).max(0.0);
+    let near = near.hypot((top - y).max(y - bottom).max(0.0));
+    let far = (x - left).max(right - x).hypot((y - top).max(bottom - y));
+    if far < radius - pixel {
+        Side::Inside
+    } else if near > radius + pixel {
+        Side::Outside
+    } else {
+        Side::Rim
+    }
+}
+
+/// The window without its round corners and its last two device pixels on each side, as left,
+/// top, right and bottom. The pieces overlap by a device pixel or more.
+fn opaque_pieces(area: ClientArea) -> [[f64; 4]; 3] {
     let corner = (CORNER * area.scale).ceil();
     let (width, height) = (f64::from(area.pixel_width), f64::from(area.pixel_height));
     let (right, bottom) = (width - corner, height - corner);
     [
-        [0.0, 0.0, corner, corner],
-        [corner, 0.0, right, corner],
-        [right, 0.0, width, corner],
-        [0.0, corner, width, bottom],
-        [0.0, bottom, corner, height],
-        [corner, bottom, right, height],
-        [right, bottom, width, height],
+        [corner - 1.0, 2.0, right + 1.0, corner + 1.0],
+        [2.0, corner - 1.0, width - 2.0, bottom + 1.0],
+        [corner - 1.0, bottom - 1.0, right + 1.0, height - 2.0],
     ]
     .map(|piece| piece.map(|edge| edge / area.scale))
+}
+
+/// The round corners. They reach past the window, as cutting a soft edge where it ends would
+/// soften it twice.
+fn corners(area: ClientArea) -> [[f64; 4]; 4] {
+    let corner = (CORNER * area.scale).ceil();
+    let (width, height) = (f64::from(area.pixel_width), f64::from(area.pixel_height));
+    [
+        [-2.0, -2.0, corner, corner],
+        [width - corner, -2.0, width + 2.0, corner],
+        [-2.0, height - corner, corner, height + 2.0],
+        [width - corner, height - corner, width + 2.0, height + 2.0],
+    ]
+    .map(|piece| piece.map(|edge| edge / area.scale))
+}
+
+/// The window's top, bottom, left and right edges between the corners.
+fn edges(area: ClientArea) -> [[f64; 4]; 4] {
+    let corner = (CORNER * area.scale).ceil();
+    let (width, height) = (f64::from(area.pixel_width), f64::from(area.pixel_height));
+    let (right, bottom) = (width - corner, height - corner);
+    [
+        [corner - 1.0, -2.0, right + 1.0, 3.0],
+        [corner - 1.0, height - 3.0, right + 1.0, height + 2.0],
+        [-2.0, corner - 1.0, 3.0, bottom + 1.0],
+        [width - 3.0, corner - 1.0, width + 2.0, bottom + 1.0],
+    ]
+    .map(|piece| piece.map(|edge| edge / area.scale))
+}
+
+/// Cuts an edge of the window where the circle's rim crosses it, as a mask softens the edge a
+/// second time at a fractional scale. The parts overlap by a device pixel.
+fn cut(
+    [left, top, right, bottom]: [f64; 4],
+    upright: bool,
+    (x, y): (f64, f64),
+    radius: f64,
+    pixel: f64,
+) -> impl Iterator<Item = [f64; 4]> {
+    let (across, start, end, along) = if upright {
+        ((left - x, right - x), top, bottom, y)
+    } else {
+        ((top - y, bottom - y), left, right, x)
+    };
+    let near = across.0.max(-across.1).max(0.0);
+    let far = across.1.max(-across.0);
+    let reach =
+        |radius: f64, distance: f64| (radius * radius - distance * distance).max(0.0).sqrt();
+    let outer = reach(radius + 2.0 * pixel, near);
+    let inner = reach((radius - 2.0 * pixel).max(0.0), far).min(outer);
+    let at = |position: f64| ((position / pixel).round() * pixel).clamp(start, end);
+    let cuts = [
+        start,
+        at(along - outer),
+        at(along - inner),
+        at(along + inner),
+        at(along + outer),
+        end,
+    ];
+    (0..5)
+        .filter(move |&part| cuts[part] < cuts[part + 1])
+        .map(move |part| {
+            let (from, to) = (cuts[part], (cuts[part + 1] + pixel).min(end));
+            if upright {
+                [left, from, right, to]
+            } else {
+                [from, top, to, bottom]
+            }
+        })
 }
 
 /// Clips the new scene to the circle and cuts the old one out just inside its rim. No soft
@@ -185,19 +286,7 @@ unsafe fn compose(
     draw_new: impl FnOnce(),
 ) {
     unsafe {
-        let circle = |radius: f64| {
-            let mut circle: gsk4_sys::GskRoundedRect = mem::zeroed();
-            circle.bounds.origin.x = (x - radius) as f32;
-            circle.bounds.origin.y = (y - radius) as f32;
-            circle.bounds.size.width = (radius * 2.0) as f32;
-            circle.bounds.size.height = (radius * 2.0) as f32;
-            for corner in &mut circle.corner {
-                corner.width = radius as f32;
-                corner.height = radius as f32;
-            }
-            circle
-        };
-        let hole = circle((radius - RIM).max(0.0));
+        let hole = circle((x, y), (radius - RIM).max(0.0));
         if radius > RIM {
             gtk::gtk_snapshot_push_mask(snapshot, gsk4_sys::GSK_MASK_MODE_INVERTED_ALPHA);
             gtk::gtk_snapshot_push_rounded_clip(snapshot, &hole);
@@ -218,16 +307,49 @@ unsafe fn compose(
         if radius <= 0.0 {
             return;
         }
-        gtk::gtk_snapshot_push_rounded_clip(snapshot, &circle(radius));
+        draw_circle(snapshot, (x, y), radius, draw_new);
+    }
+}
+
+unsafe fn draw_circle(
+    snapshot: *mut gtk::GtkSnapshot,
+    center: (f64, f64),
+    radius: f64,
+    draw_new: impl FnOnce(),
+) {
+    unsafe {
+        gtk::gtk_snapshot_push_rounded_clip(snapshot, &circle(center, radius));
         draw_new();
         // GTK's first OpenGL renderer keeps the picture of an unchanged scene, cut to an older
         // circle, and leaves a gap. An invisible node makes the scene new in each frame.
         let clear: gdk::GdkRGBA = mem::zeroed();
-        let node = gsk4_sys::gsk_color_node_new(&clear, &circle(1.0).bounds).cast();
+        let node = gsk4_sys::gsk_color_node_new(&clear, &circle(center, 1.0).bounds).cast();
         gtk::gtk_snapshot_append_node(snapshot, node);
         gsk4_sys::gsk_render_node_unref(node);
         gtk::gtk_snapshot_pop(snapshot);
     }
+}
+
+fn rect([left, top, right, bottom]: [f64; 4]) -> gsk4_sys::GskRoundedRect {
+    let mut rect: gsk4_sys::GskRoundedRect = unsafe { mem::zeroed() };
+    rect.bounds.origin.x = left as f32;
+    rect.bounds.origin.y = top as f32;
+    rect.bounds.size.width = (right - left) as f32;
+    rect.bounds.size.height = (bottom - top) as f32;
+    rect
+}
+
+fn circle((x, y): (f64, f64), radius: f64) -> gsk4_sys::GskRoundedRect {
+    let mut circle: gsk4_sys::GskRoundedRect = unsafe { mem::zeroed() };
+    circle.bounds.origin.x = (x - radius) as f32;
+    circle.bounds.origin.y = (y - radius) as f32;
+    circle.bounds.size.width = (radius * 2.0) as f32;
+    circle.bounds.size.height = (radius * 2.0) as f32;
+    for corner in &mut circle.corner {
+        corner.width = radius as f32;
+        corner.height = radius as f32;
+    }
+    circle
 }
 
 pub(super) fn progress(elapsed: f64) -> f64 {
@@ -254,24 +376,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_pieces_cover_every_pixel_once() {
-        for scale in [1.0, 1.25, 1.5, 2.0] {
+    fn the_pieces_cover_the_window_and_keep_its_edge_apart() {
+        for (scale, radius) in [(1.0, 0.0), (1.25, 205.0), (1.5, 681.0), (2.0, 1300.0)] {
             let area = ClientArea::new(681, 927, scale).unwrap();
-            let size = (area.pixel_width as usize, area.pixel_height as usize);
-            let mut drawn = vec![0; size.0 * size.1];
-            for piece in pieces(area) {
-                let [left, top, right, bottom] = piece.map(|edge| {
-                    let pixel = edge * scale;
-                    assert!((pixel - pixel.round()).abs() < 1e-6, "{scale}x {piece:?}");
-                    pixel.round() as usize
-                });
-                for y in top..bottom {
-                    for x in left..right {
-                        drawn[y * size.0 + x] += 1;
+            let (width, height) = (area.pixel_width as usize, area.pixel_height as usize);
+            let (center, pixel) = ((28.0, 23.0), 1.0 / scale);
+            let edges = edges(area).into_iter().enumerate();
+            let edges = edges.flat_map(|(at, edge)| cut(edge, at > 1, center, radius, pixel));
+            let soft = corners(area).into_iter().chain(edges);
+            let opaque = opaque_pieces(area).into_iter().map(|piece| (piece, true));
+            let mut drawn = vec![(0, 0); width * height];
+            for (piece, opaque) in opaque.chain(soft.map(|piece| (piece, false))) {
+                let [left, top, right, bottom] =
+                    piece.map(|edge| (edge * scale).round().max(0.0) as usize);
+                for y in top..bottom.min(height) {
+                    for x in left..right.min(width) {
+                        let pixel = &mut drawn[y * width + x];
+                        if opaque {
+                            pixel.0 += 1;
+                        } else {
+                            pixel.1 += 1;
+                        }
                     }
                 }
             }
-            assert!(drawn.iter().all(|&times| times == 1), "{scale}x");
+            for (at, &(opaque, soft)) in drawn.iter().enumerate() {
+                let (x, y) = (at % width, at / width);
+                assert!(opaque + soft > 0, "{scale}x ({x}, {y})");
+                if x.min(width - 1 - x).min(y).min(height - 1 - y) < 2 {
+                    assert_eq!(opaque, 0, "{scale}x ({x}, {y})");
+                }
+            }
         }
     }
 
