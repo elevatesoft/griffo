@@ -1,7 +1,9 @@
+mod code;
 pub(super) mod editing;
 mod errors;
 mod findbar;
 mod flow;
+mod formula;
 mod pdf;
 mod sidebar;
 
@@ -441,6 +443,8 @@ impl Reader {
         unsafe {
             if gtk::gtk_widget_get_visible(self.flow.scroll) != 0 {
                 let status = self.flow.find(text, true);
+                let theme = theme(shell);
+                self.flow.formula_colors(theme, marks(shell, theme));
                 self.findbar.status(&status);
                 return;
             }
@@ -514,6 +518,8 @@ impl Reader {
         unsafe {
             if gtk::gtk_widget_get_visible(self.flow.scroll) != 0 {
                 let status = self.flow.step(forward);
+                let theme = theme(shell);
+                self.flow.formula_colors(theme, marks(shell, theme));
                 self.findbar.status(&status);
                 return;
             }

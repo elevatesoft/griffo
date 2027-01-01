@@ -1,7 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
-    ffi::{CString, c_void},
+    ffi::{CStr, CString, c_void},
     mem::MaybeUninit,
     ptr,
 };
@@ -14,12 +14,14 @@ use crate::{
     colors::{self, Marks, Rgb},
     document::{
         OutlineEntry, Theme,
-        flow::{Alignment, Block, FlowDoc, Inline, Paragraph, Picture, RunStyle},
+        flow::{
+            Alignment, Block, FlowDoc, Format, Inline, Math, Paragraph, Picture, RunStyle, Token,
+        },
     },
     find::FlowFind,
 };
 
-use super::{Shell, connect, css, marks, theme};
+use super::{Shell, code, connect, css, formula, marks, theme};
 
 type TextRange = (usize, usize);
 
@@ -37,6 +39,12 @@ pub(super) struct Flow {
     paragraphs: RefCell<HashMap<[i32; 7], *mut gtk::GtkTextTag>>,
     idle: Cell<u32>,
     paper: Cell<f64>,
+    width: Cell<i32>,
+    code: Cell<bool>,
+    code_continues: Cell<bool>,
+    code_lines: RefCell<HashMap<i32, *mut gtk::GtkTextTag>>,
+    formulas: RefCell<Vec<formula::Item>>,
+    hidden: *mut gtk::GtkTextTag,
 }
 
 /// Document lengths are points, 72 to an inch. The window has 96 pixels to an inch.
@@ -50,6 +58,7 @@ struct Style {
     script: i8,
     color: Option<u32>,
     background: Option<u32>,
+    token: Option<Token>,
 }
 
 impl Style {
@@ -62,10 +71,13 @@ impl Style {
                 | (u8::from(run.underline) << 2)
                 | (u8::from(run.strike) << 3)
                 | (u8::from(run.monospace) << 4)
-                | (u8::from(run.small_caps) << 5),
+                | (u8::from(run.small_caps) << 5)
+                | (u8::from(run.muted) << 6)
+                | (u8::from(run.semibold) << 7),
             script: run.script,
             color: run.color,
             background: run.background,
+            token: run.token,
         }
     }
 }
@@ -97,6 +109,13 @@ impl Flow {
             gtk::gtk_widget_set_opacity(monitor, 0.);
             gtk::gtk_overlay_add_overlay(viewport.cast(), monitor);
             let buffer = gtk::gtk_text_view_get_buffer(view.cast());
+            let hidden = tag(buffer);
+            gobject_sys::g_object_set(
+                hidden.cast(),
+                c"invisible".as_ptr(),
+                1_i32,
+                ptr::null::<i8>(),
+            );
             Self {
                 scroll,
                 view: view.cast(),
@@ -109,6 +128,12 @@ impl Flow {
                 current: tag(buffer),
                 idle: Cell::new(0),
                 paper: Cell::new(576.),
+                width: Cell::new(576),
+                code: Cell::new(false),
+                code_continues: Cell::new(false),
+                code_lines: RefCell::default(),
+                formulas: RefCell::default(),
+                hidden,
                 monitor,
                 paragraphs: RefCell::default(),
             }
@@ -124,6 +149,7 @@ impl Flow {
                 shell
             );
             connect!(self.monitor, c"resize", resized, shell);
+            connect!(self.view, c"copy-clipboard", copy, shell);
             gtk::gtk_scrolled_window_set_overlay_scrolling(self.scroll.cast(), 1);
             gtk::gtk_scrolled_window_set_propagate_natural_width(self.scroll.cast(), 0);
         }
@@ -142,12 +168,17 @@ impl Flow {
             self.parts.borrow_mut().clear();
             self.headings.borrow_mut().clear();
             self.find.replace(None);
+            self.formulas.borrow_mut().clear();
+            self.code_continues.set(false);
             gtk::gtk_text_buffer_set_text(self.buffer, c"".as_ptr(), 0);
             let table = gtk::gtk_text_buffer_get_tag_table(self.buffer);
             for tag in self.tags.borrow_mut().drain().map(|(_, tag)| tag) {
                 gtk::gtk_text_tag_table_remove(table, tag);
             }
             for tag in self.paragraphs.borrow_mut().drain().map(|(_, tag)| tag) {
+                gtk::gtk_text_tag_table_remove(table, tag);
+            }
+            for tag in self.code_lines.borrow_mut().drain().map(|(_, tag)| tag) {
                 gtk::gtk_text_tag_table_remove(table, tag);
             }
         }
@@ -157,6 +188,25 @@ impl Flow {
         unsafe {
             self.parts.borrow_mut().extend(doc.blocks);
             if gtk::gtk_widget_get_visible(self.scroll) == 0 {
+                let markdown = matches!(
+                    shell
+                        .reader
+                        .state
+                        .borrow()
+                        .path
+                        .as_deref()
+                        .and_then(Format::for_path),
+                    Some(Format::Markdown)
+                );
+                self.code.set(doc.code);
+                for (enabled, class) in [(doc.code, c"code-paper"), (markdown, c"markdown-paper")] {
+                    if enabled {
+                        css(self.view.cast(), class);
+                    } else {
+                        gtk::gtk_widget_remove_css_class(self.view.cast(), class.as_ptr());
+                    }
+                }
+                gtk::gtk_text_view_set_top_margin(self.view, if doc.code { 20 } else { 64 });
                 self.paper
                     .set(doc.width.map_or(576., |width| width * PX).clamp(360., 900.));
                 gtk::gtk_widget_set_visible(self.scroll, 1);
@@ -211,13 +261,26 @@ impl Flow {
     pub unsafe fn resize(&self) {
         unsafe {
             let width = f64::from(gtk::gtk_widget_get_width(self.scroll));
-            let inset = ((width - self.paper.get()) / 2.).max(24.).round() as i32;
+            if width <= 0. {
+                return;
+            }
+            let inset = if self.code.get() {
+                44
+            } else {
+                ((width - self.paper.get()) / 2.).max(24.).round() as i32
+            };
             if gtk::gtk_text_view_get_left_margin(self.view) != inset {
                 let start = self.visible_start();
                 gtk::gtk_text_view_set_left_margin(self.view, inset);
                 gtk::gtk_text_view_set_right_margin(self.view, inset);
                 if start > 0 {
                     self.reveal(start);
+                }
+            }
+            let column = (width as i32 - 2 * inset).max(1);
+            if self.width.replace(column) != column {
+                for item in self.formulas.borrow().iter() {
+                    item.resize(column);
                 }
             }
         }
@@ -256,9 +319,57 @@ impl Flow {
         }
     }
 
+    unsafe fn code_layout(&self, (start, end): TextRange, source: &str, continues: bool) {
+        unsafe {
+            let mut at = start;
+            let mut partial = self.code_continues.replace(continues);
+            for line in source.split_inclusive('\n') {
+                let next = at + line.chars().count();
+                if !partial {
+                    let hang = crate::document::flow::hanging_columns(line).min(24) as i32;
+                    let mut lines = self.code_lines.borrow_mut();
+                    let line_tag = *lines.entry(hang).or_insert_with(|| {
+                        let (column, height) = code::metrics(self.view);
+                        let step = column * crate::document::flow::TAB as i32;
+                        let tabs = pango::pango_tab_array_new(2, 0);
+                        pango::pango_tab_array_set_tab(tabs, 0, pango::PANGO_TAB_LEFT, step);
+                        pango::pango_tab_array_set_tab(tabs, 1, pango::PANGO_TAB_LEFT, step * 2);
+                        let line = tag(self.buffer);
+                        gobject_sys::g_object_set(
+                            line.cast(),
+                            c"indent".as_ptr(),
+                            -(column * hang / pango::PANGO_SCALE),
+                            c"tabs".as_ptr(),
+                            tabs,
+                            c"line-height".as_ptr(),
+                            height,
+                            ptr::null::<i8>(),
+                        );
+                        pango::pango_tab_array_free(tabs);
+                        line
+                    });
+                    self.apply(line_tag, (at, next.min(end)));
+                }
+                partial = false;
+                at = next;
+            }
+        }
+    }
+
     unsafe fn paragraph(&self, paragraph: Paragraph, theme: Theme) {
         unsafe {
-            let start = gtk::gtk_text_buffer_get_char_count(self.buffer) as usize;
+            let start = self.end();
+            let listing = self.code.get() || paragraph.runs.iter().any(|r| r.style.token.is_some());
+            let mut source = listing.then(|| code::source(&paragraph.runs));
+            if let Some(source) = &source {
+                self.headings
+                    .borrow_mut()
+                    .extend(paragraph.names.into_iter().map(|name| OutlineEntry {
+                        page: Some(start + code::character_offset(source, name.offset)),
+                        depth: usize::from(name.level),
+                        title: name.title,
+                    }));
+            }
             if let Some(level) = paragraph.heading {
                 let title = paragraph
                     .runs
@@ -288,9 +399,33 @@ impl Flow {
                 .fold(1., f64::max);
             for run in paragraph.runs {
                 let from = gtk::gtk_text_buffer_get_char_count(self.buffer) as usize;
+                let mut run_style = run.style;
                 match run.content {
                     Inline::Text(text) => self.insert(&text),
-                    Inline::Math(math) => self.insert(&math.source),
+                    Inline::Math(math) => {
+                        let inset = ((paragraph.style.left + paragraph.style.right) * PX) as i32;
+                        match formula::Item::new(math, from, self.width.get(), inset, theme) {
+                            Ok(item) => {
+                                let mut iter = self.iter(from);
+                                let anchor = gtk::gtk_text_buffer_create_child_anchor(
+                                    self.buffer,
+                                    &mut iter,
+                                );
+                                gtk::gtk_text_view_add_child_at_anchor(
+                                    self.view,
+                                    item.widget,
+                                    anchor,
+                                );
+                                self.insert(item.source());
+                                self.apply(self.hidden, (from + 1, self.end()));
+                                self.formulas.borrow_mut().push(item);
+                            }
+                            Err(math) => {
+                                self.insert(&math.source);
+                                run_style = Math::source_style(&run_style, math.display);
+                            }
+                        }
+                    }
                     Inline::Image(image) => {
                         let texture = match image.data {
                             Picture::Memory(data) => {
@@ -333,17 +468,36 @@ impl Flow {
                 }
                 let to = gtk::gtk_text_buffer_get_char_count(self.buffer) as usize;
                 if from < to {
-                    let style = Style::new(&run.style);
-                    let mut tags = self.tags.borrow_mut();
-                    if tags.len() < 512 || tags.contains_key(&style) {
-                        let value = *tags
-                            .entry(style)
-                            .or_insert_with_key(|style| self.style_tag(style, theme));
-                        self.apply(value, (from, to));
-                    }
+                    self.apply_style(&run_style, theme, (from, to));
                 }
             }
-            self.insert("\n");
+            let continues = self.code.get() && paragraph.continues;
+            if !continues {
+                let from = self.end();
+                self.insert("\n");
+                if let Some(source) = &mut source {
+                    self.apply_style(
+                        &RunStyle {
+                            size: 9.75,
+                            monospace: true,
+                            token: Some(Token::Text),
+                            ..RunStyle::default()
+                        },
+                        theme,
+                        (from, from + 1),
+                    );
+                    source.push('\n');
+                }
+            }
+            if self.code.get() {
+                if let Some(source) = source {
+                    self.code_layout((start, self.end()), &source, continues);
+                }
+                return;
+            }
+            if let Some(source) = &source {
+                self.code_layout((start, self.end()), source, false);
+            }
             let style = paragraph.style;
             // GTK takes line height as a share of the font's own, near 1.15 of its size.
             let line = match (style.line_height, style.line_multiple) {
@@ -399,12 +553,18 @@ impl Flow {
                                 *left,
                                 c"right-margin".as_ptr(),
                                 *right,
-                                c"indent".as_ptr(),
-                                *first,
                                 c"line-height".as_ptr(),
                                 f64::from(*line) / 1000.,
                                 ptr::null::<std::ffi::c_char>(),
                             );
+                            if *first != 0 {
+                                gobject_sys::g_object_set(
+                                    tag.cast(),
+                                    c"indent".as_ptr(),
+                                    *first,
+                                    ptr::null::<i8>(),
+                                );
+                            }
                             tag
                         },
                     );
@@ -440,10 +600,25 @@ impl Flow {
         }
     }
 
+    unsafe fn apply_style(&self, run: &RunStyle, theme: Theme, range: TextRange) {
+        unsafe {
+            let style = Style::new(run);
+            let mut tags = self.tags.borrow_mut();
+            if tags.len() < 512 || tags.contains_key(&style) {
+                let value = *tags
+                    .entry(style)
+                    .or_insert_with_key(|style| self.style_tag(style, theme));
+                self.apply(value, range);
+            }
+        }
+    }
+
     unsafe fn style_tag(&self, style: &Style, theme: Theme) -> *mut gtk::GtkTextTag {
         unsafe {
             let tag = tag(self.buffer);
-            let family = if style.flags & 16 != 0 {
+            let family = if style.token.is_some() {
+                Some(code::family(self.view).to_owned())
+            } else if style.flags & 16 != 0 {
                 Some(c"monospace".to_owned())
             } else {
                 style
@@ -464,7 +639,13 @@ impl Flow {
                 c"size-points".as_ptr(),
                 f64::from(style.size) / 100.,
                 c"weight".as_ptr(),
-                if style.flags & 1 != 0 { 700_i32 } else { 400 },
+                if style.flags & 1 != 0 {
+                    700_i32
+                } else if style.flags & 128 != 0 {
+                    600
+                } else {
+                    400
+                },
                 c"style".as_ptr(),
                 if style.flags & 2 != 0 {
                     pango::PANGO_STYLE_ITALIC
@@ -489,6 +670,14 @@ impl Flow {
                 i32::from(style.script).clamp(-1, 1) * pango::PANGO_SCALE * 3,
                 ptr::null::<std::ffi::c_char>(),
             );
+            if style.token.is_some() {
+                gobject_sys::g_object_set(
+                    tag.cast(),
+                    c"font-features".as_ptr(),
+                    c"calt=1".as_ptr(),
+                    ptr::null::<i8>(),
+                );
+            }
             self.style_color(tag, style, theme);
             tag
         }
@@ -496,6 +685,11 @@ impl Flow {
 
     unsafe fn style_color(&self, tag: *mut gtk::GtkTextTag, style: &Style, theme: Theme) {
         unsafe {
+            if let Some(token) = style.token {
+                rgba(tag, c"foreground-rgba", colors::code(token, theme));
+            } else if style.flags & 64 != 0 {
+                rgba(tag, c"foreground-rgba", colors::secondary(theme));
+            }
             for (value, property, foreground) in [
                 (style.color, c"foreground-rgba", true),
                 (style.background, c"background-rgba", false),
@@ -528,6 +722,93 @@ impl Flow {
             rgba(self.current, c"background-rgba", marks.accent);
             rgba(self.current, c"foreground-rgba", colors::paper(theme));
         }
+        unsafe { self.formula_colors(theme, marks) }
+    }
+
+    pub(super) unsafe fn formula_colors(&self, theme: Theme, marks: Marks) {
+        unsafe {
+            let find = self.find.borrow();
+            for item in self.formulas.borrow().iter() {
+                let highlight = find.as_ref().and_then(|find| {
+                    let hits = &find.hits;
+                    let next = hits.partition_point(|&(_, end)| end <= item.from);
+                    if hits
+                        .get(find.current)
+                        .is_some_and(|&(start, end)| start < item.to && item.from < end)
+                    {
+                        Some((marks.accent, colors::paper(theme)))
+                    } else if hits.get(next).is_some_and(|&(start, _)| start < item.to) {
+                        Some((marks.select, marks.select_ink))
+                    } else {
+                        None
+                    }
+                });
+                item.colors(theme, highlight);
+            }
+        }
+    }
+
+    unsafe fn copy(&self) -> bool {
+        unsafe {
+            let mut a = MaybeUninit::uninit();
+            let mut b = MaybeUninit::uninit();
+            if gtk::gtk_text_buffer_get_selection_bounds(
+                self.buffer,
+                a.as_mut_ptr(),
+                b.as_mut_ptr(),
+            ) == 0
+            {
+                return false;
+            }
+            let from = gtk::gtk_text_iter_get_offset(a.as_ptr()) as usize;
+            let to = gtk::gtk_text_iter_get_offset(b.as_ptr()) as usize;
+            let items = self.formulas.borrow();
+            let first = items.partition_point(|item| item.to <= from);
+            if items.get(first).is_none_or(|item| item.from >= to) {
+                return false;
+            }
+            let mut text = String::new();
+            let mut at = from;
+            for item in items[first..].iter().take_while(|item| item.from < to) {
+                self.copy_text(&mut text, at, item.from);
+                text.push_str(item.source());
+                at = item.to;
+            }
+            self.copy_text(&mut text, at, to);
+            if let Ok(text) = CString::new(text) {
+                gdk::gdk_clipboard_set_text(
+                    gtk::gtk_widget_get_clipboard(self.view.cast()),
+                    text.as_ptr(),
+                );
+                return true;
+            }
+            false
+        }
+    }
+
+    unsafe fn copy_text(&self, text: &mut String, from: usize, to: usize) {
+        if from < to {
+            unsafe {
+                let part =
+                    gtk::gtk_text_buffer_get_text(self.buffer, &self.iter(from), &self.iter(to), 0);
+                if !part.is_null() {
+                    text.push_str(&CStr::from_ptr(part).to_string_lossy());
+                    glib_sys::g_free(part.cast());
+                }
+            }
+        }
+    }
+
+    fn formula_start(&self, offset: usize) -> usize {
+        let items = self.formulas.borrow();
+        items
+            .get(items.partition_point(|item| item.to <= offset))
+            .filter(|item| item.from < offset)
+            .map_or(offset, |item| item.from)
+    }
+
+    unsafe fn end(&self) -> usize {
+        unsafe { gtk::gtk_text_buffer_get_char_count(self.buffer) as usize }
     }
 
     unsafe fn iter(&self, offset: usize) -> gtk::GtkTextIter {
@@ -615,7 +896,7 @@ impl Flow {
             if let Some(&hit) = find.hits.get(find.current) {
                 self.apply(self.current, hit);
                 if reveal {
-                    self.reveal(hit.0);
+                    self.reveal(self.formula_start(hit.0));
                 }
             }
         }
@@ -635,7 +916,7 @@ impl Flow {
                 }
                 if let Some(hit) = find.step(forward) {
                     self.apply(self.current, hit);
-                    self.reveal(hit.0);
+                    self.reveal(self.formula_start(hit.0));
                 }
                 find.status()
             } else {
@@ -685,7 +966,10 @@ unsafe extern "C" fn append_blocks(data: *mut c_void) -> i32 {
             return 1;
         }
         let headings = flow.headings.borrow().clone();
-        shell.reader.sidebar.set_outline(headings);
+        shell
+            .reader
+            .sidebar
+            .set_flow_outline(headings, flow.code.get());
         shell.reader.sidebar.follow(flow.top_offset());
         let query = flow.find.borrow().as_ref().map(|find| find.query.clone());
         if let Some(query) = query {
@@ -707,4 +991,12 @@ unsafe extern "C" fn scrolled(_: *mut gtk::GtkAdjustment, data: *mut c_void) {
 
 unsafe extern "C" fn resized(_: *mut gtk::GtkDrawingArea, _: i32, _: i32, data: *mut c_void) {
     unsafe { (*data.cast::<Shell>()).reader.flow.resize() }
+}
+
+unsafe extern "C" fn copy(view: *mut gtk::GtkTextView, data: *mut c_void) {
+    unsafe {
+        if (*data.cast::<Shell>()).reader.flow.copy() {
+            gobject_sys::g_signal_stop_emission_by_name(view.cast(), c"copy-clipboard".as_ptr());
+        }
+    }
 }

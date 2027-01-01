@@ -13,10 +13,20 @@ pub(crate) struct Outline {
     entries: Vec<OutlineEntry>,
     parents: Vec<Option<usize>>,
     chapter_depth: usize,
+    names: bool,
 }
 
 impl Outline {
     pub fn new(entries: Vec<OutlineEntry>) -> Self {
+        Self::build(entries, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn names(entries: Vec<OutlineEntry>) -> Self {
+        Self::build(entries, true)
+    }
+
+    fn build(entries: Vec<OutlineEntry>, names: bool) -> Self {
         let mut open: Vec<usize> = Vec::new();
         let mut parents = Vec::with_capacity(entries.len());
         for (index, entry) in entries.iter().enumerate() {
@@ -42,11 +52,12 @@ impl Outline {
                     })
             })
             .count();
-        let chapter_depth = usize::from(parts > 0);
+        let chapter_depth = usize::from(!names && parts > 0);
         Self {
             entries,
             parents,
             chapter_depth,
+            names,
         }
     }
 
@@ -89,7 +100,11 @@ impl Outline {
                 if entry.page.is_some() && slot.is_none() {
                     return None;
                 }
-                let (number, title) = split_number(&entry.title);
+                let (number, title) = if self.names {
+                    (None, entry.title.clone())
+                } else {
+                    split_number(&entry.title)
+                };
                 Some(Row {
                     entry: index,
                     slot,
