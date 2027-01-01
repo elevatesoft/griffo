@@ -1030,6 +1030,8 @@ unsafe extern "C" fn page_bind(
         let row = gtk::gtk_list_item_get_child(item);
         let slot = gtk::gtk_list_item_get_position(item) as usize;
         gobject_sys::g_object_set_data(row.cast(), SLOT.as_ptr(), (slot + 1) as *mut c_void);
+        // Focus scrolls the row fully into view, which would pull the delete icon from under a click.
+        gtk::gtk_widget_set_focus_on_click(gtk::gtk_widget_get_parent(row), 0);
         let s = gtk::gtk_string_object_get_string(gtk::gtk_list_item_get_item(item).cast());
         gtk::gtk_label_set_text(row_parts(row).0.cast(), s);
         sidebar.hover(row, false);
