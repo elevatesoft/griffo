@@ -177,12 +177,30 @@ fn ends_early(path: &Path) -> bool {
     let read = || -> std::io::Result<bool> {
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
+        let mut head = Vec::new();
+        (&mut file).take(1024).read_to_end(&mut head)?;
+        if !head.windows(5).any(|bytes| bytes == b"%PDF-") {
+            return Ok(false);
+        }
         file.seek(SeekFrom::Start(len.saturating_sub(2048)))?;
         let mut tail = Vec::new();
         file.take(2048).read_to_end(&mut tail)?;
         Ok(!tail.windows(5).any(|bytes| bytes == b"%%EOF"))
     };
     read().unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_pdf_header_can_indicate_an_incomplete_download() {
+    let path = std::env::temp_dir().join(format!("griffo-pdf-header-{}.pdf", std::process::id()));
+    std::fs::write(&path, b"<!doctype html><title>Not a PDF</title>").unwrap();
+    let html = ends_early(&path);
+    std::fs::write(&path, b"%PDF-1.7\n1 0 obj").unwrap();
+    let truncated = ends_early(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert!(!html);
+    assert!(truncated);
 }
 
 pub(super) fn dropped_file(drop: HDROP) -> Option<PathBuf> {

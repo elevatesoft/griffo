@@ -20,7 +20,7 @@ use std::{
     ffi::OsString,
     mem::size_of,
     os::windows::ffi::OsStringExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
@@ -1522,8 +1522,11 @@ fn run_window() -> Result<()> {
             state.update_values(hwnd, settings::Values::read_registry());
         }
         let grid = Grid::read(hwnd);
-        if let Some(path) = std::env::args_os().nth(1) {
-            state.borrow_mut().load(hwnd, Path::new(&path).to_owned());
+        if let Some(path) = crate::arguments::files(std::env::args_os().skip(1))
+            .into_iter()
+            .next()
+        {
+            state.borrow_mut().load(hwnd, path);
         }
         let (width, height) = state.borrow().initial_size();
         resize_window(hwnd, grid, width, height);
