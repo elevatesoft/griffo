@@ -184,4 +184,24 @@ mod tests {
         assert!(read(r"\def\a{\a}\a", &mut macros).is_none());
         assert!(read(&format!("{}x", r"\frac".repeat(500)), &mut macros).is_none());
     }
+
+    #[test]
+    fn unicode_superscripts_and_subscripts_share_tex_script_layout() {
+        for (unicode, tex) in [
+            ("x₁²⁺³", "x_1^{2+3}"),
+            ("A²ₙ", "A^2_n"),
+            ("X²_{i}", "X^2_i"),
+            ("₁⁽²⁾", "_1^{(2)}"),
+            ("xᵦᵞ", r"x_{\beta}^{\gamma}"),
+        ] {
+            assert_eq!(
+                drawing(unicode, true, 360.0),
+                drawing(tex, true, 360.0),
+                "{unicode}"
+            );
+        }
+        for malformed in ["x¹^2", "x_1₂", "x¹₂³"] {
+            assert!(Formula::parse(malformed, true, &mut Macros::default()).is_none());
+        }
+    }
 }

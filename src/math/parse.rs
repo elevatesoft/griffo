@@ -282,6 +282,20 @@ fn swap(c: char, pairs: &str) -> Option<char> {
     None
 }
 
+fn unicode_script(c: char) -> Option<(bool, char)> {
+    if c.is_ascii() {
+        return None;
+    }
+    const SUPER: &str = "⁰0 ¹1 ²2 ³3 ⁴4 ⁵5 ⁶6 ⁷7 ⁸8 ⁹9 ⁺+ ⁻- ⁼= ⁽( ⁾) \
+        ᵃa ᵇb ᶜc ᵈd ᵉe ᵍg ʰh ⁱi ʲj ᵏk ˡl ᵐm ⁿn ᵒo ᵖp ʳr ˢs ᵗt ᵘu ᵛv ʷw ˣx ʸy ᶻz \
+        ᵝβ ᵞγ ᵟδ ᶿθ ᵠϕ ᵡχ";
+    const SUB: &str = "₀0 ₁1 ₂2 ₃3 ₄4 ₅5 ₆6 ₇7 ₈8 ₉9 ₊+ ₋- ₌= ₍( ₎) \
+        ₐa ₑe ₕh ᵢi ⱼj ₖk ₗl ₘm ₙn ₒo ₚp ᵣr ₛs ₜt ᵤu ᵥv ₓx ᵦβ ᵧγ ᵨρ ᵩϕ ᵪχ";
+    swap(c, SUPER)
+        .map(|plain| (true, plain))
+        .or_else(|| swap(c, SUB).map(|plain| (false, plain)))
+}
+
 enum Known {
     Symbol(char, Class),
     Big(char, Limits),
@@ -789,7 +803,11 @@ impl Parser<'_> {
     }
 
     fn scripted(&mut self) -> Option<List> {
-        let starts = matches!(self.next()?, Token::Char('^' | '_' | '\'' | '’'));
+        let starts = match self.next()? {
+            Token::Char('^' | '_' | '\'' | '’') => true,
+            Token::Char(c) => unicode_script(c).is_some(),
+            Token::Command(_) => false,
+        };
         let mut base = if starts { Vec::new() } else { self.atom()? };
         let (mut primes, mut above, mut below) = (0, None, None);
         loop {
@@ -822,6 +840,24 @@ impl Parser<'_> {
                     below = Some(self.argument()?);
                 }
                 Some(Token::Char('^' | '_' | '\'' | '’')) => return self.fail(),
+                Some(Token::Char(c)) => {
+                    let Some((super_script, _)) = unicode_script(c) else {
+                        break;
+                    };
+                    let target = if super_script { &mut above } else { &mut below };
+                    if target.is_some() {
+                        return self.fail();
+                    }
+                    let mut script = Vec::new();
+                    while let Some(Token::Char(c)) = self.next()
+                        && let Some((side, plain)) = unicode_script(c)
+                        && side == super_script
+                    {
+                        self.input.pop();
+                        script.extend(self.known(&typed(plain)?)?);
+                    }
+                    *target = Some(script);
+                }
                 Some(Token::Command(name))
                     if matches!(&*name, "limits" | "nolimits" | "displaylimits") =>
                 {
