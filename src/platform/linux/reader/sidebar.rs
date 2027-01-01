@@ -1064,14 +1064,20 @@ unsafe extern "C" fn page_activate(_: *mut gtk::GtkListView, slot: u32, data: *m
 unsafe extern "C" fn page_pressed(
     click: *mut gtk::GtkGestureClick,
     _: i32,
-    _: f64,
-    _: f64,
+    x: f64,
+    y: f64,
     data: *mut c_void,
 ) {
     unsafe {
         let shell = &*data.cast::<Shell>();
         let sidebar = &shell.reader.sidebar;
         let row = gtk::gtk_event_controller_get_widget(click.cast());
+        // Claiming a press on the delete icon would take the click away from it.
+        let under = gtk::gtk_widget_pick(row, x, y, gtk::GTK_PICK_DEFAULT);
+        let trash = row_parts(row).1;
+        if under == trash || (!under.is_null() && gtk::gtk_widget_is_ancestor(under, trash) != 0) {
+            return;
+        }
         gtk::gtk_gesture_set_state(click.cast(), gtk::GTK_EVENT_SEQUENCE_CLAIMED);
         let mut double = 400_i32;
         gobject_sys::g_object_get(
