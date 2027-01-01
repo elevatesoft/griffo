@@ -748,6 +748,7 @@ fn atom(node: &Node, cx: Context) -> (Class, Piece) {
             piece.descent *= f64::from(u8::from(*descent));
             (Class::Ord, piece)
         }
+        Node::VCenter(body) => (Class::Ord, row_of(body, cx).centered(cx.axis())),
         Node::Raise(by, body) => (Class::Ord, row_of(body, cx).lowered(-by * size)),
         Node::Lap(share, body) => {
             let piece = row_of(body, cx);

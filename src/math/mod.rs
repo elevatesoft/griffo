@@ -100,6 +100,34 @@ mod tests {
     }
 
     #[test]
+    fn stacked_limits_centered_boxes_and_struts_use_native_layout() {
+        let sum = drawing(r"\sum_{\substack{i<n\\j<m}} x_{ij}", true, 360.0);
+        let explicit = drawing(
+            r"\sum_{\begin{subarray}{c}i<n\\j<m\end{subarray}} x_{ij}",
+            true,
+            360.0,
+        );
+        assert_eq!(sum, explicit);
+        assert!(sum.descent > drawing(r"\sum_{i<n} x_{ij}", true, 360.0).descent);
+
+        let boxed = drawing(r"\hbox{cost $x^2$}", true, 360.0);
+        assert_eq!(boxed, drawing(r"\text{cost $x^2$}", true, 360.0));
+        let centered = drawing(r"\vcenter{\hbox{$\frac{a}{b}$}}", true, 360.0);
+        assert!(((centered.ascent - centered.descent) * 0.5 - 22.0 * 0.258).abs() < 1e-9);
+        assert!(
+            centered
+                .shapes
+                .iter()
+                .any(|(s, _)| matches!(s, Shape::Rule { .. }))
+        );
+
+        let strut = drawing(r"\mathstrut", true, 360.0);
+        assert!(strut.shapes.is_empty());
+        assert_eq!(strut.width, 0.0);
+        assert!(strut.ascent > 0.0 && strut.descent > 0.0);
+    }
+
+    #[test]
     fn named_symbols_have_outlines_and_unsupported_input_is_not_rewritten() {
         let font = font::font();
         for table in [
@@ -155,5 +183,25 @@ mod tests {
         assert!(optional.is_some());
         assert!(read(r"\def\a{\a}\a", &mut macros).is_none());
         assert!(read(&format!("{}x", r"\frac".repeat(500)), &mut macros).is_none());
+    }
+
+    #[test]
+    fn unicode_superscripts_and_subscripts_share_tex_script_layout() {
+        for (unicode, tex) in [
+            ("x₁²⁺³", "x_1^{2+3}"),
+            ("A²ₙ", "A^2_n"),
+            ("X²_{i}", "X^2_i"),
+            ("₁⁽²⁾", "_1^{(2)}"),
+            ("xᵦᵞ", r"x_{\beta}^{\gamma}"),
+        ] {
+            assert_eq!(
+                drawing(unicode, true, 360.0),
+                drawing(tex, true, 360.0),
+                "{unicode}"
+            );
+        }
+        for malformed in ["x¹^2", "x_1₂", "x¹₂³"] {
+            assert!(Formula::parse(malformed, true, &mut Macros::default()).is_none());
+        }
     }
 }
