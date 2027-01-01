@@ -98,6 +98,7 @@ impl<L> Saves<L> {
 
     pub fn abandon(&mut self) -> bool {
         if !self.gate.abandon() {
+            self.started = None;
             return false;
         }
         *self = Self::default();
@@ -208,6 +209,7 @@ mod tests {
         gate.replace().unwrap();
         assert!(!saves.abandon());
         assert!(saves.busy());
+        assert!(saves.close_wait(Instant::now()).is_none());
         assert_eq!(saves.finish().leave, Some("close"));
     }
 
