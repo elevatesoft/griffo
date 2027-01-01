@@ -1,4 +1,7 @@
-use std::mem::{ManuallyDrop, size_of};
+use std::{
+    cell::RefCell,
+    mem::{ManuallyDrop, size_of},
+};
 
 use windows::{
     Win32::{
@@ -34,6 +37,7 @@ use super::{
 };
 
 mod commands;
+mod math;
 mod open_error;
 
 pub(super) struct Scene<'a> {
@@ -70,6 +74,7 @@ pub(super) struct Painter {
     target: Option<Target>,
     flow: Option<(f32, FlowLayout)>,
     code_font: Option<flow::CodeFont>,
+    math_glyphs: RefCell<Vec<Option<ID2D1PathGeometry>>>,
 }
 
 struct Target {
@@ -106,6 +111,7 @@ impl Painter {
                 target: None,
                 flow: None,
                 code_font: None,
+                math_glyphs: RefCell::default(),
             })
         }
     }
@@ -240,7 +246,7 @@ impl Painter {
     }
 
     pub fn prepare_flow(&mut self, sheet: &Sheet, grid: Grid) -> Result<()> {
-        if let Sheet::Flow(doc, _) = sheet {
+        if let Sheet::Flow(doc, _, markdown) = sheet {
             let margin = if doc.code {
                 grid.snap(flow::CODE_MARGIN)
             } else {
@@ -252,12 +258,12 @@ impl Painter {
                 .as_ref()
                 .is_none_or(|(before, _)| *before != width)
             {
-                if doc.code && self.code_font.is_none() {
+                if (doc.code || *markdown) && self.code_font.is_none() {
                     self.code_font = flow::CodeFont::new(&self.text).ok();
                 }
                 self.flow = Some((
                     width,
-                    flow::layout(&self.text, doc, width, self.code_font.as_ref())?,
+                    flow::layout(&self.text, doc, width, self.code_font.as_ref(), *markdown)?,
                 ));
             }
         }
@@ -422,6 +428,7 @@ impl Painter {
             contrast: scene.contrast,
             bounds,
             flow,
+            math_glyphs: &self.math_glyphs,
             flow_margin: flow.map_or(0.0, |flow| flow.margin(scene.sidebar.body_grid(grid))),
             max_scroll,
         };
@@ -603,6 +610,7 @@ struct SheetPaint<'a> {
     contrast: Option<Contrast>,
     bounds: D2D_RECT_F,
     flow: Option<&'a FlowLayout>,
+    math_glyphs: &'a RefCell<Vec<Option<ID2D1PathGeometry>>>,
     flow_margin: f32,
     max_scroll: f32,
 }
@@ -857,7 +865,7 @@ impl SheetPaint<'_> {
                 }
                 Sheet::Flow(..) => {
                     if let Some(flow) = self.flow {
-                        let palette = if self.contrast.is_none() && flow.code {
+                        let palette = if self.contrast.is_none() && (flow.code || flow.markdown) {
                             [
                                 Token::Text,
                                 Token::Comment,
@@ -878,13 +886,14 @@ impl SheetPaint<'_> {
                         } else {
                             None
                         };
-                        let normal = if palette.is_some() {
-                            crate::colors::code(Token::Text, theme)
+                        let muted = if flow.markdown {
+                            self.device
+                                .CreateSolidColorBrush(&color(secondary), None)
+                                .ok()
                         } else {
-                            self.ink(theme)
+                            None
                         };
                         self.clip_paper(strip);
-                        self.set(normal);
                         let top = strip + flow.padding() - self.grid.snap(scene.scroll);
                         let first = flow
                             .paragraphs
@@ -896,11 +905,22 @@ impl SheetPaint<'_> {
                             }
                             let x = self.grid.snap(body_left + self.flow_margin + paragraph.x);
                             let y = self.grid.snap(y);
+                            let normal = if palette.is_some() && paragraph.code {
+                                crate::colors::code(Token::Text, theme)
+                            } else {
+                                self.ink(theme)
+                            };
+                            self.set(normal);
                             if let Some(brushes) = &palette {
                                 for &(range, token) in &paragraph.tokens {
                                     let _ = paragraph
                                         .layout
                                         .SetDrawingEffect(&brushes[token as usize], range);
+                                }
+                            }
+                            if let Some(brush) = &muted {
+                                for &range in &paragraph.muted {
+                                    let _ = paragraph.layout.SetDrawingEffect(brush, range);
                                 }
                             }
                             self.device.DrawTextLayout(
@@ -909,7 +929,10 @@ impl SheetPaint<'_> {
                                 self.brush,
                                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                             );
-                            if palette.is_some() && !paragraph.tokens.is_empty() {
+                            for formula in &paragraph.formulas {
+                                self.draw_formula(factory, formula, x, y, theme, None);
+                            }
+                            if !paragraph.tokens.is_empty() || !paragraph.muted.is_empty() {
                                 let _ = paragraph.layout.SetDrawingEffect(
                                     None::<&IUnknown>,
                                     DWRITE_TEXT_RANGE {
@@ -918,8 +941,8 @@ impl SheetPaint<'_> {
                                     },
                                 );
                             }
-                            let recolor = |range, current| {
-                                for mark in paragraph.rects(range, x, y) {
+                            let recolor = |range: std::ops::Range<usize>, current| {
+                                for mark in paragraph.rects(range.clone(), x, y) {
                                     let bounds = rect(
                                         mark.left,
                                         mark.top,
@@ -929,7 +952,7 @@ impl SheetPaint<'_> {
                                     let back = if current { marks.accent } else { marks.select };
                                     let fore = if current {
                                         self.paper(theme)
-                                    } else if palette.is_some() {
+                                    } else if paragraph.code && palette.is_some() {
                                         normal
                                     } else {
                                         marks.select_ink
@@ -944,6 +967,19 @@ impl SheetPaint<'_> {
                                         self.brush,
                                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                                     );
+                                    for formula in paragraph.formulas.iter().filter(|formula| {
+                                        range.start < formula.source.end
+                                            && formula.source.start < range.end
+                                    }) {
+                                        self.draw_formula(
+                                            factory,
+                                            formula,
+                                            x,
+                                            y,
+                                            theme,
+                                            Some(fore),
+                                        );
+                                    }
                                     self.device.PopAxisAlignedClip();
                                 }
                                 self.set(normal);
@@ -3383,6 +3419,7 @@ mod tests {
                 grid,
                 bounds,
                 flow: None,
+                math_glyphs: &RefCell::default(),
                 flow_margin: 0.0,
                 max_scroll: 0.0,
             };

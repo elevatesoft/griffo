@@ -19,7 +19,7 @@ use std::{
     cell::RefCell,
     ffi::OsString,
     mem::size_of,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
@@ -200,7 +200,7 @@ enum Sheet {
     Empty,
     Loading,
     Pdf(Pdf),
-    Flow(FlowDoc, bool),
+    Flow(FlowDoc, bool, bool),
     Unreadable(opening::Failure),
     Panel(Panel),
 }
@@ -467,8 +467,8 @@ impl State {
                     return;
                 }
                 self.name = opening::file_name(&path);
+                self.sheet = Sheet::flow(doc, &path);
                 self.path = Some(path);
-                self.sheet = Sheet::flow(doc);
                 if !unsafe { IsZoomed(hwnd).as_bool() } {
                     let (width, height) = self.initial_size();
                     resize_placed_window(
@@ -495,7 +495,7 @@ impl State {
                         }
                         self.reset_document(hwnd);
                     }
-                    let preview = if let Sheet::Flow(doc, _) = &mut self.sheet {
+                    let preview = if let Sheet::Flow(doc, ..) = &mut self.sheet {
                         Some(std::mem::take(&mut doc.blocks))
                     } else {
                         None
@@ -532,7 +532,7 @@ impl State {
                             let mut blocks = preview.unwrap_or_default();
                             blocks.append(&mut doc.blocks);
                             doc.blocks = blocks;
-                            Sheet::flow(doc)
+                            Sheet::flow(doc, &path)
                         }
                         Err(error @ (OpenError::Password | OpenError::WrongPassword)) => {
                             self.unlock = Some(error);
@@ -1499,18 +1499,22 @@ impl State {
 }
 
 impl Sheet {
-    fn flow(doc: FlowDoc) -> Self {
+    fn flow(doc: FlowDoc, path: &Path) -> Self {
         let headings = doc
             .blocks
             .iter()
             .any(|block| matches!(block, Block::Paragraph(p) if p.heading.is_some() || !p.names.is_empty()));
-        Self::Flow(doc, headings)
+        let markdown = matches!(
+            crate::document::flow::Format::for_path(path),
+            Some(crate::document::flow::Format::Markdown)
+        );
+        Self::Flow(doc, headings, markdown)
     }
 
     fn has_sidebar(&self) -> bool {
         match self {
             Self::Pdf(_) => true,
-            Self::Flow(_, headings) => *headings,
+            Self::Flow(_, headings, _) => *headings,
             _ => false,
         }
     }

@@ -12,6 +12,9 @@ use crate::document::{
 
 use super::text_hit;
 
+mod math;
+pub(super) use math::Formula;
+
 const DIP_PER_POINT: f32 = 4.0 / 3.0;
 const CODE_ADVANCE: f32 = 7.8;
 const CODE_LINE: f32 = 21.0;
@@ -73,6 +76,9 @@ pub(super) struct Paragraph {
     pub heading: Option<u8>,
     pub continues: bool,
     pub tokens: Vec<(DWRITE_TEXT_RANGE, Token)>,
+    pub muted: Vec<DWRITE_TEXT_RANGE>,
+    pub formulas: Vec<Formula>,
+    pub code: bool,
     wraps: Wraps,
     pub x: f32,
     pub y: f32,
@@ -88,9 +94,15 @@ impl Paragraph {
         )
     }
 
-    pub fn rects(&self, source: Range<usize>, x: f32, y: f32) -> Vec<DWRITE_HIT_TEST_METRICS> {
+    pub fn rects(&self, mut source: Range<usize>, x: f32, y: f32) -> Vec<DWRITE_HIT_TEST_METRICS> {
         if source.is_empty() {
             return Vec::new();
+        }
+        for formula in &self.formulas {
+            if source.start < formula.source.end && formula.source.start < source.end {
+                source.start = source.start.min(formula.source.start);
+                source.end = source.end.max(formula.source.end);
+            }
         }
         text_hit::rects(&self.layout, self.wraps.display(source), x, y)
     }
@@ -117,6 +129,7 @@ impl Paragraph {
 
 pub(super) struct FlowLayout {
     pub code: bool,
+    pub markdown: bool,
     pub names: Vec<(OutlineEntry, f32)>,
     pub paragraphs: Vec<Paragraph>,
     pub height: f32,
@@ -141,6 +154,7 @@ pub(super) fn layout(
     doc: &FlowDoc,
     width: f32,
     code_font: Option<&CodeFont>,
+    markdown: bool,
 ) -> Result<FlowLayout> {
     let collection = if doc.code {
         code_font.map(|font| &font.collection)
@@ -153,6 +167,8 @@ pub(super) fn layout(
                 w!("JetBrains Mono")
             } else if doc.code {
                 w!("Consolas")
+            } else if markdown {
+                w!("Segoe UI")
             } else {
                 w!("Times New Roman")
             },
@@ -172,17 +188,19 @@ pub(super) fn layout(
     };
     let mut output = FlowLayout {
         code: doc.code,
+        markdown,
         names: Vec::new(),
         paragraphs: Vec::new(),
         height: 0.0,
     };
-    append(factory, &format, &doc.blocks, width, &mut output)?;
+    append(factory, &format, code_font, &doc.blocks, width, &mut output)?;
     Ok(output)
 }
 
 fn append(
     factory: &IDWriteFactory,
     format: &IDWriteTextFormat,
+    code_font: Option<&CodeFont>,
     blocks: &[Block],
     width: f32,
     output: &mut FlowLayout,
@@ -193,18 +211,27 @@ fn append(
             Block::Paragraph(paragraph) => paragraph,
             Block::Table(table) => {
                 for cell in &table.cells {
-                    append(factory, format, &cell.blocks, width, output)?;
+                    append(factory, format, code_font, &cell.blocks, width, output)?;
                 }
                 continue;
             }
         };
         let style = &paragraph.style;
+        let code = output.code
+            || output.markdown
+                && style.exact_line_height
+                && paragraph
+                    .runs
+                    .first()
+                    .is_some_and(|run| run.style.token.is_some());
         let mut align = style.align;
         let x = style.left.max(0.0) as f32 * DIP_PER_POINT;
         let available = (width - x - style.right.max(0.0) as f32 * DIP_PER_POINT).max(1.0);
         let mut text = Vec::new();
         let mut runs = Vec::new();
         let mut tokens = Vec::new();
+        let mut muted = Vec::new();
+        let mut formulas = Vec::new();
         if let Some(marker) = &paragraph.marker {
             text.extend(marker.encode_utf16());
             text.push(u16::from(b' '));
@@ -218,13 +245,19 @@ fn append(
                 }
                 Inline::Text(value) => text.extend(value.encode_utf16()),
                 Inline::Math(math) => {
-                    if math.display {
-                        align = Alignment::Left;
-                    }
-                    let fallback = run_style.to_mut();
-                    fallback.monospace = true;
-                    fallback.size = if math.display { 9.75 } else { 10.5 };
                     text.extend(math.source.encode_utf16());
+                    let size = if math.display { 22.0 } else { 18.0 };
+                    if let Some(drawing) = math.formula.draw(size, f64::from(available)) {
+                        formulas.push(Formula::new(start..text.len(), drawing, math.display));
+                    } else {
+                        if math.display {
+                            align = Alignment::Left;
+                        }
+                        run_style = Cow::Owned(crate::document::flow::Math::source_style(
+                            &run.style,
+                            math.display,
+                        ));
+                    }
                 }
                 Inline::Image(image) => {
                     text.extend(image.alt.as_deref().unwrap_or("[Image]").encode_utf16());
@@ -246,9 +279,15 @@ fn append(
         if !output.code && text.is_empty() {
             text.push(u16::from(b' '));
         }
-        let (display, wraps) = if output.code {
+        let (display, wraps) = if code {
             let (display, wraps) = Wraps::code(&text, available);
             (Cow::Owned(display), wraps)
+        } else if !formulas.is_empty() {
+            let mut display = text.clone();
+            for formula in &formulas {
+                display[formula.source.clone()].fill(0xfffc);
+            }
+            (Cow::Owned(display), Wraps::default())
         } else {
             (Cow::Borrowed(text.as_slice()), Wraps::default())
         };
@@ -259,6 +298,35 @@ fn append(
         };
         let paragraph_layout = unsafe {
             let layout = factory.CreateTextLayout(display, format, available, 1_000_000.0)?;
+            if code && !output.code {
+                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                layout.SetIncrementalTabStop(CODE_ADVANCE * TAB as f32)?;
+                layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, CODE_LINE, 15.0)?;
+                apply_style(
+                    &layout,
+                    &RunStyle {
+                        size: 9.75,
+                        monospace: true,
+                        ..RunStyle::default()
+                    },
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: display.len() as u32,
+                    },
+                    code_font,
+                )?;
+            } else if output.markdown
+                && formulas.is_empty()
+                && style.centered_lines
+                && let Some(height) = style.line_height
+            {
+                let height = height as f32 * DIP_PER_POINT;
+                layout.SetLineSpacing(
+                    DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                    height,
+                    (height * 0.75).floor(),
+                )?;
+            }
             layout.SetTextAlignment(match align {
                 Alignment::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Alignment::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -273,15 +341,22 @@ fn append(
                     startPosition: display.start as u32,
                     length: display.len() as u32,
                 };
-                if !output.code {
-                    apply_style(&layout, &style, range)?;
+                if !output.code && !code {
+                    apply_style(
+                        &layout,
+                        &style,
+                        range,
+                        if output.markdown { code_font } else { None },
+                    )?;
                 }
-                if output.code
-                    && let Some(token) = style.token
-                {
+                if let Some(token) = style.token {
                     tokens.push((range, token));
                 }
+                if style.muted {
+                    muted.push(range);
+                }
             }
+            math::place(&layout, &mut formulas)?;
             layout
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -295,6 +370,9 @@ fn append(
             heading: paragraph.heading,
             continues: paragraph.continues,
             tokens,
+            muted,
+            formulas,
+            code,
             wraps,
             x,
             y: output.height,
@@ -343,6 +421,7 @@ fn apply_style(
     layout: &IDWriteTextLayout,
     style: &RunStyle,
     range: DWRITE_TEXT_RANGE,
+    code_font: Option<&CodeFont>,
 ) -> Result<()> {
     unsafe {
         layout.SetFontSize((style.size as f32 * DIP_PER_POINT).clamp(1.0, 400.0), range)?;
@@ -350,10 +429,23 @@ fn apply_style(
             let family: Vec<u16> = family.encode_utf16().chain([0]).collect();
             layout.SetFontFamilyName(PCWSTR(family.as_ptr()), range)?;
         } else if style.monospace {
-            layout.SetFontFamilyName(w!("Consolas"), range)?;
+            if let Some(font) = code_font {
+                layout.SetFontCollection(&font.collection, range)?;
+                layout.SetFontFamilyName(w!("JetBrains Mono"), range)?;
+            } else {
+                layout.SetFontFamilyName(w!("Consolas"), range)?;
+            }
         }
-        if style.bold {
+        if style.semibold {
+            layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
+        } else if style.bold {
             layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range)?;
+        }
+        if style.tracking != 0.0
+            && let Ok(layout) = layout.cast::<IDWriteTextLayout1>()
+        {
+            let side = (style.tracking as f32 * DIP_PER_POINT) * 0.5;
+            layout.SetCharacterSpacing(side, side, 0.0, range)?;
         }
         if style.italic {
             layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)?;
@@ -504,7 +596,7 @@ mod tests {
             None,
         );
         std::fs::remove_file(file).unwrap();
-        let rendered = layout(&factory, &doc.unwrap(), 200.0, Some(&font)).unwrap();
+        let rendered = layout(&factory, &doc.unwrap(), 200.0, Some(&font), false).unwrap();
         assert_eq!(rendered.paragraphs[0].offset_y(0).unwrap(), 0.0);
         assert_eq!(rendered.names.len(), 4);
         assert_eq!(rendered.names[2].0.title, "nested");
@@ -516,5 +608,34 @@ mod tests {
         selection.extend(Point::Flow(last, rendered.paragraphs[last].text.len()));
         let copied = String::from_utf16(&selection.payload(Some(&rendered)).unwrap()).unwrap();
         assert_eq!(copied, source.replace("\r\n", "\n"));
+    }
+
+    #[test]
+    fn markdown_math_wraps_without_losing_source_or_inline_baseline() {
+        let factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        let font = CodeFont::new(&factory).unwrap();
+        let file =
+            std::env::temp_dir().join(format!("griffo-math-layout-{}.md", std::process::id()));
+        let source = "# Heat\n\nBefore $\\frac{1}{x^2}$ after.\n\n$$\na+b+c+d+e=f+g+h+i+j\n$$\n\n$\\ce{H2O}$\n";
+        std::fs::write(&file, source).unwrap();
+        let doc = FlowDoc::open(&file, Format::Markdown, None);
+        std::fs::remove_file(file).unwrap();
+        let doc = doc.unwrap();
+        let wide = layout(&factory, &doc, 576.0, Some(&font), true).unwrap();
+        let narrow = layout(&factory, &doc, 110.0, Some(&font), true).unwrap();
+        assert_eq!(wide.paragraphs[0].height, 38.0);
+        let p = &wide.paragraphs[1];
+        let inline = &p.formulas[0];
+        assert!(inline.x > 0.0 && inline.baseline >= 18.0);
+        assert_eq!(
+            String::from_utf16(&p.text[inline.source.clone()]).unwrap(),
+            "$\\frac{1}{x^2}$"
+        );
+        let rects = p.rects(inline.source.clone(), 0.0, 0.0);
+        assert!((rects[0].width - inline.drawing.width as f32).abs() < 0.1);
+        assert!(wide.paragraphs[2].formulas[0].x > 0.0);
+        assert!(narrow.paragraphs[2].formulas[0].drawing.width <= 110.1);
+        assert!(wide.paragraphs[3].formulas.is_empty() && !wide.paragraphs[3].muted.is_empty());
     }
 }
