@@ -55,6 +55,8 @@ struct Footer {
     last: Cell<i64>,
     tick: Cell<u32>,
     timer: Cell<u32>,
+    /// Where the page list stood, and how far the last step may have moved it.
+    place: Cell<(f64, f64)>,
 }
 
 pub(crate) struct Sidebar {
@@ -376,9 +378,11 @@ impl Sidebar {
                     .set(glib_sys::g_timeout_add(8000, Some(footer_expired), data));
             }
             self.footer.spring.borrow_mut().goal = if deleted > 0 { f64::from(FOOTER) } else { 0. };
-            if shell.reduced() {
-                self.advance_footer(f64::INFINITY);
-            } else if self.footer.tick.get() == 0 && self.footer.spring.borrow().moving() {
+            if self.footer.tick.get() == 0 && self.footer.spring.borrow().moving() {
+                let list = gtk::gtk_scrolled_window_get_vadjustment(self.page_view.cast());
+                self.footer
+                    .place
+                    .set((gtk::gtk_adjustment_get_value(list), 0.));
                 self.footer.last.set(0);
                 self.footer.tick.set(gtk::gtk_widget_add_tick_callback(
                     self.panel,
@@ -390,10 +394,28 @@ impl Sidebar {
         }
     }
 
+    /// GTK moves a list a little when its height changes, so this puts it back.
+    unsafe fn hold_pages(&self) {
+        unsafe {
+            let list = gtk::gtk_scrolled_window_get_vadjustment(self.page_view.cast());
+            let (place, slip) = self.footer.place.get();
+            let value = gtk::gtk_adjustment_get_value(list);
+            if (value - place).abs() <= slip {
+                gtk::gtk_adjustment_set_value(list, place);
+            } else {
+                self.footer.place.set((value, slip));
+            }
+        }
+    }
+
     unsafe fn advance_footer(&self, seconds: f64) -> bool {
         unsafe {
+            let before = self.footer.spring.borrow().at;
             let moving = self.footer.spring.borrow_mut().advance(seconds);
-            let height = self.footer.spring.borrow().at.round() as i32;
+            let after = self.footer.spring.borrow().at;
+            let height = after.round() as i32;
+            let (place, _) = self.footer.place.get();
+            self.footer.place.set((place, (after - before).abs() + 1.));
             gtk::gtk_widget_set_size_request(self.footer.space, -1, height);
             gtk::gtk_widget_set_visible(self.footer.holder, i32::from(height > 0));
             gtk::gtk_widget_queue_allocate(self.footer.holder);
@@ -866,6 +888,7 @@ unsafe fn footer(panel: *mut gtk::GtkWidget) -> Footer {
             last: Cell::default(),
             tick: Cell::default(),
             timer: Cell::default(),
+            place: Cell::default(),
         }
     }
 }
@@ -1274,7 +1297,10 @@ unsafe extern "C" fn footer_tick(
             0 => 1. / 60.,
             last => (now - last) as f64 / 1_000_000.,
         };
-        if sidebar.advance_footer(seconds) {
+        sidebar.hold_pages();
+        let settled = !sidebar.footer.spring.borrow().moving();
+        if !settled || sidebar.footer.place.get().1 > 1. {
+            sidebar.advance_footer(seconds);
             return 1;
         }
         sidebar.footer.tick.set(0);
