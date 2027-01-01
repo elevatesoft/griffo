@@ -21,9 +21,9 @@ use windows::{
                     GetSaveFileNameW, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
                     OFN_PATHMUSTEXIST, OPENFILENAMEW,
                 },
-                TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDF_ALLOW_DIALOG_CANCELLATION,
-                TDF_POSITION_RELATIVE_TO_WINDOW, TDF_SIZE_TO_CONTENT, TDM_CLICK_BUTTON,
-                TDN_CREATED, TaskDialogIndirect,
+                TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG,
+                TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW,
+                TDF_SIZE_TO_CONTENT, TDM_CLICK_BUTTON, TDN_CREATED, TaskDialogIndirect,
             },
             WindowsAndMessaging::{
                 DestroyWindow, IDCANCEL, IDOK, KillTimer, MB_OK, PostMessageW, SW_HIDE, SW_SHOW,
@@ -430,12 +430,12 @@ pub(super) fn offer_close(hwnd: HWND, cell: &RefCell<State>) {
 
 unsafe extern "system" fn close_dialog_event(
     hwnd: HWND,
-    event: u32,
+    event: TASKDIALOG_NOTIFICATIONS,
     _: WPARAM,
     _: LPARAM,
     data: isize,
 ) -> HRESULT {
-    if event == TDN_CREATED.0 as u32 {
+    if event == TDN_CREATED {
         let cell = unsafe { &*(data as *const RefCell<State>) };
         let mut state = cell.borrow_mut();
         if matches!(state.close_save, CloseSave::Prompt(_)) && state.saves.busy() {
