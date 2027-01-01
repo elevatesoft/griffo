@@ -24,6 +24,7 @@ fn text(p: &Paragraph) -> String {
         .map(|run| match &run.content {
             Inline::Text(text) => text.as_str(),
             Inline::Image(_) => "[image]",
+            Inline::Math(math) => math.source.as_str(),
         })
         .collect()
 }

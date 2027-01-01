@@ -1258,6 +1258,7 @@ impl Layout {
                 title: name.title,
                 level: name.level,
                 offset: start + before.map_or(0, |text| text.encode_utf16().count()),
+                order: None,
             });
         }
         let mut paragraph = ParagraphRange {
