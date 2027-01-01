@@ -460,9 +460,9 @@ unsafe extern "C" fn activate(app: *mut gtk::GtkApplication, _: *mut c_void) {
         let popup = gtk::gtk_popover_menu_new_from_model(commands.cast());
         gtk::gtk_popover_set_has_arrow(popup.cast(), 0);
         gtk::gtk_popover_set_offset(popup.cast(), 0, (desktop.strip() - 28) / 2);
-        order_shortcuts(popup);
         gtk::gtk_popover_menu_add_child(popup.cast(), zoom_row, c"zoom".as_ptr());
         gtk::gtk_menu_button_set_popover(menu.cast(), popup.cast());
+        connect!(popup, c"show", popup_shown, shell);
         connect!(popup, c"closed", popup_closed, shell);
         reveal::connect(stage, shell);
         connect!(strip, c"get-child-position", strip_position, shell);
@@ -1214,6 +1214,11 @@ unsafe extern "C" fn context_menu(
         shell.show_title();
         gtk::gtk_menu_button_popup(shell.menu.cast());
     }
+}
+
+/// GTK fills in the shortcuts after the menu is made, so they are put in order as it opens.
+unsafe extern "C" fn popup_shown(popup: *mut gtk::GtkWidget, _: *mut c_void) {
+    unsafe { order_shortcuts(popup) }
 }
 
 unsafe extern "C" fn popup_closed(_: *mut gtk::GtkPopover, data: *mut c_void) {
