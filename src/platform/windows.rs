@@ -75,7 +75,10 @@ use windows::{
 
 use crate::{
     colors::Appearance,
-    document::{OpenError, OutlineEntry, SaveError, Theme, flow::FlowDoc},
+    document::{
+        OpenError, OutlineEntry, SaveError, Theme,
+        flow::{Block, FlowDoc},
+    },
     find::Find,
     reader::{
         margins::Mode as MarginMode,
@@ -455,6 +458,19 @@ impl State {
             return;
         };
         match response {
+            Response::FlowPreview(path, doc) => {
+                if reader.queue.pending() {
+                    return;
+                }
+                self.name = opening::file_name(&path);
+                self.path = Some(path);
+                self.sheet = Sheet::flow(doc);
+                if !unsafe { IsZoomed(hwnd).as_bool() } {
+                    let (width, height) = self.initial_size();
+                    resize_window(hwnd, Grid::read(hwnd), width, height);
+                }
+                invalidate(hwnd);
+            }
             Response::Opened(path, opened) => {
                 reader.queue.working = false;
                 reader.queue.opened();
@@ -469,7 +485,20 @@ impl State {
                         }
                         self.reset_document(hwnd);
                     }
-                    let keep_frame = restore.is_some() && matches!(opened, Ok(Opened::Pdf(_)));
+                    let preview = if let Sheet::Flow(doc, _) = &mut self.sheet {
+                        Some(std::mem::take(&mut doc.blocks))
+                    } else {
+                        None
+                    };
+                    if preview.is_some() && opened.is_err() {
+                        self.sidebar = Sidebar::default();
+                        self.sidebar_slide = motion::Slide::default();
+                        self.scroll = 0.0;
+                        self.reset_document(hwnd);
+                    }
+                    let extended = preview.is_some() && opened.is_ok();
+                    let keep_frame =
+                        extended || restore.is_some() && matches!(opened, Ok(Opened::Pdf(_)));
                     let Some(reader) = &mut self.reader else {
                         return;
                     };
@@ -489,11 +518,11 @@ impl State {
                             }
                             Sheet::Pdf(pdf)
                         }
-                        Ok(Opened::Flow(doc)) => {
-                            let headings = doc.blocks.iter().any(|block| {
-                                matches!(block, crate::document::flow::Block::Paragraph(p) if p.heading.is_some())
-                            });
-                            Sheet::Flow(doc, headings)
+                        Ok(Opened::Flow(mut doc)) => {
+                            let mut blocks = preview.unwrap_or_default();
+                            blocks.append(&mut doc.blocks);
+                            doc.blocks = blocks;
+                            Sheet::flow(doc)
                         }
                         Err(error @ (OpenError::Password | OpenError::WrongPassword)) => {
                             self.unlock = Some(error);
@@ -503,6 +532,11 @@ impl State {
                         Err(error) => Sheet::Unreadable(opening::Failure::new(&path, error)),
                     };
                     self.path = Some(path);
+                    if extended {
+                        self.painter.reset_document();
+                        self.sidebar.forget_outline();
+                        self.search(hwnd);
+                    }
                     if let Some(restore) = restore {
                         self.restore_place(grid, restore);
                     }
@@ -593,7 +627,6 @@ impl State {
                     invalidate(hwnd);
                 }
             }
-            _ => return,
         }
         self.refresh_deletable();
         let grid = Grid::read(hwnd);
@@ -1436,6 +1469,14 @@ impl State {
 }
 
 impl Sheet {
+    fn flow(doc: FlowDoc) -> Self {
+        let headings = doc
+            .blocks
+            .iter()
+            .any(|block| matches!(block, Block::Paragraph(p) if p.heading.is_some()));
+        Self::Flow(doc, headings)
+    }
+
     fn has_sidebar(&self) -> bool {
         match self {
             Self::Pdf(_) => true,
