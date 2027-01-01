@@ -253,6 +253,10 @@ impl Sidebar {
         self.outline_scroll = 0.0;
     }
 
+    pub fn forget_outline(&mut self) {
+        self.outline = None;
+    }
+
     pub fn has_outline(&self) -> bool {
         self.outline
             .as_ref()
