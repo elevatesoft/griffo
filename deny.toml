@@ -2,7 +2,7 @@
 allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "Unicode-3.0", "Zlib"]
 include-dev = true
 exceptions = [
-    { crate = { name = "target-lexicon", version = "=0.13.5" }, allow = ["Apache-2.0 WITH LLVM-exception"] },
+    { crate = "target-lexicon@0.13.5", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 
 [licenses.private]
