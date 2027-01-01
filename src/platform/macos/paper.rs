@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    App,
+    Document,
     control::{Control, FADE, Field, Kind, describe},
     layout::rect,
     motion,
@@ -238,7 +238,12 @@ define_class!(
 );
 
 impl TitleStrip {
-    pub fn new(mtm: MainThreadMarker, frame: NSRect, app: &App, sidebar: bool) -> Retained<Self> {
+    pub fn new(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        document: &Document,
+        sidebar: bool,
+    ) -> Retained<Self> {
         let state = StripState {
             sidebar: RefCell::default(),
             switch: RefCell::default(),
@@ -260,18 +265,18 @@ impl TitleStrip {
             Kind::Switch,
             "Switch to dark",
             rect(78.0, 4.0, 24.0, 24.0),
-            Some(app),
+            Some(document),
             sel!(toggleTheme:),
         );
         strip.addSubview(&switch);
         *strip.ivars().switch.borrow_mut() = Some(switch);
         if sidebar {
-            strip.enable_sidebar(app);
+            strip.enable_sidebar(document);
         }
         strip
     }
 
-    pub fn enable_sidebar(&self, app: &App) {
+    pub fn enable_sidebar(&self, document: &Document) {
         let s = self.ivars();
         if s.sidebar.borrow().is_some() {
             return;
@@ -281,7 +286,7 @@ impl TitleStrip {
             Kind::Sidebar,
             "Show sidebar",
             rect(78.0, 4.0, 24.0, 24.0),
-            Some(app),
+            Some(document),
             sel!(toggleSidebar:),
         );
         self.addSubview(&button);
@@ -447,7 +452,7 @@ pub(super) struct Notice {
 }
 
 impl Notice {
-    pub fn new(view: &NSView, target: &App, message: Option<Message>) -> Self {
+    pub fn new(view: &NSView, target: &Document, message: Option<Message>) -> Self {
         let mtm = view.mtm();
         let link = match &message {
             None => Control::link(

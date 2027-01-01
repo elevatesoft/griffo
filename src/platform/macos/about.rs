@@ -511,7 +511,7 @@ define_class!(
     }
 );
 
-fn toggle(row: usize) {
+fn toggle(_: &NSView, row: usize) {
     super::with_about(|about| {
         if let Some(list) = about.list() {
             list.toggle(row);

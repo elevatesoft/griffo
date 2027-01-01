@@ -12,7 +12,7 @@ mod sidebar;
 mod typeface;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     fs::File,
     io::{ErrorKind, Read, Seek, SeekFrom},
@@ -77,8 +77,6 @@ struct Reader {
     strip: Option<Retained<TitleStrip>>,
     sidebar: Option<Retained<Sidebar>>,
     opened: Option<Opened>,
-    settings: Option<(Retained<NSWindow>, Retained<settings::Settings>)>,
-    about: Option<Retained<about::About>>,
     room: Opened,
     slide: Spring,
     shifted: Opened,
@@ -99,6 +97,7 @@ struct Reader {
     restore: Option<Restore>,
     margin_fraction: Option<f64>,
     defer_pdf_show: bool,
+    discarded: bool,
 }
 
 const PAGE_DELETION: bool = true;
@@ -165,7 +164,16 @@ struct Parts {
     sidebar: Option<Retained<Sidebar>>,
 }
 
+#[derive(Default)]
 struct AppState {
+    documents: RefCell<Vec<Retained<Document>>>,
+    opened: Cell<u64>,
+    settings: RefCell<Option<(Retained<NSWindow>, Retained<settings::Settings>)>>,
+    about: RefCell<Option<Retained<about::About>>>,
+}
+
+struct DocumentState {
+    id: u64,
     reader: RefCell<Reader>,
     worker: Sender<Request>,
 }
@@ -183,18 +191,16 @@ define_class!(
         #[allow(non_snake_case)]
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn applicationDidFinishLaunching(&self, _: &NSNotification) {
-            let show_empty = {
-                let s = self.ivars().reader.borrow();
-                s.window.is_none() && !s.queue.working && !s.queue.pending()
-            };
-            if show_empty { self.show(None, Vec::new(), None, None); }
+            if self.current().is_none() {
+                self.add().ensure_empty();
+            }
         }
 
         #[allow(non_snake_case)]
         #[unsafe(method(application:openFiles:))]
         fn application_openFiles(&self, sender: &NSApplication, filenames: &NSArray<NSString>) {
             if let Some(path) = filenames.firstObject() {
-                self.request_open(PathBuf::from(path.to_string()));
+                self.open(PathBuf::from(path.to_string()));
                 sender.replyToOpenOrPrint(NSApplicationDelegateReply::Success);
             } else {
                 sender.replyToOpenOrPrint(NSApplicationDelegateReply::Failure);
@@ -203,11 +209,13 @@ define_class!(
 
         #[allow(non_snake_case)]
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
-        fn applicationShouldTerminateAfterLastWindowClosed(&self, _: &NSApplication) -> bool { true }
+        fn applicationShouldTerminateAfterLastWindowClosed(&self, _: &NSApplication) -> bool {
+            self.documents().iter().all(|document| document.window().is_some())
+        }
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
-            if self.may_leave(|| Leave::Quit) {
+            if self.may_quit() {
                 NSApplicationTerminateReply::TerminateNow
             } else {
                 NSApplicationTerminateReply::TerminateCancel
@@ -215,7 +223,76 @@ define_class!(
         }
     }
 
-    unsafe impl NSWindowDelegate for App {
+    unsafe impl NSMenuItemValidation for App {
+        #[unsafe(method(validateMenuItem:))]
+        fn validate(&self, item: &NSMenuItem) -> bool {
+            item.action().is_none_or(|action| {
+                [sel!(openDocument:), sel!(showSettings:), sel!(showAbout:)].contains(&action)
+                    || self.current().is_some_and(|document| document.validate(item, action))
+            })
+        }
+    }
+
+    impl App {
+        #[unsafe(method(openDocument:))]
+        fn open_document(&self, _: Option<&NSObject>) {
+            if let Some(path) = choose_file(self.mtm()) { self.open(path); }
+        }
+
+        #[unsafe(method(showSettings:))]
+        fn show_settings(&self, _: Option<&AnyObject>) { self.show_panel(false); }
+
+        #[unsafe(method(showAbout:))]
+        fn show_about(&self, _: Option<&AnyObject>) { self.show_panel(true); }
+
+        #[unsafe(method(motionFrame:))]
+        fn motion_frame(&self, link: &AnyObject) { motion::frame(link); }
+
+        #[unsafe(method(checkMotion:))]
+        fn check_motion(&self, _: Option<&AnyObject>) { motion::check(); }
+
+        #[unsafe(method(zoomIn:))]
+        fn zoom_in(&self, _: Option<&NSObject>) { self.with_current(|d| d.zoom(Some(1.25))); }
+
+        #[unsafe(method(zoomOut:))]
+        fn zoom_out(&self, _: Option<&NSObject>) { self.with_current(|d| d.zoom(Some(0.8))); }
+
+        #[unsafe(method(resetZoom:))]
+        fn reset_zoom(&self, _: Option<&NSObject>) { self.with_current(|d| d.zoom(None)); }
+
+        #[unsafe(method(toggleSidebar:))]
+        fn toggle_sidebar(&self, _: Option<&AnyObject>) { self.with_current(Document::turn_sidebar); }
+
+        #[unsafe(method(beginFind:))]
+        fn begin_find(&self, _: Option<&AnyObject>) { self.with_current(Document::show_find); }
+
+        #[unsafe(method(findNext:))]
+        fn find_next(&self, _: Option<&AnyObject>) { self.with_current(|d| d.step_find(true)); }
+
+        #[unsafe(method(findPrevious:))]
+        fn find_previous(&self, _: Option<&AnyObject>) { self.with_current(|d| d.step_find(false)); }
+
+        #[unsafe(method(undoDeletion:))]
+        fn undo_deletion(&self, _: Option<&AnyObject>) { self.with_current(Document::undo); }
+
+        #[unsafe(method(saveDocument:))]
+        fn save_document(&self, _: Option<&AnyObject>) { self.with_current(Document::save); }
+
+        #[unsafe(method(saveDocumentAs:))]
+        fn save_document_as(&self, _: Option<&AnyObject>) { self.with_current(Document::save_as); }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GriffoDocument"]
+    #[ivars = DocumentState]
+    struct Document;
+
+    unsafe impl NSObjectProtocol for Document {}
+
+    unsafe impl NSWindowDelegate for Document {
         #[allow(non_snake_case)]
         #[unsafe(method(windowDidResize:))]
         fn windowDidResize(&self, _: &NSNotification) { self.arrange(); }
@@ -233,10 +310,16 @@ define_class!(
         }
 
         #[unsafe(method(windowShouldClose:))]
-        fn should_close(&self, _: &NSWindow) -> bool { self.may_leave(|| Leave::Close) }
+        fn should_close(&self, _: &NSWindow) -> bool { self.may_leave(Leave::Close) }
+
+        #[unsafe(method(windowWillClose:))]
+        fn will_close(&self, _: &NSNotification) { with_app(|app| app.remove(self)); }
+
+        #[unsafe(method(windowDidBecomeMain:))]
+        fn became_main(&self, _: &NSNotification) { with_app(|app| app.raise(self)); }
     }
 
-    unsafe impl NSDraggingDestination for App {
+    unsafe impl NSDraggingDestination for Document {
         #[allow(non_snake_case)]
         #[unsafe(method(draggingEntered:))]
         fn draggingEntered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
@@ -253,34 +336,7 @@ define_class!(
         }
     }
 
-    unsafe impl NSMenuItemValidation for App {
-        #[unsafe(method(validateMenuItem:))]
-        fn validate(&self, item: &NSMenuItem) -> bool {
-            let s = self.ivars().reader.borrow();
-            let action = item.action();
-            if action == Some(sel!(undoDeletion:)) || action == Some(sel!(saveDocument:)) {
-                s.saves.edits.edited()
-            } else if action == Some(sel!(toggleSidebar:)) {
-                let title = if s.opened.is_some() { "Hide Sidebar" } else { "Show Sidebar" };
-                item.setTitle(&NSString::from_str(title));
-                s.sidebar.is_some()
-            } else if [sel!(beginFind:), sel!(findNext:), sel!(findPrevious:)]
-                .into_iter()
-                .any(|find| action == Some(find))
-            {
-                s.sidebar.is_some() || s.flow.is_some()
-            } else if [sel!(saveDocumentAs:), sel!(zoomIn:), sel!(zoomOut:), sel!(resetZoom:)]
-                .into_iter()
-                .any(|reading| action == Some(reading))
-            {
-                s.flow.is_none() && s.sidebar.is_some()
-            } else {
-                true
-            }
-        }
-    }
-
-    unsafe impl NSControlTextEditingDelegate for App {
+    unsafe impl NSControlTextEditingDelegate for Document {
         #[unsafe(method(controlTextDidChange:))]
         fn find_changed(&self, notification: &NSNotification) {
             let field = notification
@@ -306,35 +362,13 @@ define_class!(
         }
     }
 
-    unsafe impl NSTextFieldDelegate for App {}
+    unsafe impl NSTextFieldDelegate for Document {}
 
-    impl App {
+    impl Document {
         #[unsafe(method(openDocument:))]
         fn open_document(&self, _: Option<&NSObject>) {
-            let panel = NSOpenPanel::openPanel(self.mtm());
-            panel.setCanChooseFiles(true);
-            panel.setCanChooseDirectories(false);
-            panel.setAllowsMultipleSelection(false);
-            #[allow(deprecated)]
-            panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[
-                ns_string!("pdf"), ns_string!("docx"), ns_string!("rtf"), ns_string!("txt"),
-                ns_string!("md"), ns_string!("markdown"),
-            ])));
-            if panel.runModal() == NSModalResponseOK
-                && let Some(path) = panel.URL().and_then(|url| url.path())
-            {
-                self.request_open(PathBuf::from(path.to_string()));
-            }
+            if let Some(path) = choose_file(self.mtm()) { self.request_open(path); }
         }
-
-        #[unsafe(method(zoomIn:))]
-        fn zoom_in(&self, _: Option<&NSObject>) { self.zoom(Some(1.25)); }
-
-        #[unsafe(method(zoomOut:))]
-        fn zoom_out(&self, _: Option<&NSObject>) { self.zoom(Some(0.8)); }
-
-        #[unsafe(method(resetZoom:))]
-        fn reset_zoom(&self, _: Option<&NSObject>) { self.zoom(None); }
 
         #[unsafe(method(revealDocument:))]
         fn reveal_document(&self, _: Option<&NSObject>) {
@@ -353,15 +387,8 @@ define_class!(
 
         #[unsafe(method(toggleSidebar:))]
         fn toggle_sidebar(&self, _: Option<&AnyObject>) {
-            let open = self.ivars().reader.borrow().opened.is_none();
-            self.set_sidebar(open, true);
+            self.turn_sidebar();
         }
-
-        #[unsafe(method(motionFrame:))]
-        fn motion_frame(&self, link: &AnyObject) { motion::frame(link); }
-
-        #[unsafe(method(checkMotion:))]
-        fn check_motion(&self, _: Option<&AnyObject>) { motion::check(); }
 
         #[unsafe(method(advanceMotion:))]
         fn advance_motion(&self, seconds: f64) -> bool { self.slide(seconds) }
@@ -375,35 +402,10 @@ define_class!(
         #[unsafe(method(endReveal:))]
         fn end_reveal(&self, _: Option<&AnyObject>) { self.finish_reveal(); }
 
-        #[unsafe(method(showSettings:))]
-        fn show_settings(&self, _: Option<&AnyObject>) { self.show_panel(false); }
-
-        #[unsafe(method(showAbout:))]
-        fn show_about(&self, _: Option<&AnyObject>) { self.show_panel(true); }
-
-        #[unsafe(method(beginFind:))]
-        fn begin_find(&self, _: Option<&AnyObject>) { self.show_find(); }
-
-        #[unsafe(method(findNext:))]
-        fn find_next(&self, _: Option<&AnyObject>) { self.step_find(true); }
-
-        #[unsafe(method(findPrevious:))]
-        fn find_previous(&self, _: Option<&AnyObject>) { self.step_find(false); }
-
         #[unsafe(method(undoDeletion:))]
         fn undo_deletion(&self, _: Option<&AnyObject>) {
-            let pages = {
-                let mut s = self.ivars().reader.borrow_mut();
-                if s.saves.busy() { None } else { s.saves.edits.undo() }
-            };
-            if let Some(pages) = pages { self.set_pages(pages, 0); }
+            self.undo();
         }
-
-        #[unsafe(method(saveDocument:))]
-        fn save_document(&self, _: Option<&AnyObject>) { self.save(); }
-
-        #[unsafe(method(saveDocumentAs:))]
-        fn save_document_as(&self, _: Option<&AnyObject>) { self.save_as(); }
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, _: &NSEvent) {
@@ -446,12 +448,7 @@ pub(crate) fn run() {
         app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         let delegate: Retained<App> = unsafe {
             objc2::msg_send![
-                super(mtm.alloc::<App>().set_ivars(AppState {
-                    reader: RefCell::default(),
-                    worker: worker::start(|response| {
-                        dispatch2::DispatchQueue::main().exec_async(move || receive(response));
-                    }),
-                })),
+                super(mtm.alloc::<App>().set_ivars(AppState::default())),
                 init
             ]
         };
@@ -461,7 +458,7 @@ pub(crate) fn run() {
         menus(&app, &delegate);
         if let Some(path) = path {
             app.activate();
-            delegate.queue_open(path, None);
+            delegate.add().queue_open(path, None);
         }
         app.run();
         app.setDelegate(None);
@@ -477,22 +474,77 @@ fn with_app(f: impl FnOnce(&App)) {
     });
 }
 
-fn pump() {
-    with_app(App::pump);
-}
-fn scrolled() {
-    with_app(App::follow);
-}
-fn choose_content(row: usize) {
+fn with_document(id: u64, f: impl FnOnce(&Document)) {
     with_app(|app| {
-        if let Some(sidebar) = app.parts().sidebar {
+        let document = app
+            .documents()
+            .into_iter()
+            .find(|document| document.ivars().id == id);
+        if let Some(document) = document {
+            f(&document);
+        }
+    });
+}
+
+fn with_owner(view: &NSView, f: impl FnOnce(&Document)) {
+    let Some(window) = view.window() else {
+        return;
+    };
+    with_app(|app| {
+        let document = app
+            .documents()
+            .into_iter()
+            .find(|document| document.window().as_ref() == Some(&window));
+        if let Some(document) = document {
+            f(&document);
+        }
+    });
+}
+
+fn each_document(f: impl Fn(&Document)) {
+    with_app(|app| {
+        for document in app.documents() {
+            f(&document);
+        }
+    });
+}
+
+fn choose_file(mtm: MainThreadMarker) -> Option<PathBuf> {
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    #[allow(deprecated)]
+    panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[
+        ns_string!("pdf"),
+        ns_string!("docx"),
+        ns_string!("rtf"),
+        ns_string!("txt"),
+        ns_string!("md"),
+        ns_string!("markdown"),
+    ])));
+    (panel.runModal() == NSModalResponseOK)
+        .then(|| panel.URL().and_then(|url| url.path()))
+        .flatten()
+        .map(|path| PathBuf::from(path.to_string()))
+}
+
+fn pump(view: &NSView) {
+    with_owner(view, Document::pump);
+}
+fn scrolled(view: &NSView) {
+    with_owner(view, Document::follow);
+}
+fn choose_content(view: &NSView, row: usize) {
+    with_owner(view, |document| {
+        if let Some(sidebar) = document.parts().sidebar {
             sidebar.choose_content(row);
         }
     });
 }
-fn go_to(slot: usize) {
-    with_app(|app| {
-        let parts = app.parts();
+fn go_to(view: &NSView, slot: usize) {
+    with_owner(view, |document| {
+        let parts = document.parts();
         if let Some(flow) = parts.flow {
             flow.reveal(slot);
         } else if let Some(canvas) = parts.canvas {
@@ -500,12 +552,12 @@ fn go_to(slot: usize) {
         }
     });
 }
-fn delete_pages(slots: &BTreeSet<usize>) {
-    with_app(|app| app.delete_pages(slots));
+fn delete_pages(view: &NSView, slots: &BTreeSet<usize>) {
+    with_owner(view, |document| document.delete_pages(slots));
 }
-fn delete_from(slot: usize) {
-    with_app(|app| {
-        if let Some(sidebar) = app.parts().sidebar {
+fn delete_from(view: &NSView, slot: usize) {
+    with_owner(view, |document| {
+        if let Some(sidebar) = document.parts().sidebar {
             sidebar.ivars().pages.delete_from(slot);
         }
     });
@@ -516,36 +568,34 @@ fn set_appearance(appearance: Appearance) {
 }
 fn set_page_margins(mode: MarginMode) {
     prefs::set_margin_mode(mode);
-    with_app(|app| {
-        if let Some(canvas) = app.parts().canvas
+    each_document(|document| {
+        if let Some(canvas) = document.parts().canvas
             && canvas.margin_mode(mode)
         {
-            app.layout_page_margins();
-            app.pump();
+            document.layout_page_margins();
+            document.pump();
         }
     });
 }
-fn pdf_margins_changed() {
-    with_app(|app| {
-        app.layout_page_margins();
-        app.pump();
+fn pdf_margins_changed(view: &NSView) {
+    with_owner(view, |document| {
+        document.layout_page_margins();
+        document.pump();
     });
 }
 fn set_reduce_motion(reduce: bool) {
     prefs::update(|prefs| prefs.reduce_motion = reduce);
     with_app(|app| {
-        let windows = {
-            let s = app.ivars().reader.borrow();
-            [
-                s.window.clone(),
-                s.settings.as_ref().map(|(window, _)| window.clone()),
-            ]
-        };
-        for window in windows.iter().flatten() {
+        if let Some((window, _)) = &*app.ivars().settings.borrow() {
             calm(window);
         }
+    });
+    each_document(|document| {
+        if let Some(window) = document.window() {
+            calm(&window);
+        }
         if reduce {
-            app.finish_reveal();
+            document.finish_reveal();
         }
     });
     if reduce {
@@ -560,19 +610,19 @@ fn calm(window: &NSWindow) {
     });
 }
 fn prefs_changed() {
-    with_app(|app| {
-        if let Some(flow) = app.parts().flow {
+    each_document(|document| {
+        if let Some(flow) = document.parts().flow {
             flow.set_prefs(prefs::get());
         }
-        let root = app.ivars().reader.borrow().root.clone();
+        let root = document.ivars().reader.borrow().root.clone();
         if let Some(root) = root {
             redraw(&root);
         }
     });
 }
 fn font_changed() {
-    with_app(|app| {
-        let root = app.ivars().reader.borrow().root.clone();
+    each_document(|document| {
+        let root = document.ivars().reader.borrow().root.clone();
         if let Some(root) = root {
             refit(&root);
             redraw(&root);
@@ -595,7 +645,7 @@ fn refit(view: &NSView) {
 }
 fn with_settings(use_settings: impl FnOnce(&settings::Settings)) {
     with_app(|app| {
-        let settings = app.ivars().reader.borrow().settings.clone();
+        let settings = app.ivars().settings.borrow().clone();
         if let Some((_, view)) = settings {
             use_settings(&view);
         }
@@ -603,7 +653,7 @@ fn with_settings(use_settings: impl FnOnce(&settings::Settings)) {
 }
 fn with_about(use_about: impl FnOnce(&about::About)) {
     with_app(|app| {
-        let about = app.ivars().reader.borrow().about.clone();
+        let about = app.ivars().about.borrow().clone();
         if let Some(about) = about {
             use_about(&about);
         }
@@ -619,23 +669,194 @@ fn redraw(view: &NSView) {
         redraw(&children.objectAtIndex(index));
     }
 }
-fn receive(response: Response) {
-    with_app(|app| app.receive(response));
-}
-
-fn schedule_flow_tail() {
+fn schedule_flow_tail(id: u64) {
     let queue = dispatch2::DispatchQueue::main();
+    let append = move || with_document(id, Document::append_flow_tail);
     if let Ok(when) = FLOW_APPEND_DELAY.try_into()
-        && queue
-            .after(when, || with_app(App::append_flow_tail))
-            .is_ok()
+        && queue.after(when, append).is_ok()
     {
         return;
     }
-    queue.exec_async(|| with_app(App::append_flow_tail));
+    queue.exec_async(append);
 }
 
 impl App {
+    fn documents(&self) -> Vec<Retained<Document>> {
+        self.ivars().documents.borrow().clone()
+    }
+
+    fn current(&self) -> Option<Retained<Document>> {
+        self.ivars().documents.borrow().last().cloned()
+    }
+
+    fn with_current(&self, f: impl FnOnce(&Document)) {
+        if let Some(document) = self.current() {
+            f(&document);
+        }
+    }
+
+    fn add(&self) -> Retained<Document> {
+        let id = self.ivars().opened.get();
+        self.ivars().opened.set(id + 1);
+        let worker = worker::start(move |response| {
+            dispatch2::DispatchQueue::main()
+                .exec_async(move || with_document(id, |document| document.receive(response)));
+        });
+        let document: Retained<Document> = unsafe {
+            objc2::msg_send![
+                super(self.mtm().alloc::<Document>().set_ivars(DocumentState {
+                    id,
+                    reader: RefCell::default(),
+                    worker,
+                })),
+                init
+            ]
+        };
+        self.ivars().documents.borrow_mut().push(document.clone());
+        document
+    }
+
+    fn remove(&self, document: &Document) {
+        document.stop();
+        let removed = {
+            let mut documents = self.ivars().documents.borrow_mut();
+            documents
+                .iter()
+                .position(|known| std::ptr::eq(&**known, document))
+                .map(|index| documents.remove(index))
+        };
+        if let Some(removed) = removed {
+            let _ = Retained::autorelease_ptr(removed);
+        }
+    }
+
+    fn raise(&self, document: &Document) {
+        let mut documents = self.ivars().documents.borrow_mut();
+        if let Some(index) = documents
+            .iter()
+            .position(|known| std::ptr::eq(&**known, document))
+        {
+            let raised = documents.remove(index);
+            documents.push(raised);
+        }
+    }
+
+    fn open(&self, path: PathBuf) {
+        self.current()
+            .unwrap_or_else(|| self.add())
+            .request_open(path);
+    }
+
+    fn may_quit(&self) -> bool {
+        for document in self.documents().iter().rev() {
+            if !document.may_leave(Leave::Quit) {
+                if !document.leaving() {
+                    self.keep_open();
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    fn keep_open(&self) {
+        for document in self.documents() {
+            document.ivars().reader.borrow_mut().discarded = false;
+        }
+    }
+
+    fn show_panel(&self, about: bool) {
+        let mtm = self.mtm();
+        let existing = self.ivars().settings.borrow().clone();
+        let (window, settings) = existing.unwrap_or_else(|| {
+            let made = settings::window(mtm);
+            *self.ivars().settings.borrow_mut() = Some(made.clone());
+            made
+        });
+        let shown = window.contentView();
+        let show = |view: &NSView| {
+            if shown.as_deref() != Some(view) {
+                window.setContentView(Some(view));
+                window.setInitialFirstResponder(Some(view));
+            }
+        };
+        if about {
+            settings.leave();
+            let about = self
+                .ivars()
+                .about
+                .borrow_mut()
+                .get_or_insert_with(|| about::About::new(mtm))
+                .clone();
+            show(&about);
+            about.arrive();
+        } else if shown.as_deref() != Some(&**settings) {
+            show(&settings);
+            window.setTitle(ns_string!("Settings"));
+            window.recalculateKeyViewLoop();
+            settings.arrive();
+        }
+        calm(&window);
+        window.makeKeyAndOrderFront(None);
+    }
+}
+
+impl Document {
+    fn window(&self) -> Option<Retained<NSWindow>> {
+        self.ivars().reader.borrow().window.clone()
+    }
+
+    fn stop(&self) {
+        unsafe {
+            let _: () = objc2::msg_send![
+                objc2::class!(NSObject),
+                cancelPreviousPerformRequestsWithTarget: self
+            ];
+        }
+    }
+
+    fn leaving(&self) -> bool {
+        self.ivars().reader.borrow().saves.after_save.is_some()
+    }
+
+    fn validate(&self, item: &NSMenuItem, action: Sel) -> bool {
+        let s = self.ivars().reader.borrow();
+        if action == sel!(undoDeletion:) || action == sel!(saveDocument:) {
+            s.saves.edits.edited()
+        } else if action == sel!(toggleSidebar:) {
+            let title = if s.opened.is_some() {
+                "Hide Sidebar"
+            } else {
+                "Show Sidebar"
+            };
+            item.setTitle(&NSString::from_str(title));
+            s.sidebar.is_some()
+        } else if [sel!(beginFind:), sel!(findNext:), sel!(findPrevious:)].contains(&action) {
+            s.sidebar.is_some() || s.flow.is_some()
+        } else {
+            s.flow.is_none() && s.sidebar.is_some()
+        }
+    }
+
+    fn turn_sidebar(&self) {
+        let open = self.ivars().reader.borrow().opened.is_none();
+        self.set_sidebar(open, true);
+    }
+
+    fn undo(&self) {
+        let pages = {
+            let mut s = self.ivars().reader.borrow_mut();
+            if s.saves.busy() {
+                None
+            } else {
+                s.saves.edits.undo()
+            }
+        };
+        if let Some(pages) = pages {
+            self.set_pages(pages, 0);
+        }
+    }
+
     fn layout_page_margins(&self) {
         let (canvas, window, scroll, inset) = {
             let s = self.ivars().reader.borrow();
@@ -929,6 +1150,7 @@ impl App {
             let s = self.ivars().reader.borrow();
             (s.window.clone(), s.path.clone(), s.saves.edits.edited())
         };
+        self.ivars().reader.borrow_mut().discarded = false;
         canvas.set_pages(pages.clone());
         sidebar.set_pages(pages);
         sidebar.set_footer(deleted);
@@ -1043,6 +1265,7 @@ impl App {
             if let Some(window) = window.filter(|window| !window.isVisible()) {
                 window.makeKeyAndOrderFront(None);
             }
+            with_app(App::keep_open);
             self.alert("The PDF wasn’t saved", &refusal(&error));
             return;
         }
@@ -1052,17 +1275,17 @@ impl App {
             s.saves.edits.clear();
             s.window.clone()
         };
+        if matches!(leave, Some(Leave::Quit)) {
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
         match (leave, path) {
-            (Some(Leave::Quit), _) => {
-                NSApplication::sharedApplication(self.mtm()).terminate(None);
-            }
             (Some(Leave::Close), _) => {
                 if let Some(window) = window {
                     window.close();
                 }
             }
             (Some(Leave::Open(path)), _) => self.queue_open(path, None),
-            (None, Some(path)) => {
+            (None | Some(Leave::Quit), Some(path)) => {
                 if self.ivars().reader.borrow().slide.moving() {
                     self.slide(f64::INFINITY);
                 }
@@ -1081,11 +1304,11 @@ impl App {
                 drop(s);
                 self.queue_open(path, None);
             }
-            (None, None) => {}
+            (None | Some(Leave::Quit), None) => {}
         }
     }
 
-    fn may_leave(&self, leave: impl FnOnce() -> Leave) -> bool {
+    fn may_leave(&self, leave: Leave) -> bool {
         let (count, path, busy) = {
             let s = self.ivars().reader.borrow();
             let now = s
@@ -1095,12 +1318,16 @@ impl App {
             (s.saves.edits.deleted(now), s.path.clone(), s.saves.busy())
         };
         if busy {
-            self.ivars().reader.borrow_mut().saves.after_save = Some(leave());
+            self.ivars().reader.borrow_mut().saves.after_save = Some(leave);
             self.offer_to_close();
             return false;
         }
-        if count == 0 {
+        let quitting = matches!(leave, Leave::Quit);
+        if count == 0 || (quitting && self.ivars().reader.borrow().discarded) {
             return true;
+        }
+        if let Some(window) = self.window().filter(|window| !window.isMainWindow()) {
+            window.makeKeyAndOrderFront(None);
         }
         let alert = NSAlert::new(self.mtm());
         let name = path.as_deref().map(file_name).unwrap_or_default();
@@ -1118,11 +1345,16 @@ impl App {
         }
         let answer = alert.runModal();
         if answer == NSAlertThirdButtonReturn {
-            self.ivars().reader.borrow_mut().saves.edits.clear();
+            let mut s = self.ivars().reader.borrow_mut();
+            if quitting {
+                s.discarded = true;
+            } else {
+                s.saves.edits.clear();
+            }
             return true;
         }
         if answer == NSAlertFirstButtonReturn {
-            self.ivars().reader.borrow_mut().saves.after_save = Some(leave());
+            self.ivars().reader.borrow_mut().saves.after_save = Some(leave);
             self.save();
             self.offer_to_close();
         }
@@ -1188,55 +1420,20 @@ impl App {
 
     fn leave_slow_save(&self) {
         self.end_offer_to_close();
-        let window = {
+        let (window, quitting, abandoned) = {
             let mut s = self.ivars().reader.borrow_mut();
-            if s.saves.abandon() {
-                None
+            let quitting = matches!(s.saves.after_save, Some(Leave::Quit));
+            (s.window.clone(), quitting, s.saves.abandon())
+        };
+        if abandoned && quitting {
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        } else if let Some(window) = window {
+            if abandoned {
+                window.close();
             } else {
-                s.saves.after_save = Some(Leave::Quit);
-                s.window.clone()
+                window.orderOut(None);
             }
-        };
-        match window {
-            Some(window) => window.orderOut(None),
-            None => NSApplication::sharedApplication(self.mtm()).terminate(None),
         }
-    }
-
-    fn show_panel(&self, about: bool) {
-        let mtm = self.mtm();
-        let existing = self.ivars().reader.borrow().settings.clone();
-        let (window, settings) = existing.unwrap_or_else(|| {
-            let made = settings::window(mtm);
-            self.ivars().reader.borrow_mut().settings = Some(made.clone());
-            made
-        });
-        let shown = window.contentView();
-        let show = |view: &NSView| {
-            if shown.as_deref() != Some(view) {
-                window.setContentView(Some(view));
-                window.setInitialFirstResponder(Some(view));
-            }
-        };
-        if about {
-            settings.leave();
-            let about = self
-                .ivars()
-                .reader
-                .borrow_mut()
-                .about
-                .get_or_insert_with(|| about::About::new(mtm))
-                .clone();
-            show(&about);
-            about.arrive();
-        } else if shown.as_deref() != Some(&**settings) {
-            show(&settings);
-            window.setTitle(ns_string!("Settings"));
-            window.recalculateKeyViewLoop();
-            settings.arrive();
-        }
-        calm(&window);
-        window.makeKeyAndOrderFront(None);
     }
 
     fn show_find(&self) {
@@ -1333,6 +1530,7 @@ impl App {
             Theme::Light => Appearance::Dark,
             Theme::Dark => Appearance::Light,
         };
+        each_document(Document::finish_reveal);
         let from = prefs::get().appearance;
         let outgoing = Outgoing::cover(self.mtm(), &root);
         self.apply_theme(next);
@@ -1483,7 +1681,7 @@ impl App {
     }
 
     fn request_open(&self, path: PathBuf) {
-        if self.may_leave(|| Leave::Open(path.clone())) {
+        if self.may_leave(Leave::Open(path.clone())) {
             self.queue_open(path, None);
         }
     }
@@ -1665,7 +1863,7 @@ impl App {
         let mut reader = self.ivars().reader.borrow_mut();
         reader.flow_tail = Some(blocks.into_iter());
         if !std::mem::replace(&mut reader.flow_tail_scheduled, true) {
-            schedule_flow_tail();
+            schedule_flow_tail(self.ivars().id);
         }
     }
 
@@ -1691,7 +1889,7 @@ impl App {
             self.follow();
         }
         if more {
-            schedule_flow_tail();
+            schedule_flow_tail(self.ivars().id);
         }
     }
 

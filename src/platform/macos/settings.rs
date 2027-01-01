@@ -330,11 +330,11 @@ pub(super) fn choose_font(index: usize) {
     super::with_settings(|settings| settings.choose(index));
 }
 
-pub(super) fn choose_first(row: usize) {
+pub(super) fn choose_first(_: &NSView, row: usize) {
     choose_font(row);
 }
 
-pub(super) fn choose_later(row: usize) {
+pub(super) fn choose_later(_: &NSView, row: usize) {
     choose_font(row + 1);
 }
 
