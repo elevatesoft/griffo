@@ -43,6 +43,10 @@
                 <string>public.rtf</string>
                 <string>public.plain-text</string>
                 <string>net.daringfireball.markdown</string>
+                <string>public.html</string>
+                <string>public.xhtml</string>
+                <string>org.idpf.epub-container</string>
+                <string>org.oasis-open.opendocument.text</string>
             </array>
         </dict>
         <dict>

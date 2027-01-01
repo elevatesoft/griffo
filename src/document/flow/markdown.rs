@@ -391,11 +391,9 @@ fn heading(
         &mut p,
         title,
         &RunStyle {
-            bold: true,
             semibold: level == 1,
-            size: (26.0 - 2.0 * f64::from(level)).max(13.0),
             tracking: if level == 1 { -0.48 } else { 0.0 },
-            ..RunStyle::default()
+            ..heading_style(level)
         },
         None,
         0,
@@ -403,6 +401,14 @@ fn heading(
         math,
     );
     append(doc, p)
+}
+
+pub(super) fn heading_style(level: u8) -> RunStyle {
+    RunStyle {
+        bold: true,
+        size: (26.0 - 2.0 * f64::from(level)).max(13.0),
+        ..RunStyle::default()
+    }
 }
 
 fn fence_start(line: &str) -> Option<(u8, usize)> {

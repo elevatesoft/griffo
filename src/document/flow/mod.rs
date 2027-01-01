@@ -1,7 +1,10 @@
 mod code;
 mod docx;
+mod epub;
+mod html;
 mod image;
 mod markdown;
+mod odt;
 mod rtf;
 mod text;
 
@@ -13,6 +16,8 @@ pub(crate) use code::{Name, TAB, Token, hanging_columns};
 const MAX_FILE: usize = 32 * 1024 * 1024;
 const MAX_BLOCKS: usize = 100_000;
 const MAX_DEPTH: usize = 64;
+const PREVIEW_ABOVE: usize = 1000;
+const PREVIEW_BLOCKS: usize = 40;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Format {
@@ -21,6 +26,9 @@ pub(crate) enum Format {
     Text,
     Markdown,
     Code(&'static code::Language),
+    Html,
+    Epub,
+    Odt,
 }
 
 impl Format {
@@ -35,6 +43,11 @@ impl Format {
             ("txt", Self::Text),
             ("md", Self::Markdown),
             ("markdown", Self::Markdown),
+            ("html", Self::Html),
+            ("htm", Self::Html),
+            ("xhtml", Self::Html),
+            ("epub", Self::Epub),
+            ("odt", Self::Odt),
         ]
         .into_iter()
         .find_map(|(ext, format)| extension.eq_ignore_ascii_case(ext).then_some(format))
@@ -54,6 +67,9 @@ impl FlowDoc {
         format: Format,
         preview: Option<&mut dyn FnMut(FlowDoc)>,
     ) -> Result<Self, OpenError> {
+        if matches!(format, Format::Epub) {
+            return epub::open(path, preview);
+        }
         let mut data = Vec::new();
         File::open(path)
             .map_err(OpenError::Io)?
@@ -69,10 +85,26 @@ impl FlowDoc {
         if let Format::Code(language) = format {
             return code::read(&data, language, preview);
         }
-        Self::parse(format, &data)
+        let mut doc = Self::parse(format, &data, Some(path))?;
+        if matches!(format, Format::Html | Format::Odt)
+            && doc.blocks.len() > PREVIEW_ABOVE
+            && let Some(preview) = preview
+        {
+            let rest = doc.blocks.split_off(PREVIEW_BLOCKS);
+            let width = doc.width;
+            preview(std::mem::replace(
+                &mut doc,
+                Self {
+                    blocks: rest,
+                    width,
+                    ..Self::default()
+                },
+            ));
+        }
+        Ok(doc)
     }
 
-    fn parse(format: Format, data: &[u8]) -> Result<Self, OpenError> {
+    fn parse(format: Format, data: &[u8], file: Option<&Path>) -> Result<Self, OpenError> {
         if data.len() > MAX_FILE {
             return Err(OpenError::TooLarge);
         }
@@ -82,6 +114,9 @@ impl FlowDoc {
             Format::Text => text::parse(data),
             Format::Markdown => markdown::parse(data),
             Format::Code(language) => code::read(data, language, None),
+            Format::Html => html::parse(data, file),
+            Format::Odt => odt::parse(data),
+            Format::Epub => Err(OpenError::Unsupported),
         }
     }
 }
@@ -96,10 +131,17 @@ pub(crate) struct Paragraph {
     pub style: ParagraphStyle,
     pub runs: Vec<Run>,
     pub heading: Option<u8>,
+    pub contents: Option<Vec<Contents>>,
     pub marker: Option<String>,
     pub continues: bool,
     pub names: Vec<Name>,
     pub anchors: Vec<String>,
+}
+
+pub(crate) struct Contents {
+    pub title: String,
+    pub level: u8,
+    pub order: usize,
 }
 
 impl Paragraph {
@@ -228,8 +270,14 @@ impl Link {
 }
 
 #[derive(Clone)]
+pub(crate) enum Picture {
+    Memory(Arc<[u8]>),
+    Archived(epub::Archive, usize),
+}
+
+#[derive(Clone)]
 pub(crate) struct Image {
-    pub data: Arc<[u8]>,
+    pub data: Picture,
     pub width: f64,
     pub height: f64,
     pub alt: Option<String>,

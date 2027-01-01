@@ -1,6 +1,6 @@
 mod numbering;
 mod styles;
-mod xml;
+pub(super) mod xml;
 
 use std::{
     borrow::Cow,
@@ -22,18 +22,18 @@ use xml::{Node, Xml};
 
 const MAX_UNPACKED: usize = 64 * 1024 * 1024;
 const MAX_XML: usize = 24 * 1024 * 1024;
-const MAX_IMAGE: usize = 8 * 1024 * 1024;
+pub(super) const MAX_IMAGE: usize = 8 * 1024 * 1024;
 const MAX_COLUMNS: usize = 64;
 const PROGRESSIVE_XML_BYTES: usize = 512 * 1024;
 const PREVIEW_CHILDREN: usize = 40;
 
-struct Package<'a> {
+pub(super) struct Package<'a> {
     zip: ZipArchive<Cursor<&'a [u8]>>,
     remaining: usize,
 }
 
 impl<'a> Package<'a> {
-    fn new(data: &'a [u8]) -> Result<Self, OpenError> {
+    pub(super) fn new(data: &'a [u8]) -> Result<Self, OpenError> {
         let zip = ZipArchive::new(Cursor::new(data)).map_err(|_| OpenError::Damaged)?;
         if zip.len() > 4096 {
             return Err(OpenError::TooLarge);
@@ -44,7 +44,7 @@ impl<'a> Package<'a> {
         })
     }
 
-    fn bytes(&mut self, path: &str, max: usize) -> Result<Option<Vec<u8>>, OpenError> {
+    pub(super) fn bytes(&mut self, path: &str, max: usize) -> Result<Option<Vec<u8>>, OpenError> {
         let entry = match self.zip.by_name(path) {
             Ok(entry) => entry,
             Err(ZipError::FileNotFound) => return Ok(None),
@@ -67,7 +67,7 @@ impl<'a> Package<'a> {
         Ok(Some(bytes))
     }
 
-    fn xml(&mut self, path: &str) -> Result<Option<String>, OpenError> {
+    pub(super) fn xml(&mut self, path: &str) -> Result<Option<String>, OpenError> {
         self.bytes(path, MAX_XML)?
             .map(|b| {
                 if b.starts_with(b"\xff\xfe") || b.starts_with(b"\xfe\xff") {
@@ -150,7 +150,7 @@ impl Relations {
     }
 }
 
-fn relative(part: &str, target: &str) -> Option<String> {
+pub(super) fn relative(part: &str, target: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(target.len());
     let mut tail = target.as_bytes();
     while let Some((&byte, rest)) = tail.split_first() {

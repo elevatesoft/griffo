@@ -111,6 +111,9 @@ impl Failure {
             Some(Format::Rtf) => "RTF file",
             Some(Format::Markdown) => "Markdown file",
             Some(Format::Text | Format::Code(_)) => "text file",
+            Some(Format::Html) => "HTML file",
+            Some(Format::Epub) => "EPUB book",
+            Some(Format::Odt) => "ODT file",
             None if pdf => "PDF",
             _ => "file",
         };

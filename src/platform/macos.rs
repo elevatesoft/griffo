@@ -2284,6 +2284,9 @@ fn error_detail(path: &Path, error: &OpenError) -> (String, Sheet) {
         Some(Format::Rtf) => "RTF file",
         Some(Format::Markdown) => "Markdown file",
         Some(Format::Text | Format::Code(_)) => "text file",
+        Some(Format::Html) => "HTML file",
+        Some(Format::Epub) => "EPUB book",
+        Some(Format::Odt) => "ODT file",
         None if pdf => "PDF",
         None => "file",
     };
@@ -2304,6 +2307,7 @@ fn error_detail(path: &Path, error: &OpenError) -> (String, Sheet) {
             },
             Sheet::Folded,
         ),
+        OpenError::Protected => (error.to_string(), Sheet::Folded),
         OpenError::TooLarge => {
             (format!("This {kind} is larger than Griffo can open."), Sheet::Folded)
         }
@@ -2573,6 +2577,9 @@ mod tests {
             ("sample.rtf", "RTF file"),
             ("sample.md", "Markdown file"),
             ("sample.MARKDOWN", "Markdown file"),
+            ("sample.htm", "HTML file"),
+            ("sample.epub", "EPUB book"),
+            ("sample.odt", "ODT file"),
             ("sample.txt", "text file"),
             ("sample.rs", "text file"),
             ("Makefile", "text file"),
