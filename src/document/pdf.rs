@@ -76,6 +76,12 @@ impl VerifiedCopy {
     }
 }
 
+fn has_header(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(1024)]
+        .windows(5)
+        .any(|prefix| prefix == b"%PDF-")
+}
+
 impl FixedPdf {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, OpenError> {
         #[cfg(target_os = "macos")]
@@ -102,6 +108,13 @@ impl FixedPdf {
         if bytes.len() as u64 > FILE_LIMIT {
             return Err(OpenError::TooLarge);
         }
+        if !has_header(&bytes)
+            && path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+        {
+            return Err(OpenError::Damaged);
+        }
         #[cfg(target_os = "macos")]
         {
             let source = file_save::Source::for_open(requested, resolved, &meta);
@@ -123,10 +136,7 @@ impl FixedPdf {
     }
 
     fn from_bytes(bytes: Vec<u8>, password: Option<&str>) -> Result<Self, OpenError> {
-        if !bytes[..bytes.len().min(1024)]
-            .windows(5)
-            .any(|prefix| prefix == b"%PDF-")
-        {
+        if !has_header(&bytes) {
             return Err(OpenError::Unsupported);
         }
         let pdf =
@@ -757,6 +767,18 @@ mod tests {
             FixedPdf::from_bytes(b"%PDF-1.7\nbroken".to_vec(), None),
             Err(OpenError::Damaged)
         ));
+    }
+
+    #[test]
+    fn only_a_file_named_pdf_is_damaged_without_a_pdf_header() {
+        for (name, damaged) in [("page.pdf", true), ("page.PDF", true), ("page.pptx", false)] {
+            let path = std::env::temp_dir().join(format!("griffo-{}-{name}", std::process::id()));
+            std::fs::write(&path, "<html>Sign in to download</html>").unwrap();
+            let error = FixedPdf::open(&path, None).err();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(matches!(error, Some(OpenError::Damaged)), damaged);
+            assert_eq!(matches!(error, Some(OpenError::Unsupported)), !damaged);
+        }
     }
 
     #[test]

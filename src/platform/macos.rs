@@ -43,6 +43,7 @@ use objc2_foundation::{
 };
 
 use crate::{
+    arguments,
     colors::Appearance,
     document::flow::{Block, FlowDoc, Format},
     document::{OpenError, Page, SaveError, Theme},
@@ -426,10 +427,9 @@ define_class!(
 );
 
 pub(crate) fn run() {
-    let path = std::env::args_os()
-        .skip(1)
-        .find(|arg| !arg.to_string_lossy().starts_with("-psn_"))
-        .map(PathBuf::from);
+    let path = arguments::files(std::env::args_os().skip(1))
+        .into_iter()
+        .next();
     autoreleasepool(|_| {
         let mtm = MainThreadMarker::new().unwrap();
         let app = NSApplication::sharedApplication(mtm);
@@ -1963,6 +1963,11 @@ fn ends_early(path: &Path) -> bool {
     let read = || {
         let mut file = File::open(path)?;
         let length = file.metadata()?.len();
+        let mut head = Vec::new();
+        (&mut file).take(1024).read_to_end(&mut head)?;
+        if !head.windows(5).any(|bytes| bytes == b"%PDF-") {
+            return Ok(false);
+        }
         file.seek(SeekFrom::Start(length.saturating_sub(2048)))?;
         let mut tail = Vec::new();
         file.take(2048).read_to_end(&mut tail)?;
@@ -2158,6 +2163,26 @@ mod tests {
                 format!("This {kind} is larger than Griffo can open.")
             );
             assert!(matches!(sheet, super::Sheet::Folded));
+        }
+    }
+
+    #[test]
+    fn only_a_real_pdf_is_described_as_cut_short() {
+        for (text, detail) in [
+            (
+                "<html>Sign in to download</html>",
+                "This PDF can’t be read. The file is damaged.",
+            ),
+            (
+                "%PDF-1.7\n1 0 obj",
+                "This PDF can’t be read. The end of the file is missing, which usually means a download stopped early.",
+            ),
+        ] {
+            let path = std::env::temp_dir().join(format!("griffo-cut-{}.pdf", std::process::id()));
+            std::fs::write(&path, text).unwrap();
+            let (shown, _) = error_detail(&path, &OpenError::Damaged);
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(shown, detail);
         }
     }
 }

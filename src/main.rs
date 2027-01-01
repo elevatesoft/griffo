@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+#[cfg(any(target_os = "macos", test))]
+mod arguments;
 mod colors;
 mod document;
 mod edits;
