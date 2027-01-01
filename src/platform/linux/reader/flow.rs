@@ -1,7 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
-    ffi::{CStr, CString, c_void},
+    ffi::{CString, c_void},
     mem::MaybeUninit,
     ptr,
 };
@@ -15,13 +15,14 @@ use crate::{
     document::{
         OutlineEntry, Theme,
         flow::{
-            Alignment, Block, FlowDoc, Format, Inline, Math, Paragraph, Picture, RunStyle, Token,
+            Alignment, Block, FlowDoc, Format, Image, Inline, Link, Math, Paragraph, RunStyle,
+            Token,
         },
     },
     find::FlowFind,
 };
 
-use super::{Shell, code, connect, css, formula, marks, theme};
+use super::{Shell, code, connect, css, formula, links, marks, pictures, tables, theme};
 
 type TextRange = (usize, usize);
 
@@ -30,7 +31,7 @@ pub(super) struct Flow {
     pub view: *mut gtk::GtkTextView,
     buffer: *mut gtk::GtkTextBuffer,
     tags: RefCell<HashMap<Style, *mut gtk::GtkTextTag>>,
-    headings: RefCell<Vec<OutlineEntry>>,
+    headings: RefCell<Vec<(Option<usize>, OutlineEntry)>>,
     parts: RefCell<VecDeque<Block>>,
     find: RefCell<Option<FlowFind<CString, TextRange>>>,
     found: *mut gtk::GtkTextTag,
@@ -44,7 +45,14 @@ pub(super) struct Flow {
     code_continues: Cell<bool>,
     code_lines: RefCell<HashMap<i32, *mut gtk::GtkTextTag>>,
     formulas: RefCell<Vec<formula::Item>>,
+    tables: RefCell<Vec<tables::Item>>,
     hidden: *mut gtk::GtkTextTag,
+    link: *mut gtk::GtkTextTag,
+    links: RefCell<links::Links>,
+    pending_link: RefCell<Option<std::sync::Arc<str>>>,
+    press: Cell<Option<(f64, f64, usize)>>,
+    pictures: RefCell<pictures::Pictures>,
+    picture_idle: Cell<u32>,
 }
 
 /// Document lengths are points, 72 to an inch. The window has 96 pixels to an inch.
@@ -116,6 +124,13 @@ impl Flow {
                 1_i32,
                 ptr::null::<i8>(),
             );
+            let link = tag(buffer);
+            gobject_sys::g_object_set(
+                link.cast(),
+                c"underline".as_ptr(),
+                pango::PANGO_UNDERLINE_SINGLE,
+                ptr::null::<i8>(),
+            );
             Self {
                 scroll,
                 view: view.cast(),
@@ -133,7 +148,14 @@ impl Flow {
                 code_continues: Cell::new(false),
                 code_lines: RefCell::default(),
                 formulas: RefCell::default(),
+                tables: RefCell::default(),
                 hidden,
+                link,
+                links: RefCell::default(),
+                pending_link: RefCell::default(),
+                press: Cell::new(None),
+                pictures: RefCell::default(),
+                picture_idle: Cell::new(0),
                 monitor,
                 paragraphs: RefCell::default(),
             }
@@ -150,14 +172,33 @@ impl Flow {
             );
             connect!(self.monitor, c"resize", resized, shell);
             connect!(self.view, c"copy-clipboard", copy, shell);
+            connect!(
+                gtk::gtk_scrolled_window_get_vadjustment(self.scroll.cast()),
+                c"changed",
+                scrolled,
+                shell
+            );
+            let click = gtk::gtk_gesture_click_new();
+            gtk::gtk_gesture_single_set_button(click.cast(), 1);
+            gtk::gtk_event_controller_set_propagation_phase(click.cast(), gtk::GTK_PHASE_CAPTURE);
+            connect!(click, c"pressed", pressed, shell);
+            connect!(click, c"released", released, shell);
+            gtk::gtk_widget_add_controller(self.view.cast(), click.cast());
+            let hover = gtk::gtk_event_controller_motion_new();
+            connect!(hover, c"motion", hover_link, shell);
+            connect!(hover, c"leave", leave_link, shell);
+            gtk::gtk_widget_add_controller(self.view.cast(), hover);
             gtk::gtk_scrolled_window_set_overlay_scrolling(self.scroll.cast(), 1);
             gtk::gtk_scrolled_window_set_propagate_natural_width(self.scroll.cast(), 0);
         }
     }
 
     pub fn stop(&self) {
-        if self.idle.get() != 0 {
-            unsafe { glib_sys::g_source_remove(self.idle.replace(0)) };
+        for source in [&self.idle, &self.picture_idle] {
+            let id = source.replace(0);
+            if id != 0 {
+                unsafe { glib_sys::g_source_remove(id) };
+            }
         }
     }
 
@@ -169,6 +210,11 @@ impl Flow {
             self.headings.borrow_mut().clear();
             self.find.replace(None);
             let formulas = self.formulas.take();
+            self.tables.borrow_mut().clear();
+            self.links.replace(links::Links::default());
+            self.pending_link.replace(None);
+            self.press.set(None);
+            self.pictures.replace(pictures::Pictures::default());
             self.code_continues.set(false);
             gtk::gtk_text_buffer_set_text(self.buffer, c"".as_ptr(), 0);
             let table = gtk::gtk_text_buffer_get_tag_table(self.buffer);
@@ -285,6 +331,96 @@ impl Flow {
                 for item in self.formulas.borrow().iter() {
                     item.resize(column);
                 }
+                for item in self.tables.borrow().iter() {
+                    item.resize(column);
+                }
+                self.pictures.borrow().resize(column);
+            }
+        }
+    }
+
+    pub(super) unsafe fn picture(
+        &self,
+        at: usize,
+        image: Image,
+        cap: Option<f64>,
+    ) -> *mut gtk::GtkWidget {
+        unsafe {
+            self.pictures
+                .borrow_mut()
+                .add(at, image, self.width.get(), cap)
+        }
+    }
+
+    unsafe fn picture_viewport(&self, shell: &Shell) {
+        unsafe {
+            if gtk::gtk_widget_get_visible(self.scroll) == 0 {
+                return;
+            }
+            let mut rect = MaybeUninit::<gdk::GdkRectangle>::uninit();
+            gtk::gtk_text_view_get_visible_rect(self.view, rect.as_mut_ptr());
+            let rect = rect.assume_init();
+            if rect.height <= 1 {
+                return;
+            }
+            let offset = |y, right| {
+                let mut iter = self.iter(0);
+                let x = if right {
+                    rect.x.saturating_add(rect.width)
+                } else {
+                    rect.x
+                };
+                gtk::gtk_text_view_get_iter_at_location(self.view, &mut iter, x, y);
+                gtk::gtk_text_iter_get_offset(&iter) as usize
+            };
+            let from = offset((rect.y - rect.height).max(0), false);
+            let to = offset(rect.y.saturating_add(rect.height.saturating_mul(2)), true);
+            let center = offset(rect.y.saturating_add(rect.height / 2), false);
+            if self
+                .pictures
+                .borrow_mut()
+                .viewport(from, to.max(from), center)
+                && self.picture_idle.get() == 0
+            {
+                self.picture_idle.set(glib_sys::g_idle_add(
+                    Some(decode_picture),
+                    ptr::from_ref(shell).cast_mut().cast(),
+                ));
+            }
+        }
+    }
+
+    unsafe fn offset_at(&self, x: f64, y: f64) -> Option<usize> {
+        unsafe {
+            let (mut bx, mut by) = (0, 0);
+            gtk::gtk_text_view_window_to_buffer_coords(
+                self.view,
+                gtk::GTK_TEXT_WINDOW_WIDGET,
+                x.floor() as i32,
+                y.floor() as i32,
+                &mut bx,
+                &mut by,
+            );
+            let mut iter = self.iter(0);
+            (gtk::gtk_text_view_get_iter_at_position(self.view, &mut iter, ptr::null_mut(), bx, by)
+                != 0)
+                .then(|| gtk::gtk_text_iter_get_offset(&iter) as usize)
+        }
+    }
+
+    pub(super) unsafe fn open_link(&self, shell: &Shell, link: Link) {
+        unsafe {
+            self.pending_link.replace(None);
+            match link {
+                Link::Anchor(target) => {
+                    let offset = self.links.borrow().destination(&target);
+                    if let Some(offset) = offset {
+                        self.jump(offset);
+                    } else {
+                        self.pending_link.replace(Some(target));
+                    }
+                }
+                Link::External(target) => links::launch(shell, &target),
             }
         }
     }
@@ -359,40 +495,73 @@ impl Flow {
         }
     }
 
+    pub(super) fn navigation(&self, paragraph: &Paragraph, start: usize) {
+        {
+            let mut links = self.links.borrow_mut();
+            for anchor in &paragraph.anchors {
+                links.anchor(anchor.clone(), start);
+            }
+        }
+        if let Some(entries) = &paragraph.contents {
+            self.headings
+                .borrow_mut()
+                .extend(entries.iter().map(|entry| {
+                    (
+                        Some(entry.order),
+                        OutlineEntry {
+                            title: entry.title.clone(),
+                            page: Some(start),
+                            depth: usize::from(entry.level.saturating_sub(1)),
+                        },
+                    )
+                }));
+        } else if let Some(level) = paragraph.heading {
+            let title: String = paragraph
+                .runs
+                .iter()
+                .flat_map(|run| match &run.content {
+                    Inline::Text(text) => text.chars(),
+                    Inline::Math(math) => math.source.chars(),
+                    Inline::Image(image) => image.alt.as_deref().unwrap_or_default().chars(),
+                })
+                .take(512)
+                .collect();
+            let title = title.trim();
+            if !title.is_empty() {
+                self.headings.borrow_mut().push((
+                    None,
+                    OutlineEntry {
+                        title: title.into(),
+                        page: Some(start),
+                        depth: usize::from(level.saturating_sub(1)),
+                    },
+                ));
+            }
+        }
+    }
+
     unsafe fn paragraph(&self, paragraph: Paragraph, theme: Theme) {
         unsafe {
             let start = self.end();
+            self.navigation(&paragraph, start);
             let listing = self.code.get() || paragraph.runs.iter().any(|r| r.style.token.is_some());
             let mut source = listing.then(|| code::source(&paragraph.runs));
             if let Some(source) = &source {
                 self.headings
                     .borrow_mut()
-                    .extend(paragraph.names.into_iter().map(|name| OutlineEntry {
-                        page: Some(start + code::character_offset(source, name.offset)),
-                        depth: usize::from(name.level),
-                        title: name.title,
+                    .extend(paragraph.names.into_iter().map(|name| {
+                        (
+                            None,
+                            OutlineEntry {
+                                page: Some(start + code::character_offset(source, name.offset)),
+                                depth: usize::from(name.level),
+                                title: name.title,
+                            },
+                        )
                     }));
             }
-            if let Some(level) = paragraph.heading {
-                let title = paragraph
-                    .runs
-                    .iter()
-                    .filter_map(|run| match &run.content {
-                        Inline::Text(text) => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>();
-                let title = title.trim();
-                if !title.is_empty() {
-                    self.headings.borrow_mut().push(OutlineEntry {
-                        title: title.into(),
-                        page: Some(start),
-                        depth: usize::from(level.saturating_sub(1)),
-                    });
-                }
-            }
             if let Some(marker) = paragraph.marker {
-                self.insert(&marker);
+                self.insert(marker.trim_end());
                 self.insert(" ");
             }
             let size = paragraph
@@ -410,16 +579,7 @@ impl Flow {
                         let inset = ((paragraph.style.left + paragraph.style.right) * PX) as i32;
                         match formula::Item::new(math, from, self.width.get(), inset, theme) {
                             Ok(mut item) => {
-                                let mut iter = self.iter(from);
-                                let anchor = gtk::gtk_text_buffer_create_child_anchor(
-                                    self.buffer,
-                                    &mut iter,
-                                );
-                                gtk::gtk_text_view_add_child_at_anchor(
-                                    self.view,
-                                    item.widget,
-                                    anchor,
-                                );
+                                self.attach(from, item.widget);
                                 item.set_rise(tag(self.buffer));
                                 self.apply(item.rise, (from, from + 1));
                                 style_from += 1;
@@ -434,47 +594,22 @@ impl Flow {
                         }
                     }
                     Inline::Image(image) => {
-                        let texture = match image.data {
-                            Picture::Memory(data) => {
-                                let bytes = glib_sys::g_bytes_new(data.as_ptr().cast(), data.len());
-                                let texture =
-                                    gdk::gdk_texture_new_from_bytes(bytes, ptr::null_mut());
-                                glib_sys::g_bytes_unref(bytes);
-                                texture
-                            }
-                            Picture::Archived(..) => ptr::null_mut(),
-                        };
-                        if texture.is_null() {
-                            if let Some(alt) = image.alt.as_deref() {
-                                self.insert(alt);
-                            }
-                        } else {
-                            let mut iter = self.iter(from);
-                            let anchor =
-                                gtk::gtk_text_buffer_create_child_anchor(self.buffer, &mut iter);
-                            let picture = gtk::gtk_picture_new_for_paintable(texture.cast());
-                            gtk::gtk_picture_set_can_shrink(picture.cast(), 1);
-                            let factor =
-                                (self.paper.get() / (image.width * PX).max(1.)).min(1.) * PX;
-                            gtk::gtk_widget_set_size_request(
-                                picture,
-                                (image.width * factor).clamp(1., 900.) as i32,
-                                (image.height * factor).clamp(1., 1600.) as i32,
-                            );
-                            if let Some(alt) = image
-                                .alt
-                                .as_ref()
-                                .and_then(|s| CString::new(s.as_str()).ok())
-                            {
-                                gtk::gtk_picture_set_alternative_text(picture.cast(), alt.as_ptr());
-                            }
-                            gtk::gtk_text_view_add_child_at_anchor(self.view, picture, anchor);
-                            gobject_sys::g_object_unref(texture.cast());
-                        }
+                        let picture = self.picture(from, image, None);
+                        self.attach(from, picture);
                     }
                 }
-                let to = gtk::gtk_text_buffer_get_char_count(self.buffer) as usize;
+                let to = self.end();
                 if from < to {
+                    if let Some(link) = run.link
+                        && match &link {
+                            Link::Anchor(_) => true,
+                            Link::External(target) => links::allowed(target),
+                        }
+                    {
+                        run_style.underline = true;
+                        self.links.borrow_mut().range(from, to, link);
+                        self.apply(self.link, (from, to));
+                    }
                     self.apply_style(&run_style, theme, (style_from, to));
                 }
             }
@@ -587,21 +722,27 @@ impl Flow {
         }
     }
 
-    unsafe fn block(&self, block: Block, theme: Theme) {
+    unsafe fn attach(&self, offset: usize, widget: *mut gtk::GtkWidget) {
+        unsafe {
+            let mut iter = self.iter(offset);
+            let anchor = gtk::gtk_text_buffer_create_child_anchor(self.buffer, &mut iter);
+            gtk::gtk_text_view_add_child_at_anchor(self.view, widget, anchor);
+        }
+    }
+
+    unsafe fn block(&self, shell: &Shell, block: Block, theme: Theme) {
         unsafe {
             match block {
                 Block::Paragraph(p) => self.paragraph(p, theme),
                 Block::Table(table) => {
-                    let mut row = 0;
-                    for cell in table.cells {
-                        if cell.row != row {
-                            row = cell.row;
-                            self.insert("\n");
-                        }
-                        for block in cell.blocks {
-                            self.block(block, theme);
-                        }
-                    }
+                    let from = self.end();
+                    let (item, source) =
+                        tables::Item::new(table, self, shell, from, self.width.get(), theme);
+                    self.attach(from, item.widget);
+                    self.insert(&source);
+                    self.apply(self.hidden, (from + 1, self.end()));
+                    self.tables.borrow_mut().push(item);
+                    self.insert("\n");
                 }
             }
         }
@@ -728,29 +869,43 @@ impl Flow {
             rgba(self.found, c"foreground-rgba", marks.select_ink);
             rgba(self.current, c"background-rgba", marks.accent);
             rgba(self.current, c"foreground-rgba", colors::paper(theme));
+            rgba(
+                self.link,
+                c"foreground-rgba",
+                colors::code(Token::Name, theme),
+            );
         }
-        unsafe { self.formula_colors(theme, marks) }
+        unsafe { self.attachment_colors(theme, marks) }
     }
 
-    pub(super) unsafe fn formula_colors(&self, theme: Theme, marks: Marks) {
+    pub(super) unsafe fn attachment_colors(&self, theme: Theme, marks: Marks) {
         unsafe {
             let find = self.find.borrow();
-            for item in self.formulas.borrow().iter() {
-                let highlight = find.as_ref().and_then(|find| {
-                    let hits = &find.hits;
-                    let next = hits.partition_point(|&(_, end)| end <= item.from);
-                    if hits
+            let matched = |from, to| {
+                find.as_ref().map_or((false, false), |find| {
+                    let next = find.hits.partition_point(|&(_, end)| end <= from);
+                    let hit = find.hits.get(next).is_some_and(|&(start, _)| start < to);
+                    let current = find
+                        .hits
                         .get(find.current)
-                        .is_some_and(|&(start, end)| start < item.to && item.from < end)
-                    {
-                        Some((marks.accent, colors::paper(theme)))
-                    } else if hits.get(next).is_some_and(|&(start, _)| start < item.to) {
-                        Some((marks.select, marks.select_ink))
-                    } else {
-                        None
-                    }
-                });
+                        .is_some_and(|&(start, end)| start < to && from < end);
+                    (hit, current)
+                })
+            };
+            for item in self.formulas.borrow().iter() {
+                let (found, current) = matched(item.from, item.to);
+                let highlight = if current {
+                    Some((marks.accent, colors::paper(theme)))
+                } else if found {
+                    Some((marks.select, marks.select_ink))
+                } else {
+                    None
+                };
                 item.colors(theme, highlight);
+            }
+            for item in self.tables.borrow().iter() {
+                let (found, current) = matched(item.from, item.to);
+                item.highlight(found, current);
             }
         }
     }
@@ -767,51 +922,53 @@ impl Flow {
             {
                 return false;
             }
-            let from = gtk::gtk_text_iter_get_offset(a.as_ptr()) as usize;
-            let to = gtk::gtk_text_iter_get_offset(b.as_ptr()) as usize;
-            let items = self.formulas.borrow();
-            let first = items.partition_point(|item| item.to <= from);
-            if items.get(first).is_none_or(|item| item.from >= to) {
+            let mut from = gtk::gtk_text_iter_get_offset(a.as_ptr()) as usize;
+            let mut to = gtk::gtk_text_iter_get_offset(b.as_ptr()) as usize;
+            let start = self.attachment_at(from);
+            let end = self.attachment_at(to - 1);
+            let has_hidden = start.is_some() || end.is_some() || {
+                let formulas = self.formulas.borrow();
+                let tables = self.tables.borrow();
+                formulas
+                    .get(formulas.partition_point(|item| item.to <= from))
+                    .is_some_and(|item| item.from < to)
+                    || tables
+                        .get(tables.partition_point(|item| item.to <= from))
+                        .is_some_and(|item| item.from < to)
+            };
+            if !has_hidden {
                 return false;
             }
-            let mut text = String::new();
-            let mut at = from;
-            for item in items[first..].iter().take_while(|item| item.from < to) {
-                self.copy_text(&mut text, at, item.from);
-                text.push_str(item.source());
-                at = item.to;
+            if let Some((start, _)) = start {
+                from = start;
             }
-            self.copy_text(&mut text, at, to);
-            if let Ok(text) = CString::new(text) {
-                gdk::gdk_clipboard_set_text(
-                    gtk::gtk_widget_get_clipboard(self.view.cast()),
-                    text.as_ptr(),
-                );
+            if let Some((_, end)) = end {
+                to = end;
+            }
+            let text =
+                gtk::gtk_text_buffer_get_text(self.buffer, &self.iter(from), &self.iter(to), 1);
+            if !text.is_null() {
+                gdk::gdk_clipboard_set_text(gtk::gtk_widget_get_clipboard(self.view.cast()), text);
+                glib_sys::g_free(text.cast());
                 return true;
             }
             false
         }
     }
 
-    unsafe fn copy_text(&self, text: &mut String, from: usize, to: usize) {
-        if from < to {
-            unsafe {
-                let part =
-                    gtk::gtk_text_buffer_get_text(self.buffer, &self.iter(from), &self.iter(to), 0);
-                if !part.is_null() {
-                    text.push_str(&CStr::from_ptr(part).to_string_lossy());
-                    glib_sys::g_free(part.cast());
-                }
-            }
-        }
-    }
-
-    fn formula_start(&self, offset: usize) -> usize {
-        let items = self.formulas.borrow();
-        items
-            .get(items.partition_point(|item| item.to <= offset))
-            .filter(|item| item.from < offset)
-            .map_or(offset, |item| item.from)
+    fn attachment_at(&self, offset: usize) -> Option<TextRange> {
+        let formulas = self.formulas.borrow();
+        let tables = self.tables.borrow();
+        formulas
+            .get(formulas.partition_point(|item| item.to <= offset))
+            .filter(|item| item.from <= offset)
+            .map(|item| (item.from, item.to))
+            .or_else(|| {
+                tables
+                    .get(tables.partition_point(|item| item.to <= offset))
+                    .filter(|item| item.from <= offset)
+                    .map(|item| (item.from, item.to))
+            })
     }
 
     unsafe fn end(&self) -> usize {
@@ -895,6 +1052,7 @@ impl Flow {
         unsafe {
             let table = gtk::gtk_text_buffer_get_tag_table(self.buffer);
             let max = gtk::gtk_text_tag_table_get_size(table) - 1;
+            gtk::gtk_text_tag_set_priority(self.link, max);
             gtk::gtk_text_tag_set_priority(self.found, max);
             gtk::gtk_text_tag_set_priority(self.current, max);
             for &hit in &find.hits {
@@ -903,7 +1061,7 @@ impl Flow {
             if let Some(&hit) = find.hits.get(find.current) {
                 self.apply(self.current, hit);
                 if reveal {
-                    self.reveal(self.formula_start(hit.0));
+                    self.reveal(self.attachment_at(hit.0).map_or(hit.0, |range| range.0));
                 }
             }
         }
@@ -923,7 +1081,7 @@ impl Flow {
                 }
                 if let Some(hit) = find.step(forward) {
                     self.apply(self.current, hit);
-                    self.reveal(self.formula_start(hit.0));
+                    self.reveal(self.attachment_at(hit.0).map_or(hit.0, |range| range.0));
                 }
                 find.status()
             } else {
@@ -967,17 +1125,32 @@ unsafe extern "C" fn append_blocks(data: *mut c_void) -> i32 {
         for _ in 0..32 {
             let block = flow.parts.borrow_mut().pop_front();
             let Some(block) = block else { break };
-            flow.block(block, theme);
+            flow.block(shell, block, theme);
         }
+        let pending = flow
+            .pending_link
+            .borrow()
+            .as_deref()
+            .and_then(|target| flow.links.borrow().destination(target));
+        if let Some(offset) = pending {
+            flow.pending_link.replace(None);
+            flow.jump(offset);
+        }
+        flow.picture_viewport(shell);
         if !flow.parts.borrow().is_empty() {
             return 1;
         }
-        let headings = flow.headings.borrow().clone();
-        shell
-            .reader
-            .sidebar
-            .set_flow_outline(headings, flow.code.get());
+        let mut headings = flow.headings.borrow().clone();
+        if headings.iter().any(|(order, _)| order.is_some()) {
+            headings.sort_by_key(|(order, _)| order.unwrap_or(usize::MAX));
+        }
+        shell.reader.sidebar.set_flow_outline(
+            headings.into_iter().map(|(_, entry)| entry).collect(),
+            flow.code.get(),
+        );
         shell.reader.sidebar.follow(flow.top_offset());
+        let table = gtk::gtk_text_buffer_get_tag_table(flow.buffer);
+        gtk::gtk_text_tag_set_priority(flow.link, gtk::gtk_text_tag_table_get_size(table) - 1);
         let query = flow.find.borrow().as_ref().map(|find| find.query.clone());
         if let Some(query) = query {
             let status = flow.find(&query.to_string_lossy(), false);
@@ -993,11 +1166,16 @@ unsafe extern "C" fn scrolled(_: *mut gtk::GtkAdjustment, data: *mut c_void) {
     unsafe {
         let shell = &*data.cast::<Shell>();
         shell.reader.flow.show_position(shell);
+        shell.reader.flow.picture_viewport(shell);
     }
 }
 
 unsafe extern "C" fn resized(_: *mut gtk::GtkDrawingArea, _: i32, _: i32, data: *mut c_void) {
-    unsafe { (*data.cast::<Shell>()).reader.flow.resize() }
+    unsafe {
+        let shell = &*data.cast::<Shell>();
+        shell.reader.flow.resize();
+        shell.reader.flow.picture_viewport(shell);
+    }
 }
 
 unsafe extern "C" fn copy(view: *mut gtk::GtkTextView, data: *mut c_void) {
@@ -1005,5 +1183,88 @@ unsafe extern "C" fn copy(view: *mut gtk::GtkTextView, data: *mut c_void) {
         if (*data.cast::<Shell>()).reader.flow.copy() {
             gobject_sys::g_signal_stop_emission_by_name(view.cast(), c"copy-clipboard".as_ptr());
         }
+    }
+}
+
+unsafe extern "C" fn decode_picture(data: *mut c_void) -> i32 {
+    unsafe {
+        let flow = &(*data.cast::<Shell>()).reader.flow;
+        if flow.pictures.borrow_mut().decode_one() {
+            1
+        } else {
+            flow.picture_idle.set(0);
+            0
+        }
+    }
+}
+
+unsafe extern "C" fn pressed(
+    _: *mut gtk::GtkGestureClick,
+    n: i32,
+    x: f64,
+    y: f64,
+    data: *mut c_void,
+) {
+    unsafe {
+        let flow = &(*data.cast::<Shell>()).reader.flow;
+        flow.press.set(if n == 1 {
+            flow.offset_at(x, y)
+                .filter(|&at| flow.links.borrow().at(at).is_some())
+                .map(|at| (x, y, at))
+        } else {
+            None
+        });
+    }
+}
+
+unsafe extern "C" fn released(
+    _: *mut gtk::GtkGestureClick,
+    _: i32,
+    x: f64,
+    y: f64,
+    data: *mut c_void,
+) {
+    unsafe {
+        let shell = &*data.cast::<Shell>();
+        let flow = &shell.reader.flow;
+        if let Some((px, py, at)) = flow.press.take()
+            && (x - px).abs() < 4.
+            && (y - py).abs() < 4.
+            && flow.offset_at(x, y) == Some(at)
+        {
+            let link = flow.links.borrow().at(at);
+            if let Some(link) = link {
+                flow.open_link(shell, link);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn hover_link(
+    _: *mut gtk::GtkEventControllerMotion,
+    x: f64,
+    y: f64,
+    data: *mut c_void,
+) {
+    unsafe {
+        let flow = &(*data.cast::<Shell>()).reader.flow;
+        let name = if flow
+            .offset_at(x, y)
+            .is_some_and(|at| flow.links.borrow().at(at).is_some())
+        {
+            c"pointer".as_ptr()
+        } else {
+            ptr::null()
+        };
+        gtk::gtk_widget_set_cursor_from_name(flow.view.cast(), name);
+    }
+}
+
+unsafe extern "C" fn leave_link(_: *mut gtk::GtkEventControllerMotion, data: *mut c_void) {
+    unsafe {
+        gtk::gtk_widget_set_cursor_from_name(
+            (*data.cast::<Shell>()).reader.flow.view.cast(),
+            ptr::null(),
+        );
     }
 }

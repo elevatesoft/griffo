@@ -4,8 +4,11 @@ mod errors;
 mod findbar;
 mod flow;
 mod formula;
+mod links;
 mod pdf;
+mod pictures;
 mod sidebar;
+mod tables;
 
 use std::{
     cell::{Cell, RefCell},
@@ -444,7 +447,7 @@ impl Reader {
             if gtk::gtk_widget_get_visible(self.flow.scroll) != 0 {
                 let status = self.flow.find(text, true);
                 let theme = theme(shell);
-                self.flow.formula_colors(theme, marks(shell, theme));
+                self.flow.attachment_colors(theme, marks(shell, theme));
                 self.findbar.status(&status);
                 return;
             }
@@ -519,7 +522,7 @@ impl Reader {
             if gtk::gtk_widget_get_visible(self.flow.scroll) != 0 {
                 let status = self.flow.step(forward);
                 let theme = theme(shell);
-                self.flow.formula_colors(theme, marks(shell, theme));
+                self.flow.attachment_colors(theme, marks(shell, theme));
                 self.findbar.status(&status);
                 return;
             }

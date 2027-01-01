@@ -66,15 +66,17 @@ impl Outline {
     }
 
     pub fn at_page(&self, slot: usize, slot_of: impl Fn(usize) -> Option<usize>) -> Option<usize> {
-        let mut before = None;
+        let mut before = None::<(usize, usize)>;
         for (index, entry) in self.entries.iter().enumerate() {
             match entry.page.and_then(&slot_of) {
                 Some(at) if at == slot => return Some(index),
-                Some(at) if at < slot => before = Some(index),
+                Some(at) if at < slot && before.is_none_or(|(last, _)| last <= at) => {
+                    before = Some((at, index));
+                }
                 _ => {}
             }
         }
-        before
+        before.map(|(_, index)| index)
     }
 
     pub fn rows(
@@ -198,6 +200,23 @@ mod tests {
         );
         assert_eq!(titles(1).len(), 4);
         assert_eq!(titles(23).last().unwrap(), "Types are higher groupoids");
+    }
+
+    #[test]
+    fn following_uses_document_position_not_contents_order() {
+        let outline = Outline::new(
+            [("Chapter two", 20), ("Chapter one", 10)]
+                .map(|(title, at)| OutlineEntry {
+                    title: title.into(),
+                    page: Some(at),
+                    depth: 0,
+                })
+                .into(),
+        );
+        assert_eq!(outline.at_page(9, Some), None);
+        assert_eq!(outline.at_page(15, Some), Some(1));
+        assert_eq!(outline.at_page(25, Some), Some(0));
+        assert_eq!(outline.rows(Some(1), Some)[0].title, "Chapter two");
     }
 
     #[test]
