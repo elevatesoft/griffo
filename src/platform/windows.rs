@@ -224,6 +224,7 @@ struct State {
     path: Option<PathBuf>,
     unlock: Option<OpenError>,
     saves: Saves<editing::Leave>,
+    close_save: editing::CloseSave,
     editable: Option<std::result::Result<(), SaveError>>,
     restore: Option<editing::Restore>,
     alert: Option<(&'static str, String)>,
@@ -272,6 +273,7 @@ impl State {
             path: None,
             unlock: None,
             saves: Saves::default(),
+            close_save: editing::CloseSave::default(),
             editable: None,
             restore: None,
             alert: None,
@@ -2128,6 +2130,7 @@ fn dispatch(
                 .try_borrow()
                 .is_ok_and(|state| state.unsaved() || state.saves.busy()) => {}
         ALERT => editing::show_alert(hwnd, state),
+        WM_TIMER if wp.0 == editing::CLOSE_TIMER => editing::offer_close(hwnd, state),
         WM_TIMER if wp.0 == FOOTER_TIMER => {
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.show_footer(hwnd, false);

@@ -75,7 +75,7 @@ pub(crate) struct SaveGate(Arc<OnceLock<Claim>>);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Claim {
     Replacing,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     Abandoned,
 }
 
@@ -88,7 +88,7 @@ impl SaveGate {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub fn abandon(&self) -> bool {
         *self.0.get_or_init(|| Claim::Abandoned) == Claim::Abandoned
     }

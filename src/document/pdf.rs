@@ -335,8 +335,7 @@ impl FixedPdf {
         let source = self.source.as_ref().ok_or(SaveError::SourceChanged)?;
         source.check()?;
         let copy = self.verified_copy(keep)?;
-        gate.replace()?;
-        source.replace(&copy)
+        source.replace(&copy, gate)
     }
 
     #[cfg(test)]
