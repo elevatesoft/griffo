@@ -688,14 +688,13 @@ impl<'a> Reader<'a, '_> {
                 self.mark(name, attributes);
                 self.image(attributes, look)?;
             }
-            "input" => {
+            "input"
                 if attributes
                     .get("type")
-                    .is_some_and(|kind| kind.eq_ignore_ascii_case("checkbox"))
-                {
-                    let checked = attributes.get("checked").is_some();
-                    self.text(if checked { "☑ " } else { "☐ " })?;
-                }
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("checkbox")) =>
+            {
+                let checked = attributes.get("checked").is_some();
+                self.text(if checked { "☑ " } else { "☐ " })?;
             }
             _ => {}
         }
