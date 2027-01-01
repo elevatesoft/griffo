@@ -1216,9 +1216,10 @@ impl Document {
         }
         let staged = target.exists().then(|| {
             target.with_file_name(format!(
-                ".{}.{}.griffo",
+                ".{}.{}-{}.griffo",
                 file_name(&target),
-                std::process::id()
+                std::process::id(),
+                self.ivars().id
             ))
         });
         let written = staged.clone().unwrap_or_else(|| target.clone());
