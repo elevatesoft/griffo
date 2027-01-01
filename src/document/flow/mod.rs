@@ -3,6 +3,7 @@ mod epub;
 mod html;
 mod image;
 mod markdown;
+mod odt;
 mod rtf;
 mod text;
 
@@ -24,6 +25,7 @@ pub(crate) enum Format {
     Markdown,
     Html,
     Epub,
+    Odt,
 }
 
 impl Format {
@@ -39,6 +41,7 @@ impl Format {
             ("htm", Self::Html),
             ("xhtml", Self::Html),
             ("epub", Self::Epub),
+            ("odt", Self::Odt),
         ]
         .into_iter()
         .find_map(|(ext, format)| extension.eq_ignore_ascii_case(ext).then_some(format))
@@ -73,7 +76,7 @@ impl FlowDoc {
             return docx::read(&data, preview);
         }
         let mut doc = Self::parse(format, &data, Some(path))?;
-        if matches!(format, Format::Html)
+        if matches!(format, Format::Html | Format::Odt)
             && doc.blocks.len() > PREVIEW_ABOVE
             && let Some(preview) = preview
         {
@@ -100,6 +103,7 @@ impl FlowDoc {
             Format::Text => text::parse(data),
             Format::Markdown => markdown::parse(data),
             Format::Html => html::parse(data, file),
+            Format::Odt => odt::parse(data),
             Format::Epub => Err(OpenError::Unsupported),
         }
     }

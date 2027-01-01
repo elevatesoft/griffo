@@ -318,7 +318,7 @@ define_class!(
             panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[
                 ns_string!("pdf"), ns_string!("docx"), ns_string!("rtf"), ns_string!("txt"),
                 ns_string!("md"), ns_string!("markdown"), ns_string!("html"), ns_string!("htm"),
-                ns_string!("xhtml"), ns_string!("epub"),
+                ns_string!("xhtml"), ns_string!("epub"), ns_string!("odt"),
             ])));
             if panel.runModal() == NSModalResponseOK
                 && let Some(path) = panel.URL().and_then(|url| url.path())
@@ -1924,6 +1924,7 @@ fn error_detail(path: &Path, error: &OpenError) -> (String, Sheet) {
         Some(Format::Markdown) => "Markdown file",
         Some(Format::Html) => "HTML file",
         Some(Format::Epub) => "EPUB book",
+        Some(Format::Odt) => "ODT file",
         Some(Format::Text) => "text file",
         None if pdf => "PDF",
         None => "file",
@@ -2148,6 +2149,7 @@ mod tests {
             ("sample.MARKDOWN", "Markdown file"),
             ("sample.htm", "HTML file"),
             ("sample.epub", "EPUB book"),
+            ("sample.odt", "ODT file"),
             ("sample.txt", "text file"),
             ("sample", "file"),
         ] {
