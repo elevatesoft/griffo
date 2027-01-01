@@ -1151,6 +1151,10 @@ unsafe extern "C" fn strip_position(
             };
             return 1;
         }
+        // The title and the find field center over the page, beside an open sidebar.
+        let start = shell.reader.sidebar.divider_x() + 1;
+        let free = width - start;
+        let before = theme + 24 + 12 - start;
         let caption = |side: usize| captions[side].iter().position(|&item| item == widget);
         let (x, w, h) = if let Some(index) = caption(0) {
             (first + index as i32 * step, size, size)
@@ -1169,15 +1173,13 @@ unsafe extern "C" fn strip_position(
             } else {
                 right + 12
             };
-            let w = w.min(width - 2 * after.max(theme + 24 + 12)).max(0);
-            let w = w + (width - w) % 2;
-            ((width - w) / 2, w, 28)
+            let w = w.min(free - 2 * after.max(before)).max(0);
+            let w = w + (free - w) % 2;
+            (start + (free - w) / 2, w, 28)
         } else if widget == shell.reader.findbar.entry {
             let (status, _) = natural(shell.reader.findbar.status);
-            let w = 360
-                .min(width - 2 * (inset + status + 12).max(theme + 24 + 12))
-                .max(0);
-            ((width - w) / 2, w, 20)
+            let w = 360.min(free - 2 * (inset + status + 12).max(before)).max(0);
+            (start + (free - w) / 2, w, 20)
         } else {
             let (w, _) = natural(widget);
             (width - inset - w, w, 20)
