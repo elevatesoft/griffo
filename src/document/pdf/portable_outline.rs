@@ -15,14 +15,17 @@ const MAX_DISPLAY_NAMES: usize = 100_000;
 const MAX_NAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn read(pdf: &Pdf) -> Vec<OutlineEntry> {
-    inspect_with(pdf, false).0
+    let (entries, _) = inspect_with(pdf, false);
+    entries.into_iter().map(|(entry, _)| entry).collect()
 }
 
-pub(super) fn inspect(pdf: &Pdf) -> (Vec<OutlineEntry>, bool) {
+type WebAddress = Option<Vec<u8>>;
+
+pub(super) fn inspect(pdf: &Pdf) -> (Vec<(OutlineEntry, WebAddress)>, bool) {
     inspect_with(pdf, true)
 }
 
-fn inspect_with(pdf: &Pdf, strict: bool) -> (Vec<OutlineEntry>, bool) {
+fn inspect_with(pdf: &Pdf, strict: bool) -> (Vec<(OutlineEntry, WebAddress)>, bool) {
     let Some(targets) = Destinations::with_policy(pdf, strict) else {
         return (Vec::new(), false);
     };
@@ -44,7 +47,7 @@ struct Reader<'a> {
     targets: Destinations<'a>,
     seen: HashSet<ObjectIdentifier>,
     remaining: usize,
-    entries: Vec<OutlineEntry>,
+    entries: Vec<(OutlineEntry, WebAddress)>,
     complete: bool,
 }
 
@@ -78,15 +81,15 @@ impl Reader<'_> {
                 && title.len() <= 16 * 1024
             {
                 let title = decode_title(&title);
+                let address = web_address(&item);
                 let page = self.targets.local(&item);
-                self.complete &=
-                    page.is_ok() && !title.trim().is_empty() && !title.contains('\u{fffd}');
+                self.complete &= (page.is_ok() || address.is_some())
+                    && !title.trim().is_empty()
+                    && !title.contains('\u{fffd}');
                 if !title.trim().is_empty() {
-                    self.entries.push(OutlineEntry {
-                        title,
-                        page: page.ok().flatten().map(|target| target.page),
-                        depth,
-                    });
+                    let page = page.ok().flatten().map(|target| target.page);
+                    self.entries
+                        .push((OutlineEntry { title, page, depth }, address));
                 }
             } else {
                 self.complete = false;
@@ -97,6 +100,19 @@ impl Reader<'_> {
             key = b"Next";
         }
     }
+}
+
+fn web_address(item: &Dict<'_>) -> WebAddress {
+    let action = item.get::<Dict<'_>>(b"A")?;
+    let keys = 2 + usize::from(action.contains_key(b"Type"));
+    if item.contains_key(b"Dest")
+        || action.len() != keys
+        || action.get::<Name<'_>>(b"S").as_deref() != Some(b"URI")
+        || keys == 3 && action.get::<Name<'_>>(b"Type").as_deref() != Some(b"Action")
+    {
+        return None;
+    }
+    Some(action.get::<PdfString<'_>>(b"URI")?.as_bytes().to_vec())
 }
 
 pub(super) struct Destinations<'a> {
