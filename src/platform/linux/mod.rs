@@ -580,7 +580,7 @@ unsafe fn zoom_row() -> (*mut gtk::GtkWidget, *mut gtk::GtkWidget) {
                 c"Zoom out",
                 c"win.zoom-out",
             ),
-            (value, 60, c"Reset zoom", c"win.zoom-reset"),
+            (value, 61, c"Reset zoom", c"win.zoom-reset"),
             (
                 icons::new(Icon::More, 9, 20),
                 31,

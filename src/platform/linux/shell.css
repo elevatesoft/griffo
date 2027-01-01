@@ -101,6 +101,7 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
 .griffo .scene.dark .reader-sidebar row:focus-visible { outline-color: #e6e6e6; }
 .griffo.plasma .scene button:focus-visible,
 .griffo.plasma .scene .reader-sidebar row:focus-visible { border-radius: 4px; }
+.griffo .scene popover.background { font: inherit; }
 .griffo .scene popover > contents {
     padding: 6px;
     border: 1px solid #dcdcdc;
@@ -143,7 +144,7 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
 .griffo .scene.dark popover .zoom-row:disabled,
 .griffo .scene.dark popover .zoom-row:disabled *,
 .griffo .dark .strip popover .zoom-row:disabled .glyph { color: #6a6a6a; }
-.griffo .scene popover .zoom-row { padding-right: 1px; }
+.griffo .scene popover .zoom-row { padding-right: 2px; }
 .griffo .scene popover .zoom-row button {
     min-width: 0;
     min-height: 0;
