@@ -188,6 +188,8 @@ impl Reader {
                 gdk4_sys::gdk_file_list_get_type(),
                 gdk4_sys::GDK_ACTION_COPY,
             );
+            // Ahead of the text view, which would take the file and ignore it.
+            gtk::gtk_event_controller_set_propagation_phase(drop.cast(), gtk::GTK_PHASE_CAPTURE);
             connect!(drop, c"drop", files_dropped, shell);
             gtk::gtk_widget_add_controller((*shell).scene, drop.cast());
         }
