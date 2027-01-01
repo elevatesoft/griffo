@@ -63,6 +63,10 @@ strip = "symbols"
 codegen-units = 1
 lto = "thin"
 
+[profile.linux-release]
+inherits = "release"
+opt-level = "s"
+
 [profile.windows-release]
 inherits = "release"
 opt-level = "s"
