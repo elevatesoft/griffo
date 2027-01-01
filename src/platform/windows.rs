@@ -19,7 +19,6 @@ use std::{
     cell::RefCell,
     ffi::OsString,
     mem::size_of,
-    os::windows::ffi::OsStringExt,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
@@ -37,16 +36,17 @@ use windows::{
             },
             Gdi::{
                 BeginPaint, EndPaint, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect,
-                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
-                PAINTSTRUCT, ScreenToClient, UpdateWindow,
+                MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+                MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, ScreenToClient, UpdateWindow,
             },
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{
                 Dialogs::{
-                    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-                    OPENFILENAMEW,
+                    CommDlgExtendedError, FNERR_BUFFERTOOSMALL, GetOpenFileNameW,
+                    OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+                    OFN_PATHMUSTEXIST, OPENFILENAMEW,
                 },
                 WM_MOUSELEAVE,
             },
@@ -66,7 +66,7 @@ use windows::{
                     CloseGestureInfoHandle, GESTUREINFO, GID_ZOOM, GetGestureInfo, HGESTUREINFO,
                 },
             },
-            Shell::{HDROP, ShellExecuteW},
+            Shell::HDROP,
             WindowsAndMessaging::*,
         },
     },
@@ -212,6 +212,7 @@ struct State {
     document_token: u64,
     find: Option<find::Bar>,
     menu: Option<menu::Menu>,
+    cascade: Option<opening::Cascade>,
     search_token: u64,
     selection: Option<selection::Selection>,
     drag_origin: Option<POINT>,
@@ -261,6 +262,7 @@ impl State {
             document_token: 0,
             find: None,
             menu: None,
+            cascade: None,
             search_token: 0,
             selection: None,
             drag_origin: None,
@@ -469,7 +471,7 @@ impl State {
                 self.sheet = Sheet::flow(doc);
                 if !unsafe { IsZoomed(hwnd).as_bool() } {
                     let (width, height) = self.initial_size();
-                    resize_window(hwnd, Grid::read(hwnd), width, height);
+                    resize_window(hwnd, Grid::read(hwnd), width, height, self.cascade.take());
                 }
                 invalidate(hwnd);
             }
@@ -563,7 +565,7 @@ impl State {
                     }
                     if !keep_frame && !unsafe { IsZoomed(hwnd).as_bool() } {
                         let (width, height) = self.initial_size();
-                        resize_window(hwnd, grid, width, height);
+                        resize_window(hwnd, grid, width, height, self.cascade.take());
                     }
                     invalidate(hwnd);
                 }
@@ -1515,27 +1517,47 @@ pub(crate) fn run() {
 }
 
 fn run_window() -> Result<()> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let cascade = opening::Cascade::from_args(&args);
     unsafe {
         let state = Box::new(RefCell::new(State::new()?));
         let hwnd = create_window(&state)?;
         {
             let mut state = state.borrow_mut();
             state.persist = true;
+            state.cascade = cascade;
             state.update_values(hwnd, settings::Values::read_registry());
         }
-        let grid = Grid::read(hwnd);
-        if let Some(path) = crate::arguments::files(std::env::args_os().skip(1))
-            .into_iter()
-            .next()
+        if let Some(step) = cascade
+            && monitor_work_rect(MonitorFromPoint(step.anchor, MONITOR_DEFAULTTONULL)).is_some()
         {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                step.anchor.x,
+                step.anchor.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        let grid = Grid::read(hwnd);
+        if let Some(path) = opening::first_in_batch(hwnd, crate::arguments::files(args)) {
             state.borrow_mut().load(hwnd, path);
         }
         let (width, height) = state.borrow().initial_size();
-        resize_window(hwnd, grid, width, height);
+        resize_window(hwnd, grid, width, height, cascade);
         let (theme, contrast) = (state.borrow().shown(), state.borrow().contrast);
         set_border(hwnd, theme, contrast);
         state.borrow_mut().border = Some(theme);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(
+            hwnd,
+            if cascade.is_some() {
+                SW_SHOWNOACTIVATE
+            } else {
+                SW_SHOW
+            },
+        );
         invalidate(hwnd);
         let _ = UpdateWindow(hwnd);
         let mut msg = MSG::default();
@@ -2062,9 +2084,9 @@ fn dispatch(
             }
         }
         WM_DROPFILES => {
-            let path = opening::dropped_file(HDROP(wp.0 as *mut _));
-            if let Some(path) = path
-                && state.try_borrow().is_ok_and(|state| state.owner.is_none())
+            let paths = opening::dropped_files(HDROP(wp.0 as *mut _));
+            if state.try_borrow().is_ok_and(|state| state.owner.is_none())
+                && let Some(path) = opening::first_in_batch(hwnd, paths)
             {
                 editing::open(hwnd, state, path);
             }
@@ -2567,33 +2589,58 @@ fn in_open_link(grid: Grid, point: POINT) -> bool {
 }
 
 fn open_document(hwnd: HWND, state: &RefCell<State>) {
-    let mut path = vec![0u16; 32_768];
+    let mut paths = vec![0u16; 65_536];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
         lpstrFilter: w!("Documents\0*.pdf;*.docx;*.rtf;*.md;*.markdown;*.txt\0All files\0*.*\0"),
-        lpstrFile: PWSTR(path.as_mut_ptr()),
-        nMaxFile: path.len() as u32,
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
+        lpstrFile: PWSTR(paths.as_mut_ptr()),
+        nMaxFile: paths.len() as u32,
+        Flags: OFN_ALLOWMULTISELECT
+            | OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST,
         ..Default::default()
     };
     if unsafe { !GetOpenFileNameW(&mut dialog).as_bool() } {
+        if unsafe { CommDlgExtendedError() } == FNERR_BUFFERTOOSMALL {
+            editing::dialog(
+                hwnd,
+                "Too many files selected",
+                "Select fewer files and try again.",
+                &[(IDOK.0, "OK")],
+            );
+        }
         return;
     }
-    let length = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-    let path = PathBuf::from(OsString::from_wide(&path[..length]));
-    editing::open(hwnd, state, path);
+    if let Some(path) = opening::first_in_batch(hwnd, opening::dialog_files(&paths)) {
+        editing::open(hwnd, state, path);
+    }
 }
 
-fn resize_window(hwnd: HWND, grid: Grid, width: f32, height: f32) {
+fn resize_window(
+    hwnd: HWND,
+    grid: Grid,
+    width: f32,
+    height: f32,
+    cascade: Option<opening::Cascade>,
+) {
     if let Some(work) = work_area(hwnd) {
         let width = grid.px(width).min(work.right - work.left);
         let height = grid.px(height).min(work.bottom - work.top);
         let mut bounds = RECT::default();
         unsafe {
             let _ = GetWindowRect(hwnd, &mut bounds);
-            let left = bounds.left.clamp(work.left, work.right - width);
-            let top = bounds.top.clamp(work.top, work.bottom - height);
+            let (left, top) = cascade.map_or_else(
+                || {
+                    (
+                        bounds.left.clamp(work.left, work.right - width),
+                        bounds.top.clamp(work.top, work.bottom - height),
+                    )
+                },
+                |step| step.position(work, width, height, grid.px(22.0)),
+            );
             let _ = SetWindowPos(
                 hwnd,
                 None,

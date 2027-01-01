@@ -520,7 +520,7 @@ pub(super) fn show_alert(hwnd: HWND, cell: &RefCell<State>) {
     dialog(hwnd, title, &text, &[(IDOK.0, "OK")]);
 }
 
-fn dialog(hwnd: HWND, title: &str, text: &str, buttons: &[(i32, &str)]) -> i32 {
+pub(super) fn dialog(hwnd: HWND, title: &str, text: &str, buttons: &[(i32, &str)]) -> i32 {
     show_dialog(hwnd, title, text, buttons, None)
 }
 
