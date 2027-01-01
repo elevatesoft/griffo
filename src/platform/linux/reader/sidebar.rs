@@ -927,7 +927,7 @@ unsafe fn heading_row(
         css(line, c"outline-heading");
         gtk::gtk_widget_set_margin_start(line, 20 + columns[..level].iter().sum::<i32>());
         if gap {
-            gtk::gtk_widget_set_margin_top(line, 13);
+            gtk::gtk_widget_set_margin_top(line, 11);
         }
         if let Some(number) = &row.number {
             let number = CString::new(number.as_str()).unwrap_or_default();
