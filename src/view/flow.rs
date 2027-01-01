@@ -32,7 +32,7 @@ use objc2_foundation::{
     NSStringCompareOptions, ns_string,
 };
 
-use crate::colors::{Prefs, Rgb, code as code_ink, ink as paper_ink, paper};
+use crate::colors::{Prefs, Rgb, code as code_ink, ink as paper_ink, paper, secondary};
 use crate::document::flow::{
     Alignment, Block, FlowDoc, Image, Inline, Link, Math, Paragraph, RunStyle, TAB, Table,
     TableWidth, Token, hanging_columns,
@@ -102,6 +102,7 @@ struct FormulaSpot {
 enum Ink {
     Text(Option<u32>),
     Code(Token),
+    Muted,
 }
 
 #[derive(Default)]
@@ -516,6 +517,7 @@ impl Paint {
                         token,
                         if dark { Theme::Dark } else { Theme::Light },
                     )),
+                    Ink::Muted => color(secondary(if dark { Theme::Dark } else { Theme::Light })),
                 });
             unsafe {
                 storage.addAttribute_value_range(NSForegroundColorAttributeName, fg, range);
@@ -1194,13 +1196,10 @@ impl Layout {
                         self.formulas.push((range, math, drawing, inset));
                         self.runs.push((range, r.style, r.link, None));
                     } else {
-                        let mut style = r.style;
                         if math.display {
                             p.style.align = Alignment::Left;
                         }
-                        style.monospace = true;
-                        style.token = Some(Token::Comment);
-                        style.size = if math.display { 9.75 } else { 10.5 };
+                        let style = Math::source_style(&r.style, math.display);
                         self.text_run(&math.source, style, r.link, fonts);
                     }
                 }
@@ -1544,7 +1543,11 @@ impl Layout {
                     }
                 }
             });
-            let ink = r.token.map_or(Ink::Text(r.color), Ink::Code);
+            let ink = if r.muted {
+                Ink::Muted
+            } else {
+                r.token.map_or(Ink::Text(r.color), Ink::Code)
+            };
             if let Some((last, fg, bg)) = paint.ranges.last_mut()
                 && *fg == ink
                 && *bg == r.background

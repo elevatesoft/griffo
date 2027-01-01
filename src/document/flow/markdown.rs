@@ -1,6 +1,6 @@
 use super::{
     Alignment, Block, FlowDoc, Inline, Link, MAX_BLOCKS, Math, OpenError, Paragraph, Run, RunStyle,
-    Token, code, text,
+    code, text,
 };
 use crate::math::{Formula, Macros};
 
@@ -28,7 +28,6 @@ impl MathReader {
         base: &RunStyle,
         link: Option<&Link>,
     ) {
-        let mut style = base.clone();
         let budget = self.bytes.saturating_add(content.len());
         if self.count < MAX_FORMULAS
             && budget <= MAX_MATH_BYTES
@@ -48,16 +47,13 @@ impl MathReader {
                         formula,
                         display,
                     }),
-                    style,
+                    style: base.clone(),
                     link: link.cloned(),
                 });
                 return;
             }
         }
-        style.monospace = true;
-        style.token = Some(Token::Comment);
-        style.size = if display { 9.75 } else { 10.5 };
-        p.push(raw, &style, link);
+        p.push(raw, &Math::source_style(base, display), link);
     }
 
     fn block(&mut self, doc: &mut FlowDoc, raw: &str, content: &str) -> Result<(), OpenError> {
@@ -678,6 +674,35 @@ Unsupported $\ce{H2O}$ still shows its delimiters.
         for text in ["$5 and $10", "$x$", "$y", "$line break$", r"$\ce{H2O}$"] {
             assert!(plain.contains(text), "{text}");
         }
+    }
+
+    #[test]
+    fn formula_source_uses_secondary_ink_without_changing_the_code_palette() {
+        let doc = parse(b"`x` $\\unknown{x}$\n\n$$\\unknown{x}$$\n\n```rust\n// x\n```").unwrap();
+        let styles: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Paragraph(p) => Some(&p.runs),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|run| match &run.content {
+                Inline::Text(text) if !text.trim().is_empty() => Some((text.as_str(), &run.style)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            styles.iter().map(|(text, _)| *text).collect::<Vec<_>>(),
+            ["x", "$\\unknown{x}$", "$$\\unknown{x}$$", "// x"]
+        );
+        assert!(!styles[0].1.muted && styles[0].1.monospace);
+        assert!(styles[1].1.muted && styles[1].1.monospace);
+        assert!(styles[2].1.muted && styles[2].1.monospace);
+        assert_eq!(styles[1].1.size, 10.5);
+        assert_eq!(styles[2].1.size, 9.75);
+        assert!(!styles[3].1.muted);
+        assert_eq!(styles[3].1.token, Some(code::Token::Comment));
     }
 
     #[test]

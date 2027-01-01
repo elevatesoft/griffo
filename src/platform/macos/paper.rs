@@ -51,9 +51,7 @@ pub(super) fn grey(theme: Theme, light: u8, dark: u8) -> Rgb {
     Rgb(value, value, value)
 }
 
-pub(super) fn secondary(theme: Theme) -> Rgb {
-    grey(theme, 0x6B, 0x9A)
-}
+pub(super) use crate::colors::secondary;
 
 pub(super) fn icon(theme: Theme) -> Rgb {
     grey(theme, 0x48, 0xC0)
