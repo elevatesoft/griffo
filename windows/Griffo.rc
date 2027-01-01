@@ -1,8 +1,36 @@
 #include <windows.h>
+#include "version.h"
 
 1 ICON "Griffo.ico"
 2 ICON "Griffo-dark.ico"
 1 24 "Griffo.manifest"
+
+1 VERSIONINFO
+FILEVERSION GRIFFO_VERSION
+PRODUCTVERSION GRIFFO_VERSION
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Elevatesoft"
+            VALUE "FileDescription", "Griffo"
+            VALUE "FileVersion", GRIFFO_VERSION_TEXT
+            VALUE "InternalName", "griffo"
+            VALUE "LegalCopyright", L"\x00A9 2026 Elevatesoft"
+            VALUE "OriginalFilename", "Griffo.exe"
+            VALUE "ProductName", "Griffo"
+            VALUE "ProductVersion", GRIFFO_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
 
 101 DIALOGEX 0, 0, 216, 104
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU

@@ -23,9 +23,12 @@ fn main() {
 
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let compiled = out.join("Griffo.res");
+    fs::write(out.join("version.h"), version_header()).expect("write Windows version details");
     let status = Command::new(rc())
         .current_dir("windows")
         .arg("/nologo")
+        .arg("/i")
+        .arg(&out)
         .arg("/fo")
         .arg(&compiled)
         .arg("Griffo.rc")
@@ -46,6 +49,17 @@ fn main() {
         );
         fs::write(notice, []).expect("initialize debug license placeholder");
     }
+}
+
+fn version_header() -> String {
+    let part = |name: &str| env::var(format!("CARGO_PKG_VERSION_{name}")).unwrap();
+    format!(
+        "#define GRIFFO_VERSION {},{},{},0\n#define GRIFFO_VERSION_TEXT \"{}\"\n",
+        part("MAJOR"),
+        part("MINOR"),
+        part("PATCH"),
+        env::var("CARGO_PKG_VERSION").unwrap(),
+    )
 }
 
 fn rc() -> PathBuf {
