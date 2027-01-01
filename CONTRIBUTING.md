@@ -69,6 +69,30 @@ matches `Cargo.toml`, and writes `Griffo-<version>-windows-x64.zip` under
 SHA-256 checksum and path. The other notices are in the app, under **About >
 Licenses**. The app isn’t signed, and the script doesn’t publish anything.
 
+## Build and package on Linux
+
+Use a 64-bit Intel or AMD Linux system with a C compiler, `pkg-config`,
+Python 3, GTK 4.14 or newer development files, and the Rust version in
+[`rust-toolchain.toml`](rust-toolchain.toml). On Ubuntu 24.04, install the
+system build tools with:
+
+```sh
+sudo apt install build-essential pkg-config python3 libgtk-4-dev
+```
+
+From the repository root, run:
+
+```sh
+cargo test --locked --target x86_64-unknown-linux-gnu
+bash scripts/package-linux.sh
+```
+
+The package script uses the size-optimized `linux-release` profile, rejects
+executables over 8 MiB, and writes `target/Griffo-<version>-linux-x86_64.tar.gz`
+with the executable, desktop entry, icons, licenses and a `README.txt`. Extract
+the archive and run `bin/griffo` inside it. The public build needs glibc 2.35
+or newer and GTK 4.14 or newer to run.
+
 ## Package a macOS build
 
 Set `package.version` in `Cargo.toml` and update Griffo’s entry in `Cargo.lock`.
