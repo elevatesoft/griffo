@@ -240,6 +240,9 @@ fn append(
                 ));
             }
         }
+        if output.code && index + 1 == blocks.len() && !paragraph.continues {
+            text.push(10);
+        }
         if !output.code && text.is_empty() {
             text.push(u16::from(b' '));
         }
@@ -329,9 +332,6 @@ fn append(
                 ));
                 name_levels.push(name.level);
             }
-        }
-        if output.code && index + 1 == blocks.len() && !paragraph.continues {
-            text.push(10);
         }
         output.paragraphs.push(rendered);
         output.height += metrics.height + style.after.max(0.0) as f32 * DIP_PER_POINT;
