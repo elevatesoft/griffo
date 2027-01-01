@@ -1856,31 +1856,223 @@ mod tests {
         },
     };
 
+    fn test_window(state: &std::cell::RefCell<super::super::State>) -> HWND {
+        static PROCESS_READY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let mut ready = PROCESS_READY.lock().unwrap();
+        if std::mem::replace(&mut *ready, true) {
+            super::super::create_hwnd(state, None).unwrap()
+        } else {
+            super::super::create_window(state).unwrap()
+        }
+    }
+
+    fn wait_for_reader(state: &std::cell::RefCell<super::super::State>, hwnd: HWND) {
+        loop {
+            let response = {
+                let state = state.borrow();
+                let reader = state.reader.as_ref().unwrap();
+                if !reader.queue.working {
+                    return;
+                }
+                reader
+                    .responses
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+            };
+            state.borrow_mut().receive(hwnd, response);
+        }
+    }
+
+    fn large_word_file(path: &std::path::Path, damaged: bool) -> Vec<String> {
+        use std::io::Write;
+
+        let options = zip::write::SimpleFileOptions::default();
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        zip.start_file("word/document.xml", options).unwrap();
+        write!(zip, r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#).unwrap();
+        let filler = "This made-up sentence makes the file large. ".repeat(10);
+        let mut expected = Vec::new();
+        for number in 1..=1200 {
+            let (style, text) = if number % 20 == 1 {
+                (
+                    r#"<w:outlineLvl w:val="0"/>"#,
+                    format!("Section {}", number / 20 + 1),
+                )
+            } else {
+                (
+                    r#"<w:spacing w:after="120"/>"#,
+                    format!("Paragraph {number:04}. {filler}"),
+                )
+            };
+            let section = if number == 1 {
+                r#"<w:sectPr><w:pgSz w:w="12240"/></w:sectPr>"#
+            } else {
+                ""
+            };
+            write!(zip, r#"<w:p><w:pPr>{style}{section}</w:pPr><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#).unwrap();
+            expected.push(text);
+        }
+        if !damaged {
+            write!(zip, "</w:body></w:document>").unwrap();
+        }
+        zip.finish().unwrap();
+        expected
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop slot"]
+    fn windows_opens_every_block_of_a_large_word_file() {
+        use super::super::State;
+        use super::super::selection::{Point, Selection};
+        use std::{cell::RefCell, time::Duration};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let folder = std::env::temp_dir().join(format!("griffo-large-word-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let (large, damaged) = (folder.join("Large.docx"), folder.join("Damaged.docx"));
+        let expected = large_word_file(&large, false);
+        large_word_file(&damaged, true);
+        let small = folder.join("Small.txt");
+        std::fs::write(&small, "A small file.").unwrap();
+
+        let state = RefCell::new(State::new().unwrap());
+        state.borrow_mut().reduce_motion = true;
+        let hwnd = test_window(&state);
+        let paint = || state.borrow_mut().paint(hwnd, Grid::read(hwnd), false);
+        let blocks = || {
+            let state = state.borrow();
+            let flow = state.painter.flow().unwrap();
+            flow.paragraphs
+                .iter()
+                .map(|paragraph| String::from_utf16(&paragraph.text).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let receive = || {
+            let response = {
+                let state = state.borrow();
+                let reader = state.reader.as_ref().unwrap();
+                reader
+                    .responses
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+            };
+            state.borrow_mut().receive(hwnd, response);
+        };
+
+        state.borrow_mut().load(hwnd, large.clone());
+        wait_for_reader(&state, hwnd);
+        state.borrow_mut().toggle_sidebar(hwnd);
+        paint();
+        if let Some(renders) = std::env::var_os("GRIFFO_NATIVE_FIXTURES") {
+            let grid = Grid::read(hwnd);
+            let canvas = Canvas::new(grid);
+            state.borrow_mut().theme = Theme::Light;
+            state.borrow().print(canvas.dc, grid, false).unwrap();
+            let pixels = canvas.pixels((grid.width * grid.height) as usize);
+            std::fs::write(
+                std::path::Path::new(&renders).join("large-word.bmp"),
+                path_bmp(pixels, grid),
+            )
+            .unwrap();
+        }
+        assert!(blocks() == expected, "first block: {}", blocks()[0]);
+        assert_eq!(state.borrow().sidebar.rows.len(), 60);
+
+        state.borrow_mut().load(hwnd, large.clone());
+        receive();
+        paint();
+        let early = blocks();
+        assert!(!early.is_empty() && early.len() < expected.len());
+        assert!(early == expected[..early.len()]);
+        {
+            let mut state = state.borrow_mut();
+            assert!(state.reader.as_ref().unwrap().queue.working);
+            state.toggle_sidebar(hwnd);
+            state.open_find(hwnd);
+            let bar = state.find.as_mut().unwrap();
+            bar.replace("paragraph 0".encode_utf16());
+            state.search(hwnd);
+            state.step_find(hwnd, true);
+            assert_eq!(
+                state.find.as_ref().unwrap().flow.as_ref().unwrap().current,
+                1
+            );
+            let mut selection = Selection::new(Point::Flow(1, 0));
+            selection.extend(Point::Flow(2, 15));
+            state.selection = Some(selection);
+            state.scroll = 120.0;
+        }
+        paint();
+        wait_for_reader(&state, hwnd);
+        paint();
+        assert!(blocks() == expected);
+        {
+            let mut state = state.borrow_mut();
+            assert_eq!(state.scroll, 120.0);
+            assert_eq!(state.sidebar.rows.len(), 60);
+            let find = state.find.as_ref().unwrap().flow.as_ref().unwrap();
+            assert_eq!(find.current, 1);
+            assert_eq!(
+                find.hits.len(),
+                expected[..999]
+                    .iter()
+                    .filter(|text| text.starts_with("Paragraph 0"))
+                    .count()
+            );
+            let copied = |selection: &Selection| {
+                String::from_utf16(&selection.payload(state.painter.flow()).unwrap()).unwrap()
+            };
+            assert_eq!(
+                copied(state.selection.as_ref().unwrap()),
+                format!("{}\n{}", expected[1], &expected[2][..15])
+            );
+            let mut all = Selection::new(Point::Flow(0, 0));
+            all.extend(Point::Flow(expected.len() - 1, usize::MAX));
+            assert!(copied(&all) == expected.join("\n"));
+            state.selection = None;
+        }
+
+        state.borrow_mut().load(hwnd, damaged);
+        receive();
+        paint();
+        assert!(blocks() == early);
+        state.borrow_mut().toggle_sidebar(hwnd);
+        state.borrow_mut().open_find(hwnd);
+        wait_for_reader(&state, hwnd);
+        paint();
+        {
+            let state = state.borrow();
+            assert!(matches!(state.sheet, Sheet::Unreadable(_)));
+            assert!(state.find.is_none() && state.sidebar.tab.is_none());
+            assert!(state.painter.flow().is_none());
+        }
+
+        for shown in [false, true] {
+            state.borrow_mut().load(hwnd, large.clone());
+            if shown {
+                receive();
+                paint();
+            }
+            state.borrow_mut().load(hwnd, small.clone());
+            wait_for_reader(&state, hwnd);
+            paint();
+            assert_eq!(state.borrow().name, "Small.txt");
+            assert_eq!(blocks(), ["A small file."]);
+        }
+        unsafe {
+            DestroyWindow(hwnd).unwrap();
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     #[ignore = "requires a Windows desktop slot, locked notices, and synthetic fixtures"]
     fn windows_client_capture() {
         use super::super::SideHit;
         use super::super::settings::{Control, Page, Panel};
-        use super::super::{State, create_window, resize_window};
+        use super::super::{State, resize_window};
         use std::{cell::RefCell, io::Write, path::PathBuf};
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
-
-        fn wait_for_reader(state: &RefCell<State>, hwnd: HWND) {
-            loop {
-                let response = {
-                    let state = state.borrow();
-                    let reader = state.reader.as_ref().unwrap();
-                    if !reader.queue.working {
-                        return;
-                    }
-                    reader
-                        .responses
-                        .recv_timeout(std::time::Duration::from_secs(5))
-                        .unwrap()
-                };
-                state.borrow_mut().receive(hwnd, response);
-            }
-        }
 
         let directory = PathBuf::from(
             std::env::var_os("GRIFFO_NATIVE_FIXTURES")
@@ -1888,7 +2080,7 @@ mod tests {
         );
         let state = RefCell::new(State::new().unwrap());
         state.borrow_mut().reduce_motion = true;
-        let hwnd = create_window(&state).unwrap();
+        let hwnd = test_window(&state);
         super::super::access::assert_provider(hwnd, &state);
         for &theme in &[Theme::Light, Theme::Dark] {
             let (w, h) = state.borrow().initial_size();
