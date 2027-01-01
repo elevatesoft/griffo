@@ -2,7 +2,7 @@
 
 Changes in each public release of Griffo.
 
-## 1.0.3 - 2027-01-01
+## [1.0.3] - 2027-01-01
 
 Windows only. Mac users stay on the version they have.
 
@@ -47,6 +47,7 @@ The first release, for Macs with Apple silicon and macOS 14 or later.
 - Appearance, Reduce motion, Page margins, accent and selection colors, and the interface font.
 - About shows the version and the licenses of the libraries Griffo uses.
 
+[1.0.3]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.3
 [1.0.2]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.2
 [1.0.1]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.1
 [1.0.0]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.0
