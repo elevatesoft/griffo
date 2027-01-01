@@ -1276,7 +1276,8 @@ impl Document {
             s.window.clone()
         };
         if matches!(leave, Some(Leave::Quit)) {
-            NSApplication::sharedApplication(self.mtm()).terminate(None);
+            let app = NSApplication::sharedApplication(self.mtm());
+            later(&app, sel!(terminate:), 0.0);
         }
         match (leave, path) {
             (Some(Leave::Close), _) => {
