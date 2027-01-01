@@ -30,6 +30,7 @@ fn words(p: &Paragraph) -> String {
         .map(|run| match &run.content {
             Inline::Text(text) => text.as_str(),
             Inline::Image(_) => "[image]",
+            Inline::Math(math) => math.source.as_str(),
         })
         .collect()
 }
@@ -50,6 +51,26 @@ const PACKAGE: &[u8] = b"<package><metadata><dc:title>Book</dc:title></metadata>
     <item id='notes' href='t/notes.xhtml' media-type='application/xhtml+xml'/>\
     <item id='ncx' href='toc.ncx' media-type='application/x-dtbncx+xml'/></manifest>\
     <spine toc='ncx'><itemref idref='notes' linear='no'/><itemref idref='one'/><itemref idref='two'/></spine></package>";
+
+#[test]
+fn formats_chapter_code_with_the_shared_lexer() {
+    let book = book(
+        "code",
+        &[
+            ("O/b.opf", PACKAGE),
+            (
+                "O/t/one a.xhtml",
+                b"<pre data-language='rust'><code>let n = 42;</code></pre>",
+            ),
+        ],
+    );
+    let doc = open(&book.0, None).unwrap();
+    let p = paragraphs(&doc);
+    assert_eq!(words(p[0]), "let n = 42;");
+    let run = &p[0].runs[0];
+    assert!(run.style.monospace);
+    assert_eq!(run.style.token, Some(crate::document::flow::Token::Keyword));
+}
 
 #[test]
 fn follows_the_reading_order_and_the_books_contents() {

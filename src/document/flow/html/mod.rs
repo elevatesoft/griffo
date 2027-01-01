@@ -13,7 +13,7 @@ use std::{
 
 use super::{
     Alignment, Block, Cell, FlowDoc, Image, Inline, Link, MAX_BLOCKS, OpenError, Paragraph, Run,
-    RunStyle, Table,
+    RunStyle, Table, code,
     docx::{label, relative},
     image,
     markdown::heading_style,
@@ -344,6 +344,7 @@ struct Frame<'a> {
     kind: Kind,
     own: Declarations,
     look: Look,
+    language: Option<&'static code::Language>,
     link: Option<Link>,
     left: f64,
     next: i32,
@@ -361,6 +362,7 @@ impl Default for Frame<'_> {
             kind: Kind::Block,
             own: Declarations::default(),
             look: Look::default(),
+            language: None,
             link: None,
             left: 0.0,
             next: 1,
@@ -574,6 +576,27 @@ impl<'a> Reader<'a, '_> {
         };
         let parent = self.top();
         let look = parent.look.inherit(&element.tag, own);
+        let language = if kind == Kind::Pre || element.tag == "code" {
+            attributes
+                .get("data-language")
+                .as_deref()
+                .and_then(code::for_fence)
+                .or_else(|| {
+                    element
+                        .class
+                        .as_deref()?
+                        .split_ascii_whitespace()
+                        .find_map(|class| {
+                            code::for_fence(
+                                class
+                                    .strip_prefix("language-")
+                                    .or_else(|| class.strip_prefix("lang-"))?,
+                            )
+                        })
+                })
+        } else {
+            None
+        };
         let indent = match kind {
             Kind::List if look.list == Some("none") => 0.0,
             Kind::List if look.numbered() => NUMBER,
@@ -587,6 +610,7 @@ impl<'a> Reader<'a, '_> {
             kind,
             own,
             look,
+            language,
             link: None,
             left: if kind == Kind::Cell {
                 0.0
@@ -1069,24 +1093,64 @@ impl<'a> Reader<'a, '_> {
         }
         let style = self.run_style();
         let link = self.link();
-        let lines = self.scope().any(|frame| frame.kind == Kind::Pre);
+        let (mut lines, mut listing, mut language) = (false, false, None);
+        for frame in self.scope() {
+            language = language.or(frame.language);
+            listing |= frame.element.tag == "code" || frame.language.is_some();
+            if frame.kind == Kind::Pre {
+                lines = true;
+                break;
+            }
+        }
+        if lines && listing {
+            let mut result = Ok(());
+            code::highlight(language, source, &mut |piece| {
+                if result.is_ok()
+                    && let code::Piece::Text(token, text) = piece
+                {
+                    let code_style = code::style(token);
+                    let style = RunStyle {
+                        size: code_style.size,
+                        token: code_style.token,
+                        monospace: true,
+                        ..style.clone()
+                    };
+                    result = self
+                        .texts()
+                        .and_then(|()| self.pre_runs(text, &style, link.as_ref(), true));
+                }
+            });
+            result?;
+        } else {
+            self.pre_runs(source, &style, link.as_ref(), lines)?;
+        }
+        self.texts()
+    }
+
+    fn pre_runs(
+        &mut self,
+        source: &str,
+        style: &RunStyle,
+        link: Option<&Link>,
+        lines: bool,
+    ) -> Result<(), OpenError> {
         for (i, line) in source.split('\n').enumerate() {
             if i > 0 {
                 if lines {
                     let p = self.open();
                     self.push(Block::Paragraph(p))?;
                 } else if let Some(p) = &mut self.paragraph {
-                    p.push(&LINE.to_string(), &style, None);
+                    p.push(&LINE.to_string(), style, None);
                 }
             }
             if !line.is_empty() && (lines || self.paragraph.is_some() || !line.trim().is_empty()) {
                 let mut p = self.open();
                 self.settle(&mut p);
-                p.push(line, &style, link.as_ref());
+                p.push(line, style, link);
                 self.paragraph = Some(p);
             }
         }
-        self.texts()
+        Ok(())
     }
 
     fn image(&mut self, attributes: Attributes<'_>, look: Look) -> Result<(), OpenError> {
@@ -1135,6 +1199,9 @@ impl<'a> Reader<'a, '_> {
             return Ok(());
         };
         while let Some(run) = p.runs.last_mut() {
+            if run.style.token.is_some() {
+                break;
+            }
             if let Inline::Text(text) = &mut run.content {
                 text.truncate(text.trim_end_matches([LINE, ' ']).len());
                 if text.is_empty() {
@@ -1193,6 +1260,7 @@ fn extent(blocks: &[Block]) -> f64 {
             .map(|run| match &run.content {
                 Inline::Text(text) => text.chars().take(40).count(),
                 Inline::Image(_) => 20,
+                Inline::Math(math) => math.source.chars().take(40).count(),
             })
             .sum::<usize>()
     });

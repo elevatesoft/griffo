@@ -2602,6 +2602,27 @@ mod tests {
     }
 
     #[test]
+    fn open_panel_can_select_all_document_formats() {
+        for file in [
+            "document.pdf",
+            "document.docx",
+            "document.rtf",
+            "document.txt",
+            "document.markdown",
+            "document.xhtml",
+            "book.epub",
+            "document.odt",
+            "main.rs",
+            "Makefile",
+            "CMakeLists.txt",
+        ] {
+            let path = Path::new("/griffo-picker-test").join(file);
+            assert!(opens(&file_url(&path)), "{file}");
+        }
+        assert!(!opens(&file_url(Path::new("/griffo-picker-test/file.exe"))));
+    }
+
+    #[test]
     fn only_a_real_pdf_is_described_as_cut_short() {
         for (text, detail) in [
             (

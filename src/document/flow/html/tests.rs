@@ -11,6 +11,7 @@ fn words(p: &Paragraph) -> String {
         .map(|run| match &run.content {
             Inline::Text(text) => text.as_str(),
             Inline::Image(_) => "[image]",
+            Inline::Math(math) => math.source.as_str(),
         })
         .collect()
 }
@@ -170,6 +171,29 @@ fn keeps_preformatted_lines_and_line_breaks() {
         texts("<pre>\nfn a() {\r\n    b\n\n}\n</pre><p>one<br>two<br></p><p> <br> </p>"),
         ["fn a() {", "    b", "", "}", "one\u{2028}two"]
     );
+}
+
+#[test]
+fn code_blocks_use_source_tokens_without_changing_decoded_text() {
+    let doc = blocks(
+        "<pre><code class='sample language-rust'>\nfn main() {\r\n    assert!(1 &lt; 2);\n}  </code></pre><p><code>inline</code></p>",
+    );
+    let paragraphs = paragraphs(&doc);
+    assert_eq!(
+        paragraphs.iter().map(|p| words(p)).collect::<Vec<_>>(),
+        ["fn main() {", "    assert!(1 < 2);", "}  ", "inline"]
+    );
+    assert_eq!(
+        paragraphs[0].runs[0].style.token,
+        Some(code::Token::Keyword)
+    );
+    assert!(
+        paragraphs[..3]
+            .iter()
+            .flat_map(|paragraph| &paragraph.runs)
+            .all(|run| run.style.monospace && run.style.token.is_some())
+    );
+    assert!(paragraphs[3].runs[0].style.token.is_none());
 }
 
 #[test]
