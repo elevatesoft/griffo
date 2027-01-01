@@ -251,7 +251,7 @@ fn inline_formula(source: &str, at: usize) -> Option<(&str, &str)> {
         }
         let content = &rest[..close];
         let after = &look[index + end.len()..];
-        if content.is_empty() {
+        if content.is_empty() || content.contains('`') {
             return None;
         }
         if end == "$"

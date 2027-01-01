@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn macros_are_document_local_and_a_failed_formula_cannot_define_them() {
         let mut macros = Macros::default();
-        let read = |input, macros| Formula::parse(input, false, macros);
+        let read = |input: &str, macros: &mut Macros| Formula::parse(input, false, macros);
         let initial = read(r"\newcommand{\abs}[1]{\left|#1\right|}\abs{x}", &mut macros).unwrap();
         let later = read(r"\abs{x}", &mut macros).unwrap();
         assert_eq!(initial, later);

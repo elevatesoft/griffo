@@ -25,7 +25,7 @@ pub(super) struct FormulaCell {
     pub(super) cell: Retained<Cell>,
 }
 
-struct State {
+pub(super) struct State {
     formula: Formula,
     drawing: RefCell<Drawing>,
     size: f64,
@@ -58,17 +58,17 @@ define_class!(
         }
 
         #[unsafe(method(wantsToTrackMouse))]
-        fn tracks_mouse(&self, _: MainThreadMarker) -> bool {
+        fn tracks_mouse(&self) -> bool {
             false
         }
 
         #[unsafe(method(drawWithFrame:inView:))]
-        fn draw_cell(&self, frame: NSRect, view: Option<&NSView>, _: MainThreadMarker) {
+        fn draw_cell(&self, frame: NSRect, view: Option<&NSView>) {
             self.draw_formula(frame, view, None);
         }
 
         #[unsafe(method(drawWithFrame:inView:characterIndex:))]
-        fn draw_at(&self, frame: NSRect, view: Option<&NSView>, _: usize, _: MainThreadMarker) {
+        fn draw_at(&self, frame: NSRect, view: Option<&NSView>, _: usize) {
             self.draw_formula(frame, view, None);
         }
 
@@ -79,7 +79,6 @@ define_class!(
             view: Option<&NSView>,
             index: usize,
             manager: &NSLayoutManager,
-            _: MainThreadMarker,
         ) {
             let foreground = unsafe {
                 manager.temporaryAttribute_atCharacterIndex_effectiveRange(
@@ -156,7 +155,7 @@ impl Cell {
         } else {
             frame.origin.y + below(&drawing)
         };
-        let point = |x, y| {
+        let point = |x: f64, y: f64| {
             NSPoint::new(
                 frame.origin.x + PAD + x,
                 baseline + if flipped { y } else { -y },

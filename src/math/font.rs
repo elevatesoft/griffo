@@ -86,10 +86,10 @@ impl Reader<'_> {
         Some(match kind {
             2 => {
                 let mut points = [0.0; 6];
-                for pair in points.chunks_exact_mut(2) {
+                for pair in points.as_chunks_mut::<2>().0 {
                     *x += self.signed()?;
                     *y += self.signed()?;
-                    pair.copy_from_slice(&[*x, *y]);
+                    *pair = [*x, *y];
                 }
                 Step::Curve(points)
             }
