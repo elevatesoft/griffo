@@ -230,11 +230,7 @@ impl SheetPaint<'_> {
                     self.ring(364.0, top + 10.0, 11.0, ink, 2.0);
                 }
                 let edit = panel.hex_input.as_ref().filter(|(kind, _)| *kind == row);
-                let value = edit.map_or_else(
-                    || pick.typed(palette, theme).to_string(),
-                    |(_, text)| text.clone(),
-                );
-                self.word(&value, 392.0, top, ink);
+                self.word(&panel.hex_text(row, theme), 392.0, top, ink);
                 let focused = edit.is_some() || panel.focus == Some(Control::Hex(row));
                 self.fill(
                     rect(

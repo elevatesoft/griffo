@@ -157,6 +157,20 @@ impl Panel {
         258.0 + if self.picker.is_some() { 96.0 } else { 0.0 }
     }
 
+    pub fn hex_text(&self, row: ColorRow, theme: Theme) -> String {
+        self.hex_input
+            .as_ref()
+            .filter(|(editing, _)| *editing == row)
+            .map_or_else(
+                || {
+                    row.pick(&self.values.colors)
+                        .typed(row.presets(), theme)
+                        .to_string()
+                },
+                |(_, text)| text.clone(),
+            )
+    }
+
     fn sample_color(&mut self, row: ColorRow, x: f32, y: f32) {
         let color = field_color(
             (x - 152.0) / 316.0,
@@ -659,6 +673,19 @@ pub(super) fn invoke(hwnd: HWND, state: &mut State, control: Control) {
     let changed = activate(hwnd, state, control);
     apply_changes(hwnd, state, changed);
     invalidate(hwnd);
+}
+
+pub(super) fn set_hex(hwnd: HWND, state: &mut State, row: ColorRow, text: &str) {
+    let theme = state.theme;
+    if let Sheet::Panel(panel) = &mut state.sheet
+        && let Some(color) = Rgb::parse(text)
+    {
+        panel.hex_input = None;
+        row.pick_mut(&mut panel.values.colors)
+            .enter(color, row.presets(), theme);
+        apply_changes(hwnd, state, true);
+        invalidate(hwnd);
+    }
 }
 
 fn apply_changes(hwnd: HWND, state: &mut State, changed: bool) {
