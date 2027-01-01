@@ -514,7 +514,7 @@ impl Reader {
         }
     }
 
-    pub unsafe fn step_find(&self, forward: bool) {
+    pub unsafe fn step_find(&self, shell: &Shell, forward: bool) {
         unsafe {
             if gtk::gtk_widget_get_visible(self.flow.scroll) != 0 {
                 let status = self.flow.step(forward);

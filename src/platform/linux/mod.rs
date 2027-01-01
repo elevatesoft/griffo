@@ -1064,8 +1064,8 @@ unsafe extern "C" fn action_activated(
             b"preferences" => settings::open(shell),
             b"sidebar" => shell.reader.sidebar.toggle(shell),
             b"find" => shell.reader.findbar.show(shell),
-            b"find-next" => shell.reader.step_find(true),
-            b"find-previous" => shell.reader.step_find(false),
+            b"find-next" => shell.reader.step_find(shell, true),
+            b"find-previous" => shell.reader.step_find(shell, false),
             b"find-close" => shell.reader.findbar.hide(shell),
             b"commands" => {
                 shell.reader.findbar.hide(shell);
