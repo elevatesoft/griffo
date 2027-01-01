@@ -1856,6 +1856,16 @@ mod tests {
         },
     };
 
+    fn test_window(state: &std::cell::RefCell<super::super::State>) -> HWND {
+        static PROCESS_READY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let mut ready = PROCESS_READY.lock().unwrap();
+        if std::mem::replace(&mut *ready, true) {
+            super::super::create_hwnd(state, None).unwrap()
+        } else {
+            super::super::create_window(state).unwrap()
+        }
+    }
+
     fn wait_for_reader(state: &std::cell::RefCell<super::super::State>, hwnd: HWND) {
         loop {
             let response = {
@@ -1912,8 +1922,8 @@ mod tests {
     #[test]
     #[ignore = "requires a Windows desktop slot"]
     fn windows_opens_every_block_of_a_large_word_file() {
+        use super::super::State;
         use super::super::selection::{Point, Selection};
-        use super::super::{State, create_window};
         use std::{cell::RefCell, time::Duration};
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
@@ -1927,7 +1937,7 @@ mod tests {
 
         let state = RefCell::new(State::new().unwrap());
         state.borrow_mut().reduce_motion = true;
-        let hwnd = create_window(&state).unwrap();
+        let hwnd = test_window(&state);
         let paint = || state.borrow_mut().paint(hwnd, Grid::read(hwnd), false);
         let blocks = || {
             let state = state.borrow();
@@ -1982,6 +1992,11 @@ mod tests {
             let bar = state.find.as_mut().unwrap();
             bar.replace("paragraph 0".encode_utf16());
             state.search(hwnd);
+            state.step_find(hwnd, true);
+            assert_eq!(
+                state.find.as_ref().unwrap().flow.as_ref().unwrap().current,
+                1
+            );
             let mut selection = Selection::new(Point::Flow(1, 0));
             selection.extend(Point::Flow(2, 15));
             state.selection = Some(selection);
@@ -1996,6 +2011,7 @@ mod tests {
             assert_eq!(state.scroll, 120.0);
             assert_eq!(state.sidebar.rows.len(), 60);
             let find = state.find.as_ref().unwrap().flow.as_ref().unwrap();
+            assert_eq!(find.current, 1);
             assert_eq!(
                 find.hits.len(),
                 expected[..999]
@@ -2054,7 +2070,7 @@ mod tests {
     fn windows_client_capture() {
         use super::super::SideHit;
         use super::super::settings::{Control, Page, Panel};
-        use super::super::{State, create_window, resize_window};
+        use super::super::{State, resize_window};
         use std::{cell::RefCell, io::Write, path::PathBuf};
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
@@ -2064,7 +2080,7 @@ mod tests {
         );
         let state = RefCell::new(State::new().unwrap());
         state.borrow_mut().reduce_motion = true;
-        let hwnd = create_window(&state).unwrap();
+        let hwnd = test_window(&state);
         super::super::access::assert_provider(hwnd, &state);
         for &theme in &[Theme::Light, Theme::Dark] {
             let (w, h) = state.borrow().initial_size();

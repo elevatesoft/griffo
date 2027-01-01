@@ -535,7 +535,22 @@ impl State {
                     if extended {
                         self.painter.reset_document();
                         self.sidebar.forget_outline();
+                        let scroll = self.scroll;
+                        let current = self
+                            .find
+                            .as_ref()
+                            .and_then(|bar| bar.flow.as_ref())
+                            .filter(|find| !find.hits.is_empty())
+                            .map(|find| find.current);
                         self.search(hwnd);
+                        if let Some(current) = current
+                            && let Some(bar) = &mut self.find
+                            && let Some(find) = &mut bar.flow
+                        {
+                            find.current = current;
+                            bar.status = find.status();
+                            self.scroll = scroll;
+                        }
                     }
                     if let Some(restore) = restore {
                         self.restore_place(grid, restore);
