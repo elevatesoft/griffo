@@ -1220,14 +1220,24 @@ unsafe extern "C" fn strip_position(
             (icons, 24, 24)
         } else if widget == shell.menu {
             let (w, _) = natural(widget);
+            let mut minimum = 0;
+            gtk::gtk_widget_measure(
+                widget,
+                gtk::GTK_ORIENTATION_HORIZONTAL,
+                -1,
+                &mut minimum,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
             let (position, _) = natural(shell.reader.position);
             let after = if position > 0 {
                 inset + position + 20
             } else {
                 right + 12
             };
-            let w = w.min(free - 2 * after.max(before)).max(0);
-            let w = w + (free - w) % 2;
+            let w = w.min(free - 2 * after.max(before)).max(minimum);
+            let w = w + (free - w).rem_euclid(2);
             (start + (free - w) / 2, w, 28)
         } else if widget == shell.reader.findbar.entry {
             let (status, _) = natural(shell.reader.findbar.status);
