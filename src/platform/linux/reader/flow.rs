@@ -97,9 +97,11 @@ impl Flow {
             css(scroll, c"flow-scroll");
             gtk::gtk_widget_set_vexpand(scroll, 1);
             gtk::gtk_widget_set_visible(scroll, 0);
+            // Tables, pictures and formulas are sized from this width. NEVER would pass their
+            // width back to the window as its minimum, and each resize would widen the next.
             gtk::gtk_scrolled_window_set_policy(
                 scroll.cast(),
-                gtk::GTK_POLICY_NEVER,
+                gtk::GTK_POLICY_EXTERNAL,
                 gtk::GTK_POLICY_AUTOMATIC,
             );
             let view = gtk::gtk_text_view_new();
