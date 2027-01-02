@@ -2,6 +2,14 @@
 
 Changes in each public release of Griffo.
 
+## [1.0.4] - 2027-01-01
+
+Linux only. Windows (1.0.3) and Mac (1.0.1) haven't changed.
+
+- First Linux release: opens PDF, Word (`.docx`), RTF, Markdown and plain text, with Find, a sidebar and dark pages.
+- Delete PDF pages with Undo, Save and Save As. If a save fails, it leaves the original file alone.
+- Requires a 64-bit Intel or AMD processor, glibc 2.35 or newer, and GTK 4.14 or newer. It ran on Ubuntu 24.04, 26.04 and 26.10 in virtual sessions. It hasn't been tried on a real desktop with a graphics card.
+
 ## [1.0.3] - 2027-01-01
 
 Windows only. Mac users stay on the version they have.
@@ -47,6 +55,7 @@ The first release, for Macs with Apple silicon and macOS 14 or later.
 - Appearance, Reduce motion, Page margins, accent and selection colors, and the interface font.
 - About shows the version and the licenses of the libraries Griffo uses.
 
+[1.0.4]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.4
 [1.0.3]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.3
 [1.0.2]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.2
 [1.0.1]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.1

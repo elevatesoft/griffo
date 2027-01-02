@@ -1,12 +1,12 @@
 [package]
 name = "griffo"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [package.metadata.griffo]
-build = 5
+build = 6
 
 [dependencies]
 flate2 = "=1.2.0"
@@ -31,6 +31,16 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSGeometry", "NSNotification", "NSObjCRuntime", "NSRange", "NSRunLoop", "NSString", "NSURL", "NSUserDefaults", "NSValue",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+cairo-sys-rs = "=0.21.5"
+gdk4-sys = { version = "=0.10.3", features = ["v4_14"] }
+gio-sys = "=0.21.5"
+glib-sys = "=0.21.5"
+gobject-sys = "=0.21.5"
+gsk4-sys = "=0.10.3"
+gtk4-sys = { version = "=0.10.3", features = ["v4_14"] }
+pango-sys = "=0.21.5"
+
 [target.'cfg(windows)'.dependencies]
 png = "0.18.1"
 windows = { version = "0.62.2", default-features = false, features = [
@@ -52,6 +62,10 @@ hayro-syntax = { path = "vendor/hayro-syntax" }
 strip = "symbols"
 codegen-units = 1
 lto = "thin"
+
+[profile.linux-release]
+inherits = "release"
+opt-level = "s"
 
 [profile.windows-release]
 inherits = "release"

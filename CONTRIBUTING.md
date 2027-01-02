@@ -1,6 +1,6 @@
 # Contributing to Griffo
 
-Report problems in [Issues](https://github.com/elevatesoft/griffo/issues). Include your macOS version, the Griffo version, what you did and what happened. Issues are public, so don't attach private documents.
+Report problems in [Issues](https://github.com/elevatesoft/griffo/issues). Include your Mac, Windows or Linux version, the Griffo version, what you did and what happened. On Linux, also name your distribution and desktop, such as GNOME or KDE Plasma. Issues are public, so don't attach private documents.
 
 Contributions are licensed under the same [MIT License](LICENSE) as Griffo.
 
@@ -68,6 +68,30 @@ matches `Cargo.toml`, and writes `Griffo-<version>-windows-x64.zip` under
 `target\dist` with `Griffo.exe` and the license. It prints the ZIP’s size,
 SHA-256 checksum and path. The other notices are in the app, under **About >
 Licenses**. The app isn’t signed, and the script doesn’t publish anything.
+
+## Build and package on Linux
+
+Use a 64-bit Intel or AMD Linux system with a C compiler, `pkg-config`,
+Python 3, GTK 4.14 or newer development files, and the Rust version in
+[`rust-toolchain.toml`](rust-toolchain.toml). On Ubuntu 24.04, install the
+system build tools with:
+
+```sh
+sudo apt install build-essential pkg-config python3 libgtk-4-dev
+```
+
+From the repository root, run:
+
+```sh
+cargo test --locked --target x86_64-unknown-linux-gnu
+bash scripts/package-linux.sh
+```
+
+The package script uses the size-optimized `linux-release` profile, rejects
+executables over 8 MiB, and writes `target/Griffo-<version>-linux-x86_64.tar.gz`
+with the executable, desktop entry, icons, licenses and a `README.txt`. Extract
+the archive and run `bin/griffo` inside it. The public build needs glibc 2.35
+or newer and GTK 4.14 or newer to run.
 
 ## Package a macOS build
 

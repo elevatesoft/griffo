@@ -8,7 +8,7 @@
 <h1 align="center">Griffo</h1>
 
 <p align="center">
-  PDF, Word, RTF, Markdown and plain text, in one 8 MB app for Mac and Windows.<br>
+  PDF, Word, RTF, Markdown and plain text, in one 8 MB app for Mac, Windows and Linux.<br>
   Nothing to sign in to. Nothing leaves your computer.
 </p>
 
@@ -102,15 +102,24 @@ The warning appears because Griffo isn't code-signed. Only proceed if you downlo
 
 To open a document, drag it onto the window or press <kbd>Ctrl+O</kbd>.
 
+### On Linux
+
+Griffo requires a 64-bit Intel or AMD processor, glibc 2.35 or newer, and GTK 4.14 or newer.
+
+1. Download [`Griffo-1.0.4-linux-x86_64.tar.gz`](https://github.com/elevatesoft/griffo/releases/download/v1.0.4/Griffo-1.0.4-linux-x86_64.tar.gz) and extract it.
+2. Run `bin/griffo` from the extracted directory. To add Griffo to your desktop menu and Open With list, follow the instructions in `README.txt` inside the download.
+
+Griffo ran on Ubuntu 24.04, 26.04 and 26.10 in virtual sessions. It hasn't been tried on a real desktop with a graphics card. You can also [build it from source](CONTRIBUTING.md#build-and-package-on-linux).
+
 ### Shortcuts
 
-| Mac | Windows | Action |
-| --- | --- | --- |
-| <kbd>⌘O</kbd> | <kbd>Ctrl+O</kbd> | Open a document |
-| <kbd>⌘F</kbd> | <kbd>Ctrl+F</kbd> | Find |
-| <kbd>⌥⌘S</kbd> | <kbd>Ctrl+B</kbd> | Show or hide the sidebar |
-| <kbd>⌘+</kbd> <kbd>⌘−</kbd> <kbd>⌘0</kbd> | <kbd>Ctrl++</kbd> <kbd>Ctrl+−</kbd> <kbd>Ctrl+0</kbd> | Zoom a PDF in, out, or back to fit |
-| <kbd>⌘,</kbd> | <kbd>Ctrl+,</kbd> | Settings |
+| Mac | Windows | Linux | Action |
+| --- | --- | --- | --- |
+| <kbd>⌘O</kbd> | <kbd>Ctrl+O</kbd> | <kbd>Ctrl+O</kbd> | Open a document |
+| <kbd>⌘F</kbd> | <kbd>Ctrl+F</kbd> | <kbd>Ctrl+F</kbd> | Find |
+| <kbd>⌥⌘S</kbd> | <kbd>Ctrl+B</kbd> | <kbd>Ctrl+1</kbd> | Show or hide the sidebar |
+| <kbd>⌘+</kbd> <kbd>⌘−</kbd> <kbd>⌘0</kbd> | <kbd>Ctrl++</kbd> <kbd>Ctrl+−</kbd> <kbd>Ctrl+0</kbd> | <kbd>Ctrl++</kbd> <kbd>Ctrl+−</kbd> <kbd>Ctrl+0</kbd> | Zoom a PDF in, out, or back to fit |
+| <kbd>⌘,</kbd> | <kbd>Ctrl+,</kbd> | <kbd>Ctrl+,</kbd> | Settings |
 
 ## When something looks off
 
@@ -122,7 +131,7 @@ For anything else, [open an issue](https://github.com/elevatesoft/griffo/issues)
 
 ## Under the hood
 
-Griffo is a native app for Mac and Windows, written in Rust with no web view. It builds on five open source projects and each system's own frameworks:
+Griffo is a native app for Mac, Windows and Linux, written in Rust with no web view. It uses these libraries and system frameworks:
 
 | Part | Handled by |
 | --- | --- |
@@ -131,7 +140,8 @@ Griffo is a native app for Mac and Windows, written in Rust with no web view. It
 | RTF, Markdown and plain text | Griffo's own readers |
 | Window, menus and flowing text on a Mac | AppKit, through [objc2](https://github.com/madsmtm/objc2) |
 | Window, menus and flowing text on Windows | Win32, Direct2D and DirectWrite, through [windows-rs](https://github.com/microsoft/windows-rs) |
-| A PDF's contents list, and a check of each PDF you save after deleting pages | PDFKit on a Mac, used for nothing else. Griffo's own code on Windows |
+| Window, menus and flowing text on Linux | [GTK 4](https://www.gtk.org/) and Pango, through the [gtk-rs](https://gtk-rs.org/) system bindings |
+| A PDF's contents list, and a check of each PDF you save after deleting pages | PDFKit on a Mac, used for nothing else. Griffo's own code on Windows and Linux |
 
 ### Change it
 
