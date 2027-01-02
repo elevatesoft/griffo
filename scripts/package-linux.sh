@@ -3,6 +3,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+source ci/budgets.env
 target=x86_64-unknown-linux-gnu
 build=${CARGO_TARGET_DIR:-target}
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
@@ -11,8 +12,8 @@ name=Griffo-$version-linux-x86_64
 cargo build --locked --target "$target" --profile linux-release
 binary=$build/$target/linux-release/griffo
 size=$(stat -c %s "$binary")
-if (( size > 8 * 1024 * 1024 )); then
-    echo "Linux executable is $size bytes; limit is 8 MiB" >&2
+if (( size > MAX_BINARY_BYTES )); then
+    echo "Linux executable is $size bytes; limit is $MAX_BINARY_BYTES bytes" >&2
     exit 1
 fi
 echo "Linux executable: $size bytes"

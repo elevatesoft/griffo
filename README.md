@@ -8,7 +8,7 @@
 <h1 align="center">Griffo</h1>
 
 <p align="center">
-  PDF, Word, RTF, Markdown, code and plain text, in one 8 MB app for Mac, Windows and Linux.<br>
+  PDF, Word, RTF, Markdown, code and plain text, in one app under 10 MB for Mac, Windows and Linux.<br>
   Nothing to sign in to. Nothing leaves your computer.
 </p>
 
