@@ -1,4 +1,7 @@
-use std::mem::{ManuallyDrop, size_of};
+use std::{
+    cell::RefCell,
+    mem::{ManuallyDrop, size_of},
+};
 
 use windows::{
     Win32::{
@@ -12,13 +15,13 @@ use windows::{
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         UI::WindowsAndMessaging::{HTCLOSE, HTMAXBUTTON, HTMINBUTTON},
     },
-    core::{Interface, PCWSTR, Result, w},
+    core::{IUnknown, Interface, PCWSTR, Result, w},
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{
     colors::{Marks, Prefs, Rgb, ink, paper},
-    document::{PageRect, Raster, Theme},
+    document::{PageRect, Raster, Theme, flow::Token},
     reader::{selection::line_rects, worker::RenderKey},
 };
 
@@ -34,6 +37,7 @@ use super::{
 };
 
 mod commands;
+mod math;
 mod open_error;
 
 pub(super) struct Scene<'a> {
@@ -69,6 +73,8 @@ pub(super) struct Painter {
     rounded: ID2D1StrokeStyle,
     target: Option<Target>,
     flow: Option<(f32, FlowLayout)>,
+    code_font: Option<flow::CodeFont>,
+    math_glyphs: RefCell<Vec<Option<ID2D1PathGeometry>>>,
 }
 
 struct Target {
@@ -104,6 +110,8 @@ impl Painter {
                 rounded,
                 target: None,
                 flow: None,
+                code_font: None,
+                math_glyphs: RefCell::default(),
             })
         }
     }
@@ -238,15 +246,26 @@ impl Painter {
     }
 
     pub fn prepare_flow(&mut self, sheet: &Sheet, grid: Grid) -> Result<()> {
-        let width = grid.dip(grid.width);
-        let flow_width = (width - 2.0 * flow_margin(grid)).max(1.0);
-        if let Sheet::Flow(doc, _) = sheet
-            && self
+        if let Sheet::Flow(doc, _, markdown) = sheet {
+            let margin = if doc.code {
+                grid.snap(flow::CODE_MARGIN)
+            } else {
+                flow_margin(grid)
+            };
+            let width = (grid.dip(grid.width) - 2.0 * margin).max(1.0);
+            if self
                 .flow
                 .as_ref()
-                .is_none_or(|(width, _)| *width != flow_width)
-        {
-            self.flow = Some((flow_width, flow::layout(&self.text, doc, flow_width)?));
+                .is_none_or(|(before, _)| *before != width)
+            {
+                if (doc.code || *markdown) && self.code_font.is_none() {
+                    self.code_font = flow::CodeFont::new(&self.text).ok();
+                }
+                self.flow = Some((
+                    width,
+                    flow::layout(&self.text, doc, width, self.code_font.as_ref(), *markdown)?,
+                ));
+            }
         }
         Ok(())
     }
@@ -390,10 +409,13 @@ impl Painter {
         let flow = self.flow.as_ref().map(|(_, flow)| flow);
         let content_height = match scene.sheet {
             Sheet::Pdf(pdf) => grid.snap(pdf.layout.height as f32),
-            Sheet::Flow(..) => flow.map_or(0.0, |flow| flow.height + 128.0),
+            Sheet::Flow(..) => flow.map_or(0.0, |flow| flow.height + 2.0 * flow.padding()),
             _ => 0.0,
         };
         let max_scroll = (content_height - (bounds.bottom - grid.snap(32.0))).max(0.0);
+        let max_scroll = flow
+            .and_then(|flow| flow.names.last())
+            .map_or(max_scroll, |(_, y)| max_scroll.max(*y));
         scene.scroll = scene.scroll.min(max_scroll);
         let paper = SheetPaint {
             device: surface.device,
@@ -409,7 +431,8 @@ impl Painter {
             contrast: scene.contrast,
             bounds,
             flow,
-            flow_margin: flow_margin(scene.sidebar.body_grid(grid)),
+            math_glyphs: &self.math_glyphs,
+            flow_margin: flow.map_or(0.0, |flow| flow.margin(scene.sidebar.body_grid(grid))),
             max_scroll,
         };
         paper.frame(&self.factory, surface.layer, &scene, theme, phase)?;
@@ -590,6 +613,7 @@ struct SheetPaint<'a> {
     contrast: Option<Contrast>,
     bounds: D2D_RECT_F,
     flow: Option<&'a FlowLayout>,
+    math_glyphs: &'a RefCell<Vec<Option<ID2D1PathGeometry>>>,
     flow_margin: f32,
     max_scroll: f32,
 }
@@ -844,68 +868,140 @@ impl SheetPaint<'_> {
                 }
                 Sheet::Flow(..) => {
                     if let Some(flow) = self.flow {
+                        let palette = if self.contrast.is_none() && (flow.code || flow.markdown) {
+                            [
+                                Token::Text,
+                                Token::Comment,
+                                Token::String,
+                                Token::Number,
+                                Token::Keyword,
+                                Token::Name,
+                            ]
+                            .into_iter()
+                            .map(|token| {
+                                self.device.CreateSolidColorBrush(
+                                    &color(crate::colors::code(token, theme)),
+                                    None,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()
+                            .ok()
+                        } else {
+                            None
+                        };
+                        let muted = if flow.markdown {
+                            self.device
+                                .CreateSolidColorBrush(&color(secondary), None)
+                                .ok()
+                        } else {
+                            None
+                        };
                         self.clip_paper(strip);
-                        self.set(self.ink(theme));
-                        let top = strip + 64.0 - self.grid.snap(scene.scroll);
-                        for (index, paragraph) in flow.paragraphs.iter().enumerate() {
+                        let top = strip + flow.padding() - self.grid.snap(scene.scroll);
+                        let first = flow
+                            .paragraphs
+                            .partition_point(|p| p.y + p.height < strip - top);
+                        for (index, paragraph) in flow.paragraphs.iter().enumerate().skip(first) {
                             let y = top + paragraph.y;
-                            if y + paragraph.height >= strip && y < self.bounds.bottom {
-                                let x = self.grid.snap(body_left + self.flow_margin + paragraph.x);
-                                let y = self.grid.snap(y);
-                                self.device.DrawTextLayout(
-                                    point(x, y),
-                                    &paragraph.layout,
-                                    self.brush,
-                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                );
-                                let recolor = |range, current| {
-                                    for mark in text_hit::rects(&paragraph.layout, range, x, y) {
-                                        let bounds = rect(
-                                            mark.left,
-                                            mark.top,
-                                            mark.left + mark.width,
-                                            mark.top + mark.height,
-                                        );
-                                        let back =
-                                            if current { marks.accent } else { marks.select };
-                                        let fore = if current {
-                                            self.paper(theme)
-                                        } else {
-                                            marks.select_ink
-                                        };
-                                        self.fill(bounds, back);
-                                        self.device.PushAxisAlignedClip(
-                                            &bounds,
-                                            D2D1_ANTIALIAS_MODE_ALIASED,
-                                        );
-                                        self.set(fore);
-                                        self.device.DrawTextLayout(
-                                            point(x, y),
-                                            &paragraph.layout,
-                                            self.brush,
-                                            D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                        );
-                                        self.device.PopAxisAlignedClip();
-                                    }
-                                    self.set(self.ink(theme));
-                                };
-                                if let Some(range) = scene.selection.and_then(|selection| {
-                                    selection.flow_range(index, paragraph.text.len())
-                                }) {
-                                    recolor(range, false);
+                            if y >= self.bounds.bottom {
+                                break;
+                            }
+                            let x = self.grid.snap(body_left + self.flow_margin + paragraph.x);
+                            let y = self.grid.snap(y);
+                            let normal = if palette.is_some() && paragraph.code {
+                                crate::colors::code(Token::Text, theme)
+                            } else {
+                                self.ink(theme)
+                            };
+                            self.set(normal);
+                            if let Some(brushes) = &palette {
+                                for &(range, token) in &paragraph.tokens {
+                                    let _ = paragraph
+                                        .layout
+                                        .SetDrawingEffect(&brushes[token as usize], range);
                                 }
-                                if let Some(find) = scene.find.and_then(|bar| bar.flow.as_ref()) {
-                                    let first =
-                                        find.hits.partition_point(|hit| hit.paragraph < index);
-                                    for (hit_index, hit) in find
-                                        .hits
-                                        .iter()
-                                        .enumerate()
-                                        .skip(first)
-                                        .take_while(|(_, hit)| hit.paragraph == index)
-                                    {
-                                        recolor(hit.start..hit.end, hit_index == find.current);
+                            }
+                            if let Some(brush) = &muted {
+                                for &range in &paragraph.muted {
+                                    let _ = paragraph.layout.SetDrawingEffect(brush, range);
+                                }
+                            }
+                            self.device.DrawTextLayout(
+                                point(x, y),
+                                &paragraph.layout,
+                                self.brush,
+                                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            );
+                            for formula in &paragraph.formulas {
+                                self.draw_formula(factory, formula, x, y, theme, None);
+                            }
+                            if !paragraph.tokens.is_empty() || !paragraph.muted.is_empty() {
+                                let _ = paragraph.layout.SetDrawingEffect(
+                                    None::<&IUnknown>,
+                                    DWRITE_TEXT_RANGE {
+                                        startPosition: 0,
+                                        length: paragraph.display_length(),
+                                    },
+                                );
+                            }
+                            let recolor = |range: std::ops::Range<usize>, current| {
+                                for mark in paragraph.rects(range.clone(), x, y) {
+                                    let bounds = rect(
+                                        mark.left,
+                                        mark.top,
+                                        mark.left + mark.width,
+                                        mark.top + mark.height,
+                                    );
+                                    let back = if current { marks.accent } else { marks.select };
+                                    let fore = if current {
+                                        self.paper(theme)
+                                    } else if paragraph.code && palette.is_some() {
+                                        normal
+                                    } else {
+                                        marks.select_ink
+                                    };
+                                    self.fill(bounds, back);
+                                    self.device
+                                        .PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+                                    self.set(fore);
+                                    self.device.DrawTextLayout(
+                                        point(x, y),
+                                        &paragraph.layout,
+                                        self.brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                    );
+                                    for formula in paragraph.formulas.iter().filter(|formula| {
+                                        range.start < formula.source.end
+                                            && formula.source.start < range.end
+                                    }) {
+                                        self.draw_formula(
+                                            factory,
+                                            formula,
+                                            x,
+                                            y,
+                                            theme,
+                                            Some(fore),
+                                        );
                                     }
+                                    self.device.PopAxisAlignedClip();
+                                }
+                                self.set(normal);
+                            };
+                            if let Some(range) = scene.selection.and_then(|selection| {
+                                selection.flow_range(index, paragraph.text.len())
+                            }) {
+                                recolor(range, false);
+                            }
+                            if let Some(find) = scene.find.and_then(|bar| bar.flow.as_ref()) {
+                                let first = find.hits.partition_point(|hit| hit.paragraph < index);
+                                for (hit_index, hit) in find
+                                    .hits
+                                    .iter()
+                                    .enumerate()
+                                    .skip(first)
+                                    .take_while(|(_, hit)| hit.paragraph == index)
+                                {
+                                    recolor(hit.start..hit.end, hit_index == find.current);
                                 }
                             }
                         }
@@ -3326,6 +3422,7 @@ mod tests {
                 grid,
                 bounds,
                 flow: None,
+                math_glyphs: &RefCell::default(),
                 flow_margin: 0.0,
                 max_scroll: 0.0,
             };
