@@ -65,7 +65,9 @@ Set the version as described for macOS below, then run:
 
 It runs `build-windows.ps1`, checks that the version in the file properties
 matches `Cargo.toml`, and writes `Griffo-<version>-windows-x64.zip` under
-`target\dist` with `Griffo.exe` and the license. It prints the ZIP’s size,
+`target\dist` with `Griffo.exe`, `Register-OpenWith.ps1` and the license. The
+registration script adds Griffo to the current user’s Explorer **Open with**
+list without changing file defaults. The release script prints the ZIP’s size,
 SHA-256 checksum and path. The other notices are in the app, under **About >
 Licenses**. The app isn’t signed, and the script doesn’t publish anything.
 
