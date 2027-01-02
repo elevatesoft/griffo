@@ -1,5 +1,20 @@
 # Griffo documentation reference
 
+## Griffo 1.1
+
+This section describes the 1.1 source and supersedes the historical snapshot below where they differ. It does not certify a package or a native test result.
+
+| Topic | 1.1 behavior |
+| --- | --- |
+| Platforms and packages | macOS 14+ on Apple silicon (`Griffo-1.1.0-macos-arm64.zip`, build 7), Windows 11 x64 (`Griffo-1.1.0-windows-x64.zip`), and x86_64 Linux with GTK 4.14+ and glibc 2.35+ (`Griffo-1.1.0-linux-x86_64.tar.gz`). See [Get Griffo](../README.md#get-griffo) and [packaging instructions](../CONTRIBUTING.md). |
+| Opening | The native Open dialog and drop support multiple files in one process. The first uses the current window when possible, subject to its unsaved-changes prompt; later files get separate windows. Larger batches ask first. Supported OS file-activation routes are in `src/platform/`. PDF signature checks distinguish a renamed non-PDF from an incomplete PDF. |
+| Flow formats | PDF is fixed layout. Word, RTF, Markdown, plain text, code, local HTML/XHTML, EPUB and ODT are read-only flowing documents. HTML/EPUB are not browser views: they do not execute scripts or fetch remote images. EPUB can use book-supplied Contents and internal destinations; pictures in the EPUB archive are decoded on demand. See `src/document/flow/`. |
+| Code and Markdown | Supported source/config formats are listed in `src/document/flow/code/languages.rs`. Code uses JetBrains Mono, syntax colors, soft wraps and a declaration sidebar when names are available. Markdown inline and display math uses the shared layout and outlines; Copy and Find use source. See [math support](markdown-math.md). |
+| Saving and sizing | Original PDF replacement is gated when the user closes during a slow save. Closing before replacement is claimed leaves the original untouched; a claimed replacement is allowed to finish and failures remain visible. On X11, opening a document sizes the floating window to the monitor’s usable work area when the normal size would not fit. |
+| Budgets | Each stripped executable is capped at 10,485,760 bytes, with a 110-external-crate ceiling for each target’s normal/build graph. `ci/budgets.env` defines the size cap; `scripts/ci.sh policy` checks macOS dependencies. |
+
+## Historical reference (December 30, 2026)
+
 Source snapshot: `elevatesoft/griffo` `main` at [`98319524d0087411c54ff5ee095dca2b37f58042`](https://github.com/elevatesoft/griffo/tree/98319524d0087411c54ff5ee095dca2b37f58042), which merged [elevatesoft/griffo#32](https://github.com/elevatesoft/griffo/pull/32) with no source changes from the verified PR head `929e129ee7dbd97032d7fb507454741d71780c8d`. Source citations use repository paths and inclusive line numbers at `9831952` unless marked otherwise. GitHub state was checked on December 30, 2026. Runtime observations are attributed to their PR or revision; no app was built, tested or launched for this refresh.
 
 - **Works today**: implemented on `main`; not a claim that a binary has been published or that every path has been tested.

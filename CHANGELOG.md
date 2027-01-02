@@ -2,6 +2,16 @@
 
 Changes in each public release of Griffo.
 
+## [1.1.0] - 2027-01-02
+
+On Mac, Windows and Linux:
+
+- Open local HTML, EPUB books and OpenDocument text (`.odt`) alongside PDFs, Word, RTF, Markdown and plain text. Flowing documents can show pictures, tables and links; EPUB books use their own Contents when available.
+- Read source and configuration files with syntax colors, wrapped lines and a sidebar for named declarations. Markdown renders inline and display equations; Find and Copy use their original source.
+- Open or drop several files at once, with one document per window and independent edits. Large batches ask before opening.
+- If closing during a slow PDF save, choose whether to keep waiting or close anyway. A replacement already underway is allowed to finish; a failure is shown rather than silently discarding pending edits.
+- Distinguish a non-PDF named `.pdf` from an incomplete PDF. On Linux, fit the initial X11 document window to the monitor’s usable area.
+
 ## [1.0.4] - 2027-01-02
 
 Linux only. Windows (1.0.3) and Mac (1.0.1) haven't changed.
@@ -55,6 +65,7 @@ The first release, for Macs with Apple silicon and macOS 14 or later.
 - Appearance, Reduce motion, Page margins, accent and selection colors, and the interface font.
 - About shows the version and the licenses of the libraries Griffo uses.
 
+[1.1.0]: https://github.com/elevatesoft/griffo/releases/tag/v1.1.0
 [1.0.4]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.4
 [1.0.3]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.3
 [1.0.2]: https://github.com/elevatesoft/griffo/releases/tag/v1.0.2

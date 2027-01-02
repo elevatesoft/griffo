@@ -22,7 +22,7 @@ They need an Apple silicon Mac in a logged-in desktop session, with the Xcode Co
 
 ## Staying small
 
-[`ci/budgets.env`](ci/budgets.env) caps the release executable at 10,485,760 bytes (10 MiB) on Mac, Windows and Linux, and the macOS normal and build graph at 110 external crates. Report what each feature adds; the size limit is a ceiling, not a target.
+[`ci/budgets.env`](ci/budgets.env) caps the release executable at 10,485,760 bytes (10 MiB) on Mac, Windows and Linux. Keep each target’s normal and build graph within 110 external crates; `scripts/ci.sh policy` checks the macOS graph. Report what each feature adds; the size limit is a ceiling, not a target.
 
 ## Hayro
 
@@ -52,7 +52,7 @@ build on Windows:
 
 ```sh
 rustup target add x86_64-pc-windows-msvc
-RC=/usr/bin/true cargo check --locked --target x86_64-pc-windows-msvc
+RC=/usr/bin/true cargo check --locked --target x86_64-pc-windows-msvc --all-targets
 ```
 
 ## Package a Windows build
@@ -77,7 +77,7 @@ Python 3, GTK 4.14 or newer development files, and the Rust version in
 system build tools with:
 
 ```sh
-sudo apt install build-essential pkg-config python3 libgtk-4-dev
+sudo apt install build-essential pkg-config python3 libgtk-4-dev libfontconfig1-dev
 ```
 
 From the repository root, run:
