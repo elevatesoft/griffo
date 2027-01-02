@@ -1,7 +1,7 @@
 mod options;
 mod prefs;
 
-use std::io::{Cursor, Read};
+use std::{io::Read, sync::OnceLock};
 
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 
@@ -14,7 +14,7 @@ pub(super) use options::{
 };
 pub(super) use prefs::Values;
 
-const BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/notices.zip"));
+const BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/notices.z"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Page {
@@ -41,9 +41,11 @@ pub(super) enum Control {
 }
 
 pub(super) struct Notice {
-    pub name: String,
-    pub license: String,
-    file: String,
+    pub name: &'static str,
+    pub license: &'static str,
+    #[cfg(test)]
+    file: &'static str,
+    text: &'static str,
 }
 
 pub(super) struct Expanded {
@@ -64,7 +66,7 @@ impl Expanded {
 pub(super) struct Panel {
     pub page: Page,
     pub values: Values,
-    pub notices: Vec<Notice>,
+    pub notices: &'static [Notice],
     pub focus: Option<Control>,
     pub hover: Option<Control>,
     pub pressed: Option<Control>,
@@ -347,39 +349,100 @@ impl Panel {
         text_hit::position(&row.layout, x - 24.0, y - top).map(|offset| offset.min(row.text.len()))
     }
 
-    pub fn notice_text(&self, index: usize) -> Option<String> {
-        let mut archive = zip::ZipArchive::new(Cursor::new(BUNDLE)).ok()?;
-        let mut text = String::new();
-        archive
-            .by_name(&self.notices.get(index)?.file)
-            .ok()?
-            .read_to_string(&mut text)
-            .ok()?;
-        Some(text)
+    pub fn notice_text(&self, index: usize) -> Option<&'static str> {
+        self.notices.get(index).map(|notice| notice.text)
     }
 }
 
-fn notices() -> Vec<Notice> {
-    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(BUNDLE)) else {
-        return Vec::new();
-    };
-    let Ok(mut index) = archive.by_name("index.tsv") else {
-        return Vec::new();
-    };
-    let mut text = String::new();
-    if index.read_to_string(&mut text).is_err() {
-        return Vec::new();
-    }
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            Some(Notice {
-                name: fields.next()?.into(),
-                license: fields.next()?.into(),
-                file: fields.next()?.into(),
-            })
+fn notices() -> &'static [Notice] {
+    static RAW: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static INDEX: OnceLock<Option<Vec<Notice>>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            let raw = RAW.get_or_init(|| {
+                const MAX: u64 = 4 * 1024 * 1024;
+                let mut raw = Vec::new();
+                let count = flate2::read::ZlibDecoder::new(BUNDLE)
+                    .take(MAX + 1)
+                    .read_to_end(&mut raw)
+                    .ok()?;
+                (count as u64 <= MAX).then_some(raw)
+            });
+            let mut bytes = raw.as_deref()?;
+            let index = notice_record(&mut bytes)?;
+            let mut texts = Vec::new();
+            while !bytes.is_empty() {
+                texts.push(notice_record(&mut bytes)?);
+            }
+            index
+                .lines()
+                .map(|line| {
+                    let mut fields = line.split('\t');
+                    let name = fields.next()?;
+                    let license = fields.next()?;
+                    let _file = fields.next()?;
+                    let number: usize = fields.next()?.parse().ok()?;
+                    Some(Notice {
+                        name,
+                        license,
+                        #[cfg(test)]
+                        file: _file,
+                        text: *texts.get(number)?,
+                    })
+                })
+                .collect()
         })
-        .collect()
+        .as_deref()
+        .unwrap_or_default()
+}
+
+fn notice_record<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
+    let (size, rest) = bytes.split_at_checked(4)?;
+    let len = u32::from_le_bytes(size.try_into().ok()?) as usize;
+    let (text, rest) = rest.split_at_checked(len)?;
+    *bytes = rest;
+    std::str::from_utf8(text).ok()
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the original Windows notices ZIP"]
+fn about_keeps_every_original_windows_notice() {
+    let path = std::env::var_os("GRIFFO_WINDOWS_REFERENCE_NOTICES")
+        .expect("set GRIFFO_WINDOWS_REFERENCE_NOTICES to the original Windows notices ZIP");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut index = String::new();
+    archive
+        .by_name("index.tsv")
+        .unwrap()
+        .read_to_string(&mut index)
+        .unwrap();
+    let panel = Panel::new(Values::default());
+    assert_eq!(panel.notices.len(), index.lines().count());
+    assert!(!panel.notices.is_empty());
+    for (position, line) in index.lines().enumerate() {
+        let notice = &panel.notices[position];
+        assert_eq!(
+            line,
+            format!("{}\t{}\t{}", notice.name, notice.license, notice.file)
+        );
+        let mut original = Vec::new();
+        archive
+            .by_name(notice.file)
+            .unwrap()
+            .read_to_end(&mut original)
+            .unwrap();
+        assert_eq!(
+            panel.notice_text(position).unwrap().as_bytes(),
+            original,
+            "{}",
+            notice.name
+        );
+    }
+    println!(
+        "Verified {} unchanged Windows About notices",
+        panel.notices.len()
+    );
 }
 
 pub(super) fn show(owner: HWND, cell: &RefCell<State>) {
@@ -729,7 +792,7 @@ fn activate(hwnd: HWND, state: &mut State, control: Control) -> bool {
             } else {
                 panel
                     .notice_text(index)
-                    .and_then(|text| state.painter.notice(index, &text).ok())
+                    .and_then(|text| state.painter.notice(index, text).ok())
             };
             let grid = Grid::read(hwnd);
             panel.move_scroll(0.0, grid.dip(grid.height));
