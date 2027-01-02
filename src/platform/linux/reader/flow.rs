@@ -1119,6 +1119,19 @@ unsafe fn rgba(tag: *mut gtk::GtkTextTag, property: &std::ffi::CStr, Rgb(r, g, b
     }
 }
 
+/// Counts depth by nesting. Names in code carry their indentation, and headings can start below
+/// level 1, but the sidebar only opens entries under one at depth 0.
+fn nested(mut entries: Vec<OutlineEntry>) -> Vec<OutlineEntry> {
+    let mut open = Vec::new();
+    for entry in &mut entries {
+        while open.last().is_some_and(|&depth| depth >= entry.depth) {
+            open.pop();
+        }
+        open.push(std::mem::replace(&mut entry.depth, open.len()));
+    }
+    entries
+}
+
 unsafe extern "C" fn append_blocks(data: *mut c_void) -> i32 {
     unsafe {
         let shell = &*data.cast::<Shell>();
@@ -1147,7 +1160,7 @@ unsafe extern "C" fn append_blocks(data: *mut c_void) -> i32 {
             headings.sort_by_key(|(order, _)| order.unwrap_or(usize::MAX));
         }
         shell.reader.sidebar.set_flow_outline(
-            headings.into_iter().map(|(_, entry)| entry).collect(),
+            nested(headings.into_iter().map(|(_, entry)| entry).collect()),
             flow.code.get(),
         );
         shell.reader.sidebar.follow(flow.top_offset());
@@ -1268,5 +1281,25 @@ unsafe extern "C" fn leave_link(_: *mut gtk::GtkEventControllerMotion, data: *mu
             (*data.cast::<Shell>()).reader.flow.view.cast(),
             ptr::null(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outlines_start_at_depth_zero() {
+        // A module, a type and its method indented by tabs, then a second module.
+        let entries = [1, 5, 9, 5, 1].map(|depth| OutlineEntry {
+            title: String::new(),
+            page: Some(0),
+            depth,
+        });
+        let depths: Vec<_> = nested(entries.into())
+            .iter()
+            .map(|entry| entry.depth)
+            .collect();
+        assert_eq!(depths, [0, 1, 2, 1, 0]);
     }
 }
