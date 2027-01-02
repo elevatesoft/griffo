@@ -52,15 +52,40 @@ impl FindBar {
 
     pub unsafe fn hide(&self, shell: &Shell) {
         unsafe {
-            if gtk::gtk_widget_get_visible(self.entry) == 0 {
-                return;
+            if self.close(shell) {
+                shell.reader.focus();
             }
-            gtk::gtk_editable_set_text(self.entry.cast(), c"".as_ptr());
+        }
+    }
+
+    pub unsafe fn focus_changed(&self, shell: &Shell, focus: *mut gtk::GtkWidget) {
+        unsafe {
+            if gtk::gtk_widget_get_visible(self.entry) != 0
+                && gtk::gtk_window_is_active(shell.window) != 0
+                && !focus.is_null()
+                && focus != self.entry
+                && gtk::gtk_widget_is_ancestor(focus, self.entry) == 0
+                && CStr::from_ptr(gtk::gtk_editable_get_text(self.entry.cast()))
+                    .to_bytes()
+                    .is_empty()
+                && self.close(shell)
+            {
+                shell.show_title();
+            }
+        }
+    }
+
+    unsafe fn close(&self, shell: &Shell) -> bool {
+        unsafe {
+            if gtk::gtk_widget_get_visible(self.entry) == 0 {
+                return false;
+            }
             gtk::gtk_widget_set_visible(self.entry, 0);
+            gtk::gtk_editable_set_text(self.entry.cast(), c"".as_ptr());
             gtk::gtk_widget_set_visible(self.status, 0);
             gtk::gtk_widget_set_visible(shell.reader.position, 1);
             gtk::gtk_widget_set_visible(shell.menu, 1);
-            shell.reader.focus();
+            true
         }
     }
 

@@ -1298,6 +1298,7 @@ unsafe extern "C" fn focus_changed(
     let shell = unsafe { &*data.cast::<Shell>() };
     unsafe {
         let focus = gtk::gtk_window_get_focus(shell.window);
+        shell.reader.findbar.focus_changed(shell, focus);
         if !focus.is_null()
             && (focus == shell.menu || gtk::gtk_widget_is_ancestor(focus, shell.menu) != 0)
         {
