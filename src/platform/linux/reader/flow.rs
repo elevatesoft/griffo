@@ -47,6 +47,8 @@ pub(super) struct Flow {
     formulas: RefCell<Vec<formula::Item>>,
     tables: RefCell<Vec<tables::Item>>,
     hidden: *mut gtk::GtkTextTag,
+    /// The space under the last line, which the next line adds above itself.
+    owed: Cell<i32>,
     link: *mut gtk::GtkTextTag,
     links: RefCell<links::Links>,
     pending_link: RefCell<Option<std::sync::Arc<str>>>,
@@ -152,6 +154,7 @@ impl Flow {
                 formulas: RefCell::default(),
                 tables: RefCell::default(),
                 hidden,
+                owed: Cell::default(),
                 link,
                 links: RefCell::default(),
                 pending_link: RefCell::default(),
@@ -210,6 +213,7 @@ impl Flow {
             gtk::gtk_widget_set_visible(self.scroll, 0);
             self.parts.borrow_mut().clear();
             self.headings.borrow_mut().clear();
+            self.owed.set(0);
             self.find.replace(None);
             let formulas = self.formulas.take();
             self.tables.borrow_mut().clear();
@@ -365,14 +369,14 @@ impl Flow {
             if rect.height <= 1 {
                 return;
             }
-            let offset = |y, right| {
+            // Whole lines, because heights can be out of date here after a resize, and GTK aborts
+            // when it looks for a character below the text of a line with hidden text.
+            let offset = |y, end| {
                 let mut iter = self.iter(0);
-                let x = if right {
-                    rect.x.saturating_add(rect.width)
-                } else {
-                    rect.x
-                };
-                gtk::gtk_text_view_get_iter_at_location(self.view, &mut iter, x, y);
+                gtk::gtk_text_view_get_line_at_y(self.view, &mut iter, y, ptr::null_mut());
+                if end && gtk::gtk_text_iter_ends_line(&iter) == 0 {
+                    gtk::gtk_text_iter_forward_to_line_end(&mut iter);
+                }
                 gtk::gtk_text_iter_get_offset(&iter) as usize
             };
             let from = offset((rect.y - rect.height).max(0), false);
@@ -643,6 +647,17 @@ impl Flow {
                 self.code_layout((start, self.end()), source, false);
             }
             let style = paragraph.style;
+            let before = self.owed.take() + (style.before * PX).clamp(0., 160.) as i32;
+            let mut after = (style.after * PX).clamp(0., 160.) as i32;
+            // GTK aborts when it looks for a character in the space below a line with hidden text.
+            if self
+                .formulas
+                .borrow()
+                .last()
+                .is_some_and(|item| item.from >= start)
+            {
+                self.owed.set(std::mem::take(&mut after));
+            }
             // GTK takes line height as a share of the font's own, near 1.15 of its size.
             let line = match (style.line_height, style.line_multiple) {
                 (Some(height), _) => {
@@ -656,8 +671,8 @@ impl Flow {
                 (None, multiple) => multiple.unwrap_or(1.),
             };
             if style.align != Alignment::Left
-                || style.before > 0.
-                || style.after > 0.
+                || before > 0
+                || after > 0
                 || style.left != 0.
                 || style.right != 0.
                 || style.first != 0.
@@ -671,55 +686,55 @@ impl Flow {
                 };
                 let key = [
                     align,
-                    (style.before * PX).clamp(0., 160.) as i32,
-                    (style.after * PX).clamp(0., 160.) as i32,
+                    before,
+                    after,
                     (style.left * PX).clamp(0., 240.) as i32,
                     (style.right * PX).clamp(0., 240.) as i32,
                     (style.first * PX).clamp(-160., 160.) as i32,
                     (line.clamp(0.25, 8.) * 1000.) as i32,
                 ];
-                let mut tags = self.paragraphs.borrow_mut();
-                if tags.len() < 512 || tags.contains_key(&key) {
-                    let value = *tags.entry(key).or_insert_with_key(
-                        |[align, before, after, left, right, first, line]| {
-                            let tag = tag(self.buffer);
+                self.apply_layout(key, (start, self.end()));
+            }
+        }
+    }
+
+    unsafe fn apply_layout(&self, key: [i32; 7], range: TextRange) {
+        unsafe {
+            let mut tags = self.paragraphs.borrow_mut();
+            if tags.len() < 512 || tags.contains_key(&key) {
+                let value = *tags.entry(key).or_insert_with_key(
+                    |[align, before, after, left, right, first, line]| {
+                        let tag = tag(self.buffer);
+                        gobject_sys::g_object_set(
+                            tag.cast(),
+                            c"justification".as_ptr(),
+                            *align,
+                            c"pixels-above-lines".as_ptr(),
+                            *before,
+                            c"pixels-below-lines".as_ptr(),
+                            *after,
+                            c"accumulative-margin".as_ptr(),
+                            1_i32,
+                            c"left-margin".as_ptr(),
+                            *left,
+                            c"right-margin".as_ptr(),
+                            *right,
+                            c"line-height".as_ptr(),
+                            f64::from(*line) / 1000.,
+                            ptr::null::<std::ffi::c_char>(),
+                        );
+                        if *first != 0 {
                             gobject_sys::g_object_set(
                                 tag.cast(),
-                                c"justification".as_ptr(),
-                                *align,
-                                c"pixels-above-lines".as_ptr(),
-                                *before,
-                                c"pixels-below-lines".as_ptr(),
-                                *after,
-                                c"accumulative-margin".as_ptr(),
-                                1_i32,
-                                c"left-margin".as_ptr(),
-                                *left,
-                                c"right-margin".as_ptr(),
-                                *right,
-                                c"line-height".as_ptr(),
-                                f64::from(*line) / 1000.,
-                                ptr::null::<std::ffi::c_char>(),
+                                c"indent".as_ptr(),
+                                *first,
+                                ptr::null::<i8>(),
                             );
-                            if *first != 0 {
-                                gobject_sys::g_object_set(
-                                    tag.cast(),
-                                    c"indent".as_ptr(),
-                                    *first,
-                                    ptr::null::<i8>(),
-                                );
-                            }
-                            tag
-                        },
-                    );
-                    self.apply(
-                        value,
-                        (
-                            start,
-                            gtk::gtk_text_buffer_get_char_count(self.buffer) as usize,
-                        ),
-                    );
-                }
+                        }
+                        tag
+                    },
+                );
+                self.apply(value, range);
             }
         }
     }
@@ -745,6 +760,11 @@ impl Flow {
                     self.apply(self.hidden, (from + 1, self.end()));
                     self.tables.borrow_mut().push(item);
                     self.insert("\n");
+                    let owed = self.owed.take();
+                    if owed > 0 {
+                        let key = [gtk::GTK_JUSTIFY_LEFT, owed, 0, 0, 0, 0, 1000];
+                        self.apply_layout(key, (from, self.end()));
+                    }
                 }
             }
         }
