@@ -13,6 +13,7 @@ On Mac, Windows and Linux:
 - Distinguish a non-PDF named `.pdf` from an incomplete PDF. Empty Find closes when focus moves inside the window, without taking focus back.
 - On Linux, fit new document windows to the usable area on X11 and Wayland. Wide tables, pictures and formulas no longer force the window wider, and Markdown formulas no longer trigger a GTK layout crash.
 - On Linux, load the bundled code font and show the declaration sidebar correctly. Open filenames beginning with a dash after `--`.
+- On Windows, show Contents for documents whose headings start below the top level.
 
 ## [1.0.4] - 2027-01-02
 
