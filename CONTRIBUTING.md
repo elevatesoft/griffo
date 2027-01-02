@@ -22,7 +22,7 @@ They need an Apple silicon Mac in a logged-in desktop session, with the Xcode Co
 
 ## Staying small
 
-[`ci/budgets.env`](ci/budgets.env) caps the size of the stripped arm64 executable and the number of external crates in the macOS normal and build graph. A change that goes over either cap fails the checks.
+[`ci/budgets.env`](ci/budgets.env) caps the release executable at 10,485,760 bytes (10 MiB) on Mac, Windows and Linux, and the macOS normal and build graph at 110 external crates. Report what each feature adds; the size limit is a ceiling, not a target.
 
 ## Hayro
 
@@ -40,7 +40,7 @@ cargo test --locked --target x86_64-pc-windows-msvc
 ```
 
 The build embeds the icon and notices from the locked Windows runtime graph.
-It uses the size-optimized `windows-release` profile and enforces an 8 MiB
+It uses the size-optimized `windows-release` profile and enforces a 10 MiB
 executable limit. The executable is at
 `target\x86_64-pc-windows-msvc\windows-release\griffo.exe`. On Windows,
 Griffo opens every supported format, deletes PDF pages and saves the result.
@@ -88,7 +88,7 @@ bash scripts/package-linux.sh
 ```
 
 The package script uses the size-optimized `linux-release` profile, rejects
-executables over 8 MiB, and writes `target/Griffo-<version>-linux-x86_64.tar.gz`
+executables over 10 MiB, and writes `target/Griffo-<version>-linux-x86_64.tar.gz`
 with the executable, desktop entry, icons, licenses and a `README.txt`. Extract
 the archive and run `bin/griffo` inside it. The public build needs glibc 2.35
 or newer and GTK 4.14 or newer to run.
