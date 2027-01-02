@@ -4,7 +4,11 @@ use windows::{
     Win32::{
         Foundation::{E_FAIL, RPC_E_CHANGED_MODE},
         Graphics::{
-            Direct2D::{ID2D1Bitmap, ID2D1RenderTarget},
+            Direct2D::{
+                Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT},
+                D2D1_BITMAP_PROPERTIES, ID2D1Bitmap, ID2D1RenderTarget,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Imaging::*,
         },
         System::Com::{
@@ -137,6 +141,25 @@ fn decode(device: &ID2D1RenderTarget, data: &[u8], width: u32, height: u32) -> R
             0.0,
             WICBitmapPaletteTypeCustom,
         )?;
-        device.CreateBitmapFromWicBitmap(&convert, None)
+        convert.GetSize(&mut w, &mut h)?;
+        let stride = 4 * w;
+        let mut pixels = vec![0; (stride * h) as usize];
+        convert.CopyPixels(std::ptr::null(), stride, &mut pixels)?;
+        device.CreateBitmap(
+            D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
+            Some(pixels.as_ptr().cast()),
+            stride,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            },
+        )
     }
 }
