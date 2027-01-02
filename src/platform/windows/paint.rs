@@ -2138,6 +2138,74 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
+    #[test]
+    #[ignore = "requires a Windows desktop slot and synthetic Paper reference files"]
+    fn windows_captures_code_and_math_paper_states() {
+        use super::super::State;
+        use std::path::PathBuf;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let directory = PathBuf::from(std::env::var_os("GRIFFO_BOOK_FIXTURES").unwrap());
+        let grid = Grid {
+            width: 1000,
+            height: 912,
+            dpi: 96,
+        };
+        let canvas = Canvas::new(grid);
+        let state = RefCell::new(State::new().unwrap());
+        {
+            let mut state = state.borrow_mut();
+            state.reduce_motion = true;
+            state.contrast = None;
+        }
+        let hwnd = test_window(&state);
+        let capture = |name: &str| {
+            for theme in [Theme::Light, Theme::Dark] {
+                let mut state = state.borrow_mut();
+                state.theme = theme;
+                state.paint(hwnd, grid, false);
+                state.print(canvas.dc, grid, false).unwrap();
+                let pixels = canvas.pixels((grid.width * grid.height) as usize);
+                let background = pixels[(grid.width * 899 + 990) as usize] & 0xFF_FFFF;
+                assert_eq!(
+                    background,
+                    if theme == Theme::Light {
+                        0xFF_FFFF
+                    } else {
+                        0x1A_1A1A
+                    }
+                );
+                assert!(
+                    pixels[(grid.width * 38) as usize..]
+                        .iter()
+                        .any(|&candidate| candidate & 0xFF_FFFF != background)
+                );
+                std::fs::write(
+                    directory.join(format!("paper-{name}-{theme:?}.bmp")),
+                    path_bmp(pixels, grid),
+                )
+                .unwrap();
+            }
+        };
+        state
+            .borrow_mut()
+            .load(hwnd, directory.join("paper-lexer.rs"));
+        wait_for_reader(&state, hwnd);
+        capture("code");
+        state.borrow_mut().toggle_sidebar(hwnd);
+        capture("code-names");
+        for (file, name) in [
+            ("paper-heat.md", "math"),
+            ("paper-complex.md", "math-complex"),
+            ("paper-fallback.md", "math-fallback"),
+        ] {
+            state.borrow_mut().load(hwnd, directory.join(file));
+            wait_for_reader(&state, hwnd);
+            capture(name);
+        }
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
     fn large_word_file(path: &std::path::Path, damaged: bool) -> Vec<String> {
         use std::io::Write;
 
