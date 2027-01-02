@@ -121,7 +121,7 @@ pub(super) unsafe fn shift(shell: *mut gtk::GtkWindow, by: i32) {
 struct Size {
     before: (c_int, c_int),
     wanted: (c_int, c_int),
-    fitted: (c_int, c_int),
+    fitted: Option<(c_int, c_int)>,
     frames: u32,
 }
 
@@ -131,10 +131,8 @@ unsafe fn size(window: *mut gtk::GtkWindow) -> (c_int, c_int) {
     size
 }
 
-fn fit(wanted: (i32, i32), area: Option<gdk::GdkRectangle>) -> (i32, i32) {
-    area.map_or(wanted, |area| {
-        (wanted.0.min(area.width), wanted.1.min(area.height))
-    })
+fn fit(wanted: (i32, i32), area: gdk::GdkRectangle) -> (i32, i32) {
+    (wanted.0.min(area.width), wanted.1.min(area.height))
 }
 
 /// The X server's answer to an earlier size replaces one asked for in the meantime, so a
@@ -145,8 +143,9 @@ pub(super) unsafe fn resize(window: *mut gtk::GtkWindow, wanted: (i32, i32)) {
     }
     unsafe {
         let before = size(window);
-        let fitted = fit(wanted, workarea(window));
-        gtk::gtk_window_set_default_size(window, fitted.0, fitted.1);
+        let fitted = workarea(window).map(|area| fit(wanted, area));
+        let (width, height) = fitted.unwrap_or(wanted);
+        gtk::gtk_window_set_default_size(window, width, height);
         gtk::gtk_widget_add_tick_callback(
             window.cast(),
             Some(check_size),
@@ -171,16 +170,16 @@ unsafe extern "C" fn check_size(
         let window = window.cast::<gtk::GtkWindow>();
         let ask = &mut *data.cast::<Size>();
         let now = size(window);
-        let fitted = fit(ask.wanted, workarea(window));
-        if fitted != ask.fitted && (now == ask.fitted || now == fitted) {
-            ask.fitted = fitted;
+        if ask.fitted.is_none()
+            && let Some(area) = workarea(window)
+        {
+            ask.fitted = Some(fit(ask.wanted, area));
+        }
+        let fitted = ask.fitted.unwrap_or(ask.wanted);
+        if now == fitted || now == ask.wanted {
             if now != fitted {
                 gtk::gtk_window_set_default_size(window, fitted.0, fitted.1);
-                ask.frames -= 1;
-                return i32::from(ask.frames > 0);
             }
-        }
-        if now == ask.fitted || now == ask.wanted {
             ask.frames -= 1;
             return i32::from(ask.frames > 0);
         }
@@ -203,9 +202,8 @@ mod tests {
             width,
             height,
         };
-        assert_eq!(fit((680, 926), Some(area(1440, 876))), (680, 876));
-        assert_eq!(fit((760, 926), Some(area(700, 876))), (700, 876));
-        assert_eq!(fit((760, 926), Some(area(1920, 1176))), (760, 926));
-        assert_eq!(fit((760, 926), None), (760, 926));
+        assert_eq!(fit((680, 926), area(1440, 876)), (680, 876));
+        assert_eq!(fit((760, 926), area(700, 876)), (700, 876));
+        assert_eq!(fit((760, 926), area(1920, 1176)), (760, 926));
     }
 }
