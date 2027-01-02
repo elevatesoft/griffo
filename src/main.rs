@@ -9,7 +9,7 @@ mod find;
 mod fonts;
 mod math;
 mod outline;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod platform;
 mod reader;
 #[cfg(target_os = "macos")]
@@ -25,7 +25,12 @@ fn main() {
     platform::windows::run();
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    platform::linux::run()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn main() {
-    eprintln!("Griffo requires macOS or Windows.");
+    eprintln!("Griffo requires macOS, Windows or Linux.");
 }
