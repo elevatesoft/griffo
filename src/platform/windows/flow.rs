@@ -1,4 +1,4 @@
-use std::{borrow::Cow, ops::Range};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 use windows::{
     Win32::Graphics::DirectWrite::*,
@@ -7,18 +7,27 @@ use windows::{
 
 use crate::document::{
     OutlineEntry,
-    flow::{Alignment, Block, FlowDoc, Inline, RunStyle, TAB, Token},
+    flow::{Alignment, Block, FlowDoc, Inline, Link, Picture, RunStyle, TAB, Token},
 };
 
 use super::text_hit;
 
 mod math;
+mod table;
 pub(super) use math::Formula;
+pub(super) use table::Frame;
 
 const DIP_PER_POINT: f32 = 4.0 / 3.0;
 const CODE_ADVANCE: f32 = 7.8;
 const CODE_LINE: f32 = 21.0;
 pub(super) const CODE_MARGIN: f32 = 44.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Text,
+    Markdown,
+    Book,
+}
 
 pub(super) struct CodeFont {
     collection: IDWriteFontCollection,
@@ -76,11 +85,14 @@ pub(super) struct Paragraph {
     pub tokens: Vec<(DWRITE_TEXT_RANGE, Token)>,
     pub muted: Vec<DWRITE_TEXT_RANGE>,
     pub formulas: Vec<Formula>,
+    pub pictures: Vec<Illustration>,
+    links: Vec<(Range<usize>, Arc<str>)>,
     pub code: bool,
     wraps: Wraps,
     pub x: f32,
     pub y: f32,
     pub height: f32,
+    pub width: f32,
 }
 
 impl Paragraph {
@@ -96,10 +108,15 @@ impl Paragraph {
         if source.is_empty() {
             return Vec::new();
         }
-        for formula in &self.formulas {
-            if source.start < formula.source.end && formula.source.start < source.end {
-                source.start = source.start.min(formula.source.start);
-                source.end = source.end.max(formula.source.end);
+        for attachment in self
+            .formulas
+            .iter()
+            .map(|f| &f.source)
+            .chain(self.pictures.iter().map(|p| &p.source))
+        {
+            if source.start < attachment.end && attachment.start < source.end {
+                source.start = source.start.min(attachment.start);
+                source.end = source.end.max(attachment.end);
             }
         }
         text_hit::rects(&self.layout, self.wraps.display(source), x, y)
@@ -107,6 +124,18 @@ impl Paragraph {
 
     pub fn display_length(&self) -> u32 {
         self.wraps.start(self.text.len()).max(1) as u32
+    }
+
+    pub fn link(&self, x: f32, y: f32) -> Option<&str> {
+        self.links.iter().find_map(|(range, target)| {
+            self.rects(range.clone(), self.x, self.y)
+                .iter()
+                .any(|r| {
+                    (r.left..r.left + r.width).contains(&x)
+                        && (r.top..r.top + r.height).contains(&y)
+                })
+                .then_some(target.as_ref())
+        })
     }
 
     fn offset_y(&self, offset: usize) -> Result<f32> {
@@ -127,9 +156,13 @@ impl Paragraph {
 
 pub(super) struct FlowLayout {
     pub code: bool,
-    pub markdown: bool,
+    pub kind: Kind,
     pub names: Vec<(OutlineEntry, f32)>,
+    entries: Vec<(usize, OutlineEntry)>,
+    anchors: Vec<(String, usize)>,
     pub paragraphs: Vec<Paragraph>,
+    pub cells: Vec<Frame>,
+    vertical: Vec<(usize, f32)>,
     pub height: f32,
 }
 
@@ -145,6 +178,118 @@ impl FlowLayout {
             super::paint::flow_margin(grid)
         }
     }
+
+    pub fn book_contents(&self) -> impl Iterator<Item = &OutlineEntry> {
+        self.entries.iter().map(|(_, entry)| entry)
+    }
+
+    pub fn destination(&self, name: &str) -> Option<usize> {
+        self.anchors
+            .iter()
+            .find_map(|(anchor, index)| (anchor == name).then_some(*index))
+    }
+
+    pub fn book_position(&self, scroll: f32) -> usize {
+        self.book_contents()
+            .filter_map(|entry| entry.page)
+            .filter(|&page| self.paragraphs[page].y <= scroll + 0.01)
+            .max_by(|&a, &b| self.paragraphs[a].y.total_cmp(&self.paragraphs[b].y))
+            .or_else(|| self.book_contents().next()?.page)
+            .unwrap_or_default()
+    }
+
+    pub fn last_destination(&self) -> f32 {
+        if self.code {
+            self.names.last().map_or(0.0, |(_, y)| *y)
+        } else {
+            self.anchors
+                .iter()
+                .filter_map(|(_, index)| self.paragraphs.get(*index))
+                .map(|paragraph| paragraph.y)
+                .fold(0.0, f32::max)
+        }
+    }
+
+    pub fn visible(&self, top: f32, bottom: f32) -> impl Iterator<Item = usize> + '_ {
+        let (start, end) = if self.vertical.is_empty() {
+            (
+                self.paragraphs.partition_point(|p| p.y + p.height < top),
+                self.paragraphs.partition_point(|p| p.y < bottom),
+            )
+        } else {
+            (
+                self.vertical.partition_point(|(_, end)| *end < top),
+                self.vertical
+                    .partition_point(|(i, _)| self.paragraphs[*i].y < bottom),
+            )
+        };
+        (start..end).map(|i| self.vertical.get(i).map_or(i, |&(index, _)| index))
+    }
+
+    pub fn paragraph_at(&self, x: f32, y: f32) -> Option<usize> {
+        let last = self.paragraphs.len().checked_sub(1)?;
+        if self.vertical.is_empty() {
+            return Some(
+                self.paragraphs
+                    .partition_point(|p| p.y + p.height <= y)
+                    .min(last),
+            );
+        }
+        let distance = |i: usize| {
+            let p = &self.paragraphs[i];
+            (p.x - x).max(0.0)
+                + (x - p.x - p.width).max(0.0)
+                + (p.y - y).max(0.0)
+                + (y - p.y - p.height).max(0.0)
+        };
+        self.visible(y - 0.01, y + 0.01)
+            .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+            .or_else(|| {
+                let at = self
+                    .vertical
+                    .partition_point(|(i, _)| self.paragraphs[*i].y < y);
+                self.vertical.get(at.min(last)).map(|&(i, _)| i)
+            })
+    }
+
+    fn order_by_height(&mut self) {
+        if !self.cells.is_empty() {
+            self.vertical = (0..self.paragraphs.len()).map(|i| (i, 0.0)).collect();
+            self.vertical.sort_unstable_by(|&(a, _), &(b, _)| {
+                self.paragraphs[a]
+                    .y
+                    .total_cmp(&self.paragraphs[b].y)
+                    .then(a.cmp(&b))
+            });
+            let mut end = 0.0_f32;
+            for (index, bottom) in &mut self.vertical {
+                let p = &self.paragraphs[*index];
+                end = end.max(p.y + p.height);
+                *bottom = end;
+            }
+        }
+    }
+}
+
+pub(super) struct Illustration {
+    pub source: Range<usize>,
+    pub picture: Picture,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub(super) fn has_outline(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::Paragraph(p) => {
+            !p.names.is_empty()
+                || p.contents
+                    .as_ref()
+                    .map_or(p.heading.is_some(), |entries| !entries.is_empty())
+        }
+        Block::Table(table) => table.cells.iter().any(|cell| has_outline(&cell.blocks)),
+    })
 }
 
 pub(super) fn layout(
@@ -152,7 +297,7 @@ pub(super) fn layout(
     doc: &FlowDoc,
     width: f32,
     code_font: Option<&CodeFont>,
-    markdown: bool,
+    kind: Kind,
 ) -> Result<FlowLayout> {
     let collection = if doc.code {
         code_font.map(|font| &font.collection)
@@ -165,7 +310,7 @@ pub(super) fn layout(
                 w!("JetBrains Mono")
             } else if doc.code {
                 w!("Consolas")
-            } else if markdown {
+            } else if kind != Kind::Text {
                 w!("Segoe UI")
             } else {
                 w!("Times New Roman")
@@ -186,12 +331,20 @@ pub(super) fn layout(
     };
     let mut output = FlowLayout {
         code: doc.code,
-        markdown,
+        kind,
         names: Vec::new(),
+        entries: Vec::new(),
+        anchors: Vec::new(),
         paragraphs: Vec::new(),
+        cells: Vec::new(),
+        vertical: Vec::new(),
         height: 0.0,
     };
     append(factory, &format, code_font, &doc.blocks, width, &mut output)?;
+    output.order_by_height();
+    output
+        .entries
+        .sort_unstable_by_key(|(order, entry)| (*order, entry.page));
     Ok(output)
 }
 
@@ -208,15 +361,19 @@ fn append(
         let paragraph = match block {
             Block::Paragraph(paragraph) => paragraph,
             Block::Table(table) => {
-                for cell in &table.cells {
-                    append(factory, format, code_font, &cell.blocks, width, output)?;
+                if output.kind == Kind::Book {
+                    table::append(factory, format, code_font, table, width, output)?;
+                } else {
+                    for cell in &table.cells {
+                        append(factory, format, code_font, &cell.blocks, width, output)?;
+                    }
                 }
                 continue;
             }
         };
         let style = &paragraph.style;
         let code = output.code
-            || output.markdown
+            || output.kind == Kind::Markdown
                 && style.exact_line_height
                 && paragraph
                     .runs
@@ -230,6 +387,8 @@ fn append(
         let mut tokens = Vec::new();
         let mut muted = Vec::new();
         let mut formulas = Vec::new();
+        let mut pictures = Vec::new();
+        let mut links = Vec::new();
         if let Some(marker) = &paragraph.marker {
             text.extend(marker.encode_utf16());
             text.push(u16::from(b' '));
@@ -258,10 +417,35 @@ fn append(
                     }
                 }
                 Inline::Image(image) => {
-                    text.extend(image.alt.as_deref().unwrap_or("[Image]").encode_utf16());
+                    text.extend(
+                        image
+                            .alt
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("[Image]")
+                            .encode_utf16(),
+                    );
+                    if output.kind == Kind::Book && image.width > 0.0 && image.height > 0.0 {
+                        let width = image.width as f32 * DIP_PER_POINT;
+                        let height = image.height as f32 * DIP_PER_POINT;
+                        let scale = 1.0f32.min(available / width).min(1024.0 / height);
+                        pictures.push(Illustration {
+                            source: start..text.len(),
+                            picture: image.data.clone(),
+                            x: 0.0,
+                            y: 0.0,
+                            width: width * scale,
+                            height: height * scale,
+                        });
+                    }
                 }
             }
             if text.len() != start {
+                if output.kind == Kind::Book
+                    && let Some(Link::Anchor(target)) = &run.link
+                {
+                    links.push((start..text.len(), target.clone()));
+                }
                 runs.push((
                     DWRITE_TEXT_RANGE {
                         startPosition: start as u32,
@@ -280,10 +464,13 @@ fn append(
         let (display, wraps) = if code {
             let (display, wraps) = Wraps::code(&text, available);
             (Cow::Owned(display), wraps)
-        } else if !formulas.is_empty() {
+        } else if !formulas.is_empty() || !pictures.is_empty() {
             let mut display = text.clone();
             for formula in &formulas {
                 display[formula.source.clone()].fill(0xfffc);
+            }
+            for picture in &pictures {
+                display[picture.source.clone()].fill(0xfffc);
             }
             (Cow::Owned(display), Wraps::default())
         } else {
@@ -313,7 +500,7 @@ fn append(
                     },
                     code_font,
                 )?;
-            } else if output.markdown
+            } else if output.kind == Kind::Markdown
                 && formulas.is_empty()
                 && style.centered_lines
                 && let Some(height) = style.line_height
@@ -344,7 +531,11 @@ fn append(
                         &layout,
                         &style,
                         range,
-                        if output.markdown { code_font } else { None },
+                        if output.kind == Kind::Markdown {
+                            code_font
+                        } else {
+                            None
+                        },
                     )?;
                 }
                 if let Some(token) = style.token {
@@ -354,7 +545,37 @@ fn append(
                     muted.push(range);
                 }
             }
+            for (range, _) in &links {
+                layout.SetUnderline(
+                    true,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: range.start as u32,
+                        length: range.len() as u32,
+                    },
+                )?;
+            }
+            for picture in &pictures {
+                math::attach(
+                    &layout,
+                    &picture.source,
+                    picture.width,
+                    picture.height,
+                    picture.height,
+                )?;
+            }
             math::place(&layout, &mut formulas)?;
+            for picture in &mut pictures {
+                let mut bounds = DWRITE_HIT_TEST_METRICS::default();
+                layout.HitTestTextPosition(
+                    picture.source.start as u32,
+                    false,
+                    &mut 0.0,
+                    &mut 0.0,
+                    &mut bounds,
+                )?;
+                picture.x = bounds.left;
+                picture.y = bounds.top;
+            }
             layout
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -370,12 +591,43 @@ fn append(
             tokens,
             muted,
             formulas,
+            pictures,
+            links,
             code,
             wraps,
             x,
             y: output.height,
             height: metrics.height,
+            width: available,
         };
+        if output.kind == Kind::Book {
+            let index = output.paragraphs.len();
+            let page = Some(index);
+            output
+                .anchors
+                .extend(paragraph.anchors.iter().cloned().map(|id| (id, index)));
+            if let Some(contents) = &paragraph.contents {
+                output.entries.extend(contents.iter().map(|entry| {
+                    (
+                        entry.order,
+                        OutlineEntry {
+                            title: entry.title.clone(),
+                            depth: usize::from(entry.level.saturating_sub(1)),
+                            page,
+                        },
+                    )
+                }));
+            } else if let Some(level) = paragraph.heading {
+                output.entries.push((
+                    usize::MAX,
+                    OutlineEntry {
+                        title: String::from_utf16_lossy(&rendered.text),
+                        depth: usize::from(level.saturating_sub(1)),
+                        page,
+                    },
+                ));
+            }
+        }
         if output.code && !paragraph.names.is_empty() {
             let mut runs = paragraph.runs.iter().filter_map(|run| match &run.content {
                 Inline::Text(text) => Some(text.as_str()),
@@ -594,7 +846,7 @@ mod tests {
             None,
         );
         std::fs::remove_file(file).unwrap();
-        let rendered = layout(&factory, &doc.unwrap(), 200.0, Some(&font), false).unwrap();
+        let rendered = layout(&factory, &doc.unwrap(), 200.0, Some(&font), Kind::Text).unwrap();
         assert_eq!(rendered.paragraphs[0].offset_y(0).unwrap(), 0.0);
         assert_eq!(rendered.names.len(), 4);
         assert_eq!(rendered.names[2].0.title, "nested");
@@ -620,8 +872,8 @@ mod tests {
         let doc = FlowDoc::open(&file, Format::Markdown, None);
         std::fs::remove_file(file).unwrap();
         let doc = doc.unwrap();
-        let wide = layout(&factory, &doc, 576.0, Some(&font), true).unwrap();
-        let narrow = layout(&factory, &doc, 110.0, Some(&font), true).unwrap();
+        let wide = layout(&factory, &doc, 576.0, Some(&font), Kind::Markdown).unwrap();
+        let narrow = layout(&factory, &doc, 110.0, Some(&font), Kind::Markdown).unwrap();
         assert_eq!(wide.paragraphs[0].height, 38.0);
         let p = &wide.paragraphs[1];
         let inline = &p.formulas[0];
@@ -635,5 +887,136 @@ mod tests {
         assert!(wide.paragraphs[2].formulas[0].x > 0.0);
         assert!(narrow.paragraphs[2].formulas[0].drawing.width <= 110.1);
         assert!(wide.paragraphs[3].formulas.is_empty() && !wide.paragraphs[3].muted.is_empty());
+    }
+
+    #[test]
+    fn book_contents_order_is_independent_of_link_destinations() {
+        use crate::document::flow::{Contents, Paragraph, Run};
+
+        let factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        let entry = |title: &str, level, order| Contents {
+            title: title.into(),
+            level,
+            order,
+        };
+        let blocks = vec![
+            Block::Paragraph(Paragraph {
+                heading: Some(1),
+                contents: Some(vec![]),
+                runs: vec![Run {
+                    content: Inline::Text("Read the last section".into()),
+                    style: RunStyle::default(),
+                    link: Some(Link::Anchor("last".into())),
+                }],
+                ..Paragraph::default()
+            }),
+            Block::Paragraph(Paragraph {
+                heading: Some(1),
+                contents: Some(vec![entry("First in the text", 2, 1)]),
+                anchors: vec!["first".into()],
+                ..Paragraph::default()
+            }),
+            Block::Paragraph(Paragraph {
+                heading: Some(1),
+                contents: Some(vec![entry("First in Contents", 1, 0)]),
+                anchors: vec!["last".into()],
+                ..Paragraph::default()
+            }),
+        ];
+        let doc = FlowDoc {
+            blocks,
+            ..FlowDoc::default()
+        };
+        let book = layout(&factory, &doc, 400.0, None, Kind::Book).unwrap();
+        let entries: Vec<_> = book
+            .book_contents()
+            .map(|entry| (entry.title.as_str(), entry.page, entry.depth))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("First in Contents", Some(2), 0),
+                ("First in the text", Some(1), 1)
+            ]
+        );
+        assert_eq!(book.paragraphs[0].link(3.0, 6.0), Some("last"));
+        assert_eq!(book.destination("last"), Some(2));
+        assert_eq!(book.destination("first"), Some(1));
+    }
+
+    #[test]
+    fn book_table_keeps_merged_geometry_and_text_order_at_both_widths() {
+        let factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        let file =
+            std::env::temp_dir().join(format!("griffo-book-table-{}.html", std::process::id()));
+        std::fs::write(
+            &file,
+            "<table><tr><td rowspan=2>Alpha<td colspan=2>Beta</tr>\
+             <tr><td>Gamma<td>Delta</tr></table><p>Omega</p>",
+        )
+        .unwrap();
+        let doc = FlowDoc::open(&file, Format::Html, None);
+        std::fs::remove_file(file).unwrap();
+        let doc = doc.unwrap();
+        for width in [210.0, 540.0] {
+            let book = layout(&factory, &doc, width, None, Kind::Book).unwrap();
+            let [a, b, c, d] = &book.cells[..] else {
+                panic!("expected four cell frames");
+            };
+            assert_eq!((a.x, a.y, b.y, c.y), (0.0, 0.0, 0.0, d.y));
+            assert!(a.height > b.height && c.y > b.y);
+            assert!((a.width + b.width - width).abs() < 0.01);
+            assert!((c.width + d.width - b.width).abs() < 0.01);
+            let text: Vec<_> = book
+                .paragraphs
+                .iter()
+                .map(|p| String::from_utf16(&p.text).unwrap())
+                .collect();
+            assert_eq!(text, ["Alpha", "Beta", "Gamma", "Delta", "Omega"]);
+            for index in 0..4 {
+                let paragraph = &book.paragraphs[index];
+                assert_eq!(
+                    book.paragraph_at(paragraph.x + 2.0, paragraph.y + 2.0),
+                    Some(index)
+                );
+            }
+            assert!(book.paragraphs[4].y > a.y + a.height);
+        }
+    }
+
+    #[test]
+    fn picture_layout_reserves_the_inline_box_without_reading_image_data() {
+        use crate::document::flow::{Image, Paragraph, Run};
+
+        let factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+        let doc = FlowDoc {
+            blocks: vec![Block::Paragraph(Paragraph {
+                runs: vec![Run {
+                    content: Inline::Image(Image {
+                        data: Picture::Memory(Arc::from(&[][..])),
+                        width: 300.0,
+                        height: 150.0,
+                        alt: Some("Illustration".into()),
+                    }),
+                    style: RunStyle::default(),
+                    link: None,
+                }],
+                ..Paragraph::default()
+            })],
+            ..FlowDoc::default()
+        };
+        let book = layout(&factory, &doc, 180.0, None, Kind::Book).unwrap();
+        let p = &book.paragraphs[0];
+        let image = &p.pictures[0];
+        assert_eq!(String::from_utf16(&p.text).unwrap(), "Illustration");
+        assert!((image.width - 180.0).abs() < 0.1);
+        assert!((image.height - 90.0).abs() < 0.1);
+        let rect = p.rects(1..2, 0.0, 0.0)[0];
+        assert!((rect.width - image.width).abs() < 0.1);
+        assert!((rect.height - image.height).abs() < 0.1);
+        assert!(p.height >= image.y + image.height - 0.1);
     }
 }

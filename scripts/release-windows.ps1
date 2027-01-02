@@ -20,6 +20,7 @@ try {
     $null = New-Item -ItemType Directory -Path $stage
     Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'Griffo.exe')
     Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $stage 'LICENSE.txt')
+    Copy-Item -LiteralPath 'windows/Register-OpenWith.ps1' -Destination $stage
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive
     Remove-Item -LiteralPath $stage -Recurse -Force
 

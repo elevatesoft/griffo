@@ -8,7 +8,7 @@ Push-Location $root
 try {
     $buildRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
     if (-not [IO.Path]::IsPathRooted($buildRoot)) { $buildRoot = Join-Path $root $buildRoot }
-    $archive = Join-Path $buildRoot 'windows-notices.zip'
+    $archive = Join-Path $buildRoot 'windows-notices.z'
     & py.exe -3 scripts/prepare-windows-notices.py $target $archive
     if ($LASTEXITCODE -ne 0) { throw 'Windows license generation failed' }
     $env:GRIFFO_WINDOWS_NOTICES = $archive
