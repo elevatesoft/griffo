@@ -121,7 +121,7 @@ impl Paragraph {
                 &mut DWRITE_HIT_TEST_METRICS::default(),
             )?;
         }
-        Ok(self.y + y)
+        Ok(self.y + (y / CODE_LINE).floor() * CODE_LINE)
     }
 }
 
