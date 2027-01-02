@@ -92,6 +92,9 @@ pub(super) unsafe fn shift_left(shell: *mut gtk::GtkWindow, want: i32) -> i32 {
 
 unsafe fn workarea(window: *mut gtk::GtkWindow) -> Option<gdk::GdkRectangle> {
     unsafe {
+        if !is_x11(window.cast()) {
+            return None;
+        }
         let surface = gtk::gtk_native_get_surface(window.cast());
         if surface.is_null() {
             return None;
@@ -136,7 +139,8 @@ fn fit(wanted: (i32, i32), area: gdk::GdkRectangle) -> (i32, i32) {
 }
 
 /// The X server's answer to an earlier size replaces one asked for in the meantime, so a
-/// document opened as the window appears asks again.
+/// document opened as the window appears asks again. Wayland does the same when the window
+/// gets the focus back, as after the Open dialog.
 pub(super) unsafe fn resize(window: *mut gtk::GtkWindow, wanted: (i32, i32)) {
     unsafe extern "C" fn drop_size(data: *mut c_void) {
         unsafe { drop(Box::from_raw(data.cast::<Size>())) }
@@ -170,6 +174,14 @@ unsafe extern "C" fn check_size(
         let window = window.cast::<gtk::GtkWindow>();
         let ask = &mut *data.cast::<Size>();
         let now = size(window);
+        if !is_x11(window.cast()) {
+            // GTK fits the size to the screen itself here, so only the old one is wrong.
+            if now == ask.before {
+                gtk::gtk_window_set_default_size(window, ask.wanted.0, ask.wanted.1);
+            }
+            ask.frames -= 1;
+            return i32::from(ask.frames > 0);
+        }
         if ask.fitted.is_none()
             && let Some(area) = workarea(window)
         {

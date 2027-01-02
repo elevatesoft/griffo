@@ -765,11 +765,7 @@ impl Shell {
     unsafe fn resize(&self, width: i32, height: i32) {
         unsafe {
             let height = height + self.desktop.strip();
-            if x11::is_x11(self.window.cast()) {
-                x11::resize(self.window, (width, height));
-            } else {
-                gtk::gtk_window_set_default_size(self.window, width, height);
-            }
+            x11::resize(self.window, (width, height));
         }
     }
 
