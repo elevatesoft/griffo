@@ -2146,12 +2146,6 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
         let directory = PathBuf::from(std::env::var_os("GRIFFO_BOOK_FIXTURES").unwrap());
-        let grid = Grid {
-            width: 1000,
-            height: 912,
-            dpi: 96,
-        };
-        let canvas = Canvas::new(grid);
         let state = RefCell::new(State::new().unwrap());
         {
             let mut state = state.borrow_mut();
@@ -2159,14 +2153,20 @@ mod tests {
             state.contrast = None;
         }
         let hwnd = test_window(&state);
-        let capture = |name: &str| {
+        let capture = |name: &str, width| {
+            let grid = Grid {
+                width,
+                height: 912,
+                dpi: 96,
+            };
+            let canvas = Canvas::new(grid);
             for theme in [Theme::Light, Theme::Dark] {
                 let mut state = state.borrow_mut();
                 state.theme = theme;
                 state.paint(hwnd, grid, false);
                 state.print(canvas.dc, grid, false).unwrap();
                 let pixels = canvas.pixels((grid.width * grid.height) as usize);
-                let background = pixels[(grid.width * 899 + 990) as usize] & 0xFF_FFFF;
+                let background = pixels[(grid.width * 899 + grid.width - 10) as usize] & 0xFF_FFFF;
                 assert_eq!(
                     background,
                     if theme == Theme::Light {
@@ -2191,9 +2191,21 @@ mod tests {
             .borrow_mut()
             .load(hwnd, directory.join("paper-lexer.rs"));
         wait_for_reader(&state, hwnd);
-        capture("code");
+        capture("code", 760);
         state.borrow_mut().toggle_sidebar(hwnd);
-        capture("code-names");
+        capture("code-names", 1000);
+        {
+            let mut state = state.borrow_mut();
+            state.toggle_sidebar(hwnd);
+            state.open_find(hwnd);
+            state
+                .find
+                .as_mut()
+                .unwrap()
+                .replace("Iterator".encode_utf16());
+            state.search(hwnd);
+        }
+        capture("code-find", 760);
         for (file, name) in [
             ("paper-heat.md", "math"),
             ("paper-complex.md", "math-complex"),
@@ -2201,7 +2213,7 @@ mod tests {
         ] {
             state.borrow_mut().load(hwnd, directory.join(file));
             wait_for_reader(&state, hwnd);
-            capture(name);
+            capture(name, 760);
         }
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
