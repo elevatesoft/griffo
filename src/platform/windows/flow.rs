@@ -292,6 +292,16 @@ pub(super) fn has_outline(blocks: &[Block]) -> bool {
     })
 }
 
+pub(super) fn nest_outline(entries: &mut [OutlineEntry]) {
+    let mut levels = Vec::new();
+    for entry in entries {
+        while levels.last().is_some_and(|&level| level >= entry.depth) {
+            levels.pop();
+        }
+        levels.push(std::mem::replace(&mut entry.depth, levels.len()));
+    }
+}
+
 pub(super) fn layout(
     factory: &IDWriteFactory,
     doc: &FlowDoc,
@@ -811,6 +821,44 @@ mod tests {
         super::selection::{Point, Selection},
         *,
     };
+
+    #[test]
+    fn contents_handles_documents_without_level_one_and_skipped_levels() {
+        let mut entries: Vec<_> = [
+            ("First chapter", 1),
+            ("Early details", 3),
+            ("Later details", 2),
+            ("More details", 4),
+            ("Second chapter", 1),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (title, depth))| OutlineEntry {
+            title: title.into(),
+            depth,
+            page: Some(index),
+        })
+        .collect();
+        nest_outline(&mut entries);
+        assert_eq!(
+            entries.iter().map(|entry| entry.depth).collect::<Vec<_>>(),
+            [0, 1, 1, 2, 0]
+        );
+        let tree = crate::outline::Outline::new(entries);
+        let roots = tree.rows(None, Some);
+        assert_eq!(
+            roots
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["First chapter", "Second chapter"]
+        );
+        assert!(
+            tree.rows(Some(3), Some)
+                .iter()
+                .any(|row| row.title == "More details")
+        );
+    }
 
     #[test]
     fn a_code_wrap_keeps_original_utf16_offsets() {

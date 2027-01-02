@@ -1016,7 +1016,7 @@ impl State {
                     return;
                 };
                 if !self.sidebar.outline_known() {
-                    let entries = if flow.code {
+                    let mut entries: Vec<_> = if flow.code {
                         flow.names.iter().map(|(entry, _)| entry.clone()).collect()
                     } else if flow.kind == flow::Kind::Book {
                         flow.book_contents().cloned().collect()
@@ -1033,6 +1033,9 @@ impl State {
                             })
                             .collect()
                     };
+                    if !flow.code {
+                        flow::nest_outline(&mut entries);
+                    }
                     self.sidebar.set_outline(entries);
                 }
                 let slot = if flow.code {
