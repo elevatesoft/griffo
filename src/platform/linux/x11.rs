@@ -81,21 +81,29 @@ pub(super) unsafe fn shift_left(shell: *mut gtk::GtkWindow, want: i32) -> i32 {
     unsafe {
         let room = || {
             let at = window(shell)?;
-            let surface = gtk::gtk_native_get_surface(shell.cast());
-            let monitor = gdk::gdk_display_get_monitor_at_surface(
-                gdk::gdk_surface_get_display(surface),
-                surface,
-            );
-            if monitor.is_null() {
-                return None;
-            }
-            let mut area = std::mem::zeroed();
-            find!(c"gdk_x11_monitor_get_workarea", Workarea)?(monitor, &mut area);
+            let area = workarea(shell)?;
             let (mut shadow, mut top) = (0., 0.);
             gtk::gtk_native_get_surface_transform(shell.cast(), &mut shadow, &mut top);
             Some(at.x / at.scale + shadow as i32 - area.x)
         };
         room().unwrap_or(0).clamp(0, want)
+    }
+}
+
+unsafe fn workarea(window: *mut gtk::GtkWindow) -> Option<gdk::GdkRectangle> {
+    unsafe {
+        let surface = gtk::gtk_native_get_surface(window.cast());
+        if surface.is_null() {
+            return None;
+        }
+        let monitor =
+            gdk::gdk_display_get_monitor_at_surface(gdk::gdk_surface_get_display(surface), surface);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut area = std::mem::zeroed();
+        find!(c"gdk_x11_monitor_get_workarea", Workarea)?(monitor, &mut area);
+        (area.width > 0 && area.height > 0).then_some(area)
     }
 }
 
@@ -113,6 +121,7 @@ pub(super) unsafe fn shift(shell: *mut gtk::GtkWindow, by: i32) {
 struct Size {
     before: (c_int, c_int),
     wanted: (c_int, c_int),
+    fitted: Option<(c_int, c_int)>,
     frames: u32,
 }
 
@@ -120,6 +129,10 @@ unsafe fn size(window: *mut gtk::GtkWindow) -> (c_int, c_int) {
     let mut size = (0, 0);
     unsafe { gtk::gtk_window_get_default_size(window, &mut size.0, &mut size.1) }
     size
+}
+
+fn fit(wanted: (i32, i32), area: gdk::GdkRectangle) -> (i32, i32) {
+    (wanted.0.min(area.width), wanted.1.min(area.height))
 }
 
 /// The X server's answer to an earlier size replaces one asked for in the meantime, so a
@@ -130,13 +143,16 @@ pub(super) unsafe fn resize(window: *mut gtk::GtkWindow, wanted: (i32, i32)) {
     }
     unsafe {
         let before = size(window);
-        gtk::gtk_window_set_default_size(window, wanted.0, wanted.1);
+        let fitted = workarea(window).map(|area| fit(wanted, area));
+        let (width, height) = fitted.unwrap_or(wanted);
+        gtk::gtk_window_set_default_size(window, width, height);
         gtk::gtk_widget_add_tick_callback(
             window.cast(),
             Some(check_size),
             Box::into_raw(Box::new(Size {
                 before,
                 wanted,
+                fitted,
                 frames: 30,
             }))
             .cast(),
@@ -151,15 +167,43 @@ unsafe extern "C" fn check_size(
     data: *mut c_void,
 ) -> i32 {
     unsafe {
+        let window = window.cast::<gtk::GtkWindow>();
         let ask = &mut *data.cast::<Size>();
-        let now = size(window.cast());
-        if now == ask.wanted {
+        let now = size(window);
+        if ask.fitted.is_none()
+            && let Some(area) = workarea(window)
+        {
+            ask.fitted = Some(fit(ask.wanted, area));
+        }
+        let fitted = ask.fitted.unwrap_or(ask.wanted);
+        if now == fitted || now == ask.wanted {
+            if now != fitted {
+                gtk::gtk_window_set_default_size(window, fitted.0, fitted.1);
+            }
             ask.frames -= 1;
             return i32::from(ask.frames > 0);
         }
         if now == ask.before {
-            gtk::gtk_window_set_default_size(window.cast(), ask.wanted.0, ask.wanted.1);
+            gtk::gtk_window_set_default_size(window, fitted.0, fitted.1);
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_uses_the_current_monitor_workarea_not_the_start_window() {
+        let area = |width, height| gdk::GdkRectangle {
+            x: 1440,
+            y: 24,
+            width,
+            height,
+        };
+        assert_eq!(fit((680, 926), area(1440, 876)), (680, 876));
+        assert_eq!(fit((760, 926), area(700, 876)), (700, 876));
+        assert_eq!(fit((760, 926), area(1920, 1176)), (760, 926));
     }
 }

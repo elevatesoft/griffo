@@ -2,7 +2,7 @@
 
 Changes in each public release of Griffo.
 
-## [1.0.4] - 2027-01-01
+## [1.0.4] - 2027-01-02
 
 Linux only. Windows (1.0.3) and Mac (1.0.1) haven't changed.
 
