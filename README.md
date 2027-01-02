@@ -104,7 +104,11 @@ Griffo requires 64-bit Windows 11 on an Intel or AMD processor.
 
 The warning appears because Griffo isn't code-signed. Only proceed if you downloaded Griffo from the official GitHub release. You can also [build it from source](CONTRIBUTING.md#package-a-windows-build).
 
-To open a document, drag it onto the window or press <kbd>Ctrl+O</kbd>. To add Griffo to Explorer’s **Open with** list without changing the default app, run `Register-OpenWith.ps1` from the extracted folder.
+To open a document, drag it onto the window or press <kbd>Ctrl+O</kbd>. To add Griffo to Explorer’s **Open with** list without changing the default app, run this command from the extracted folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\Register-OpenWith.ps1
+```
 
 ### On Linux
 
