@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
-    ffi::{CStr, CString, OsStr, c_char, c_void},
-    os::unix::ffi::OsStrExt,
+    ffi::{CStr, CString, OsStr, OsString, c_char, c_void},
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     ptr,
 };
@@ -10,6 +10,24 @@ use gio_sys as gio;
 use gtk4_sys as gtk;
 
 use super::{Shell, active_shell, create_window, reader::editing::Leave, shell_for};
+
+/// GLib keeps "--" as one more file when a name after it starts with a dash, so those names
+/// get the "./" that makes them plain paths.
+pub(super) fn arguments(arguments: impl IntoIterator<Item = OsString>) -> Vec<CString> {
+    let mut only_files = false;
+    arguments
+        .into_iter()
+        .map(|argument| {
+            let mut bytes = argument.into_vec();
+            if !only_files {
+                only_files = bytes == b"--";
+            } else if bytes.starts_with(b"-") {
+                bytes.splice(..0, *b"./");
+            }
+            CString::new(bytes).unwrap()
+        })
+        .collect()
+}
 
 pub(super) unsafe extern "C" fn files_opened(
     app: *mut gtk::GtkApplication,
@@ -155,6 +173,24 @@ unsafe fn open_now(shell: &Shell, paths: Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_after_the_separator_are_files_even_with_a_dash() {
+        let read = |given: &[&str]| arguments(given.iter().map(OsString::from));
+        assert_eq!(
+            read(&["griffo", "-x", "a.pdf", "--", "-draft.pdf", "b.pdf", "--"]),
+            [
+                c"griffo",
+                c"-x",
+                c"a.pdf",
+                c"--",
+                c"./-draft.pdf",
+                c"b.pdf",
+                c"./--"
+            ]
+            .map(CString::from)
+        );
+    }
 
     #[test]
     fn duplicate_paths_keep_first_occurrence_and_unknown_paths() {

@@ -119,7 +119,6 @@ impl Drop for Shell {
 }
 
 pub(crate) fn run() -> ExitCode {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
     unsafe {
         let app = gtk::gtk_application_new(APP_ID.as_ptr(), gio::G_APPLICATION_HANDLES_OPEN);
         connect!(app, c"activate", activate, ptr::null_mut::<c_void>());
@@ -129,9 +128,7 @@ pub(crate) fn run() -> ExitCode {
             opening::files_opened,
             ptr::null_mut::<c_void>()
         );
-        let args: Vec<_> = std::env::args_os()
-            .map(|s| CString::new(s.as_bytes()).unwrap())
-            .collect();
+        let args = opening::arguments(std::env::args_os());
         let mut argv: Vec<_> = args
             .iter()
             .map(|s| s.as_ptr().cast_mut())
