@@ -363,6 +363,18 @@ define_class!(
             if let Some(field) = field { self.find(field.stringValue().to_string()); }
         }
 
+        #[unsafe(method(controlTextDidEndEditing:))]
+        fn find_editing_ended(&self, notification: &NSNotification) {
+            let field = notification
+                .object()
+                .and_then(|object| object.downcast::<NSTextField>().ok());
+            if field.is_some_and(|field| field.stringValue().length() == 0
+                && field.window().is_some_and(|window| window.isKeyWindow()))
+            {
+                later(self, sel!(dismissEmptyFind:), 0.0);
+            }
+        }
+
         #[unsafe(method(control:textView:doCommandBySelector:))]
         fn find_command(&self, _: &NSControl, _: &NSTextView, command: Sel) -> bool {
             if command == sel!(insertNewline:) {
@@ -372,7 +384,7 @@ define_class!(
                 self.step_find(!back);
                 true
             } else if command == sel!(cancelOperation:) {
-                self.end_find();
+                self.end_find(true);
                 true
             } else {
                 false
@@ -383,6 +395,17 @@ define_class!(
     unsafe impl NSTextFieldDelegate for Document {}
 
     impl Document {
+        #[unsafe(method(dismissEmptyFind:))]
+        fn dismiss_empty_find(&self, _: Option<&AnyObject>) {
+            let field = self.parts().strip.and_then(|strip| strip.ivars().field.borrow().clone());
+            if field.is_some_and(|field| field.currentEditor().is_none()
+                && field.stringValue().length() == 0
+                && field.window().is_some_and(|window| window.isKeyWindow()))
+            {
+                self.end_find(false);
+            }
+        }
+
         #[unsafe(method(openDocument:))]
         fn open_document(&self, _: Option<&NSObject>) {
             with_app(|app| { app.open(choose_files(app), Some(self)); });
@@ -1494,6 +1517,7 @@ impl Document {
         else {
             return;
         };
+        cancel_later(self, sel!(dismissEmptyFind:));
         let existing = strip.ivars().field.borrow().clone();
         if let Some(field) = existing {
             unsafe { field.selectText(None) };
@@ -1550,18 +1574,22 @@ impl Document {
         }
     }
 
-    fn end_find(&self) {
+    fn end_find(&self, restore_focus: bool) {
+        cancel_later(self, sel!(dismissEmptyFind:));
         let parts = self.parts();
         if let Some(strip) = parts.strip {
+            let field = strip.ivars().field.borrow().clone();
+            let Some(field) = field else { return };
+            unsafe { field.setDelegate(None) };
             strip.set_field(None);
             if let Some(flow) = parts.flow {
                 flow.start_find(None);
-                if let Some(window) = flow.text().window() {
+                if restore_focus && let Some(window) = flow.text().window() {
                     window.makeFirstResponder(Some(flow.text()));
                 }
             } else if let Some(canvas) = parts.canvas {
                 canvas.start_find(0, None);
-                if let Some(window) = canvas.window() {
+                if restore_focus && let Some(window) = canvas.window() {
                     window.makeFirstResponder(Some(&canvas));
                 }
             }
