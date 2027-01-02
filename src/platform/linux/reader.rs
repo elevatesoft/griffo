@@ -1,9 +1,14 @@
+mod code;
 pub(super) mod editing;
 mod errors;
 mod findbar;
 mod flow;
+mod formula;
+mod links;
 mod pdf;
+mod pictures;
 mod sidebar;
+mod tables;
 
 use std::{
     cell::{Cell, RefCell},
@@ -44,6 +49,9 @@ pub(super) struct Reader {
     pointer: Cell<(f64, f64)>,
     pinch: Cell<f64>,
     scroll_end: Cell<u32>,
+    close_timer: Cell<u32>,
+    close_question: Cell<*mut gtk::GtkWindow>,
+    pub(super) close_hidden: Cell<bool>,
     pending_theme: Cell<Option<Theme>>,
     state: RefCell<State>,
     pipe: RefCell<UnixStream>,
@@ -139,6 +147,9 @@ impl Reader {
                 pointer: Cell::default(),
                 pinch: Cell::new(1.),
                 scroll_end: Cell::new(0),
+                close_timer: Cell::new(0),
+                close_question: Cell::new(ptr::null_mut()),
+                close_hidden: Cell::new(false),
                 pending_theme: Cell::new(None),
                 state: RefCell::default(),
                 pipe: RefCell::new(pipe),
@@ -196,6 +207,7 @@ impl Reader {
     }
 
     pub fn disconnect(&self) {
+        unsafe { self.end_close_wait() };
         self.flow.stop();
         self.sidebar.stop();
         self.stop_monitor();
@@ -251,7 +263,7 @@ impl Reader {
         unsafe {
             self.stop_monitor();
             if !shell.picked.get().is_null() {
-                open_file(shell, shell.picked.get());
+                super::opening::open_files(shell, [shell.picked.get()]);
             }
         }
     }
@@ -434,6 +446,8 @@ impl Reader {
         unsafe {
             if gtk::gtk_widget_get_visible(self.flow.scroll) != 0 {
                 let status = self.flow.find(text, true);
+                let theme = theme(shell);
+                self.flow.attachment_colors(theme, marks(shell, theme));
                 self.findbar.status(&status);
                 return;
             }
@@ -503,10 +517,12 @@ impl Reader {
         }
     }
 
-    pub unsafe fn step_find(&self, forward: bool) {
+    pub unsafe fn step_find(&self, shell: &Shell, forward: bool) {
         unsafe {
             if gtk::gtk_widget_get_visible(self.flow.scroll) != 0 {
                 let status = self.flow.step(forward);
+                let theme = theme(shell);
+                self.flow.attachment_colors(theme, marks(shell, theme));
                 self.findbar.status(&status);
                 return;
             }
@@ -880,28 +896,6 @@ unsafe fn document_find(shell: &Shell, available: bool) {
     }
 }
 
-pub(super) unsafe fn open_file(shell: &Shell, file: *mut gio::GFile) {
-    use std::{
-        ffi::{CStr, OsStr},
-        os::unix::ffi::OsStrExt,
-    };
-    unsafe {
-        let path = gio::g_file_get_path(file);
-        if path.is_null() {
-            let alert = gtk::gtk_alert_dialog_new(c"Open a local copy of this document.".as_ptr());
-            gtk::gtk_alert_dialog_show(alert, shell.window);
-            gobject_sys::g_object_unref(alert.cast());
-            return;
-        }
-        let local = PathBuf::from(OsStr::from_bytes(CStr::from_ptr(path).to_bytes()));
-        glib_sys::g_free(path.cast());
-        let reader = &shell.reader;
-        if reader.may_leave(shell, editing::Leave::Open(local.clone())) {
-            reader.open(shell, local, None);
-        }
-    }
-}
-
 unsafe extern "C" fn files_dropped(
     _: *mut gtk::GtkDropTarget,
     value: *const gobject_sys::GValue,
@@ -918,7 +912,16 @@ unsafe extern "C" fn files_dropped(
         if first.is_null() {
             return 0;
         }
-        open_file(&*data.cast::<Shell>(), (*first).data.cast());
+        let mut next = first;
+        super::opening::open_files(
+            &*data.cast::<Shell>(),
+            std::iter::from_fn(move || {
+                let entry = next.as_ref()?;
+                next = entry.next;
+                Some(entry.data.cast())
+            }),
+        );
+        glib_sys::g_slist_free(first);
         1
     }
 }

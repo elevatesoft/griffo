@@ -53,6 +53,11 @@ def prepare(destination):
                 [source.read_text(encoding="utf-8")])
     version, texts = tools.rust_notices(RUST_OMIT)
     add("Rust standard library", version, "MIT or Apache 2.0", "rust-std.txt", texts)
+    fonts = ROOT / "assets/fonts"
+    add("JetBrains Mono", "", "SIL Open Font License 1.1", "jetbrains-mono.txt",
+        [(fonts / "JetBrainsMono-OFL.txt").read_text(encoding="utf-8")])
+    add("STIX Two Math", "", "SIL Open Font License 1.1", "stix-two-math.txt",
+        [(fonts / "STIXTwoMath-OFL.txt").read_text(encoding="utf-8")])
     entries.sort(key=lambda row: (row[0] != "Griffo", row[0].casefold(), row[1]))
     (notices / "index.tsv").write_text(
         "".join("\t".join(row) + "\n" for row in entries), encoding="utf-8"

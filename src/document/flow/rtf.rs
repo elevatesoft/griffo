@@ -406,6 +406,7 @@ pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
     Ok(FlowDoc {
         blocks: reader.blocks,
         width: reader.meta.width,
+        ..FlowDoc::default()
     })
 }
 
@@ -842,7 +843,7 @@ impl Reader {
         }
         let original_end = self.paragraph.runs.last().map(|r| match &r.content {
             Inline::Text(text) => text.len(),
-            Inline::Image(_) => 0,
+            Inline::Image(_) | Inline::Math(_) => 0,
         });
         let original_runs = self.paragraph.runs.len();
         self.walk(content, &mut child)?;
@@ -949,7 +950,7 @@ fn plain(t: &[Token<'_>], cp: i32, limit: usize) -> String {
     decode(&bytes, cp)
 }
 
-fn decode(bytes: &[u8], cp: i32) -> String {
+pub(super) fn decode(bytes: &[u8], cp: i32) -> String {
     if bytes.is_ascii() && cp != 1200 {
         return String::from_utf8_lossy(bytes).into_owned();
     }
@@ -1031,6 +1032,9 @@ fn iconv(bytes: &[u8], cp: i32) -> Option<String> {
         936 => "GBK".into(),
         949 => "CP949".into(),
         950 => "BIG5".into(),
+        20866 => "KOI8-R".into(),
+        20932 => "EUC-JP".into(),
+        28592..=28597 => format!("ISO-8859-{}", cp - 28590),
         cp if (1..=65535).contains(&cp) => format!("CP{cp}"),
         _ => return None,
     };

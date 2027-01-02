@@ -131,12 +131,15 @@ impl Selection {
                 .collect::<Vec<_>>()
         } else {
             let mut value = Vec::new();
-            for (index, paragraph) in flow?.paragraphs.iter().enumerate() {
+            let flow = flow?;
+            let mut previous = None;
+            for (index, paragraph) in flow.paragraphs.iter().enumerate() {
                 if let Some(range) = self.flow_range(index, paragraph.text.len()) {
-                    if !value.is_empty() {
+                    if !flow.code && !value.is_empty() || flow.code && previous == Some(false) {
                         value.push(u16::from(b'\n'));
                     }
                     value.extend_from_slice(&paragraph.text[range]);
+                    previous = Some(paragraph.continues);
                 }
             }
             value

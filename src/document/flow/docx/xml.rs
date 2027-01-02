@@ -16,27 +16,32 @@ struct Element<'a> {
     tag: &'a str,
     name_len: usize,
     text: &'a str,
-    end: usize,
+    end: u32,
+    span: u32,
 }
 
-pub(super) struct Xml<'a>(Vec<Element<'a>>);
+pub(in crate::document::flow) struct Xml<'a>(Vec<Element<'a>>);
 
 #[derive(Clone, Copy)]
-pub(super) struct Node<'a> {
+pub(in crate::document::flow) struct Node<'a> {
     elements: &'a [Element<'a>],
     index: usize,
 }
 
 impl<'a> Xml<'a> {
-    pub(super) fn parse(source: &'a str) -> Result<Self, OpenError> {
-        Self::read(source, false)?.ok_or(OpenError::Damaged)
+    pub(in crate::document::flow) fn parse(source: &'a str) -> Result<Self, OpenError> {
+        Self::read(source, false, false)?.ok_or(OpenError::Damaged)
+    }
+
+    pub(in crate::document::flow) fn mixed(source: &'a str) -> Result<Self, OpenError> {
+        Self::read(source, false, true)?.ok_or(OpenError::Damaged)
     }
 
     pub(super) fn prefix(source: &'a str) -> Result<Option<Self>, OpenError> {
-        Self::read(source, true)
+        Self::read(source, true, false)
     }
 
-    fn read(source: &'a str, prefix: bool) -> Result<Option<Self>, OpenError> {
+    fn read(source: &'a str, prefix: bool, mixed: bool) -> Result<Option<Self>, OpenError> {
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let mut r = Reader::from_str(source);
         let mut elements: Vec<Element<'a>> = Vec::new();
@@ -70,7 +75,8 @@ impl<'a> Xml<'a> {
                         tag,
                         name_len: e.name().as_ref().len(),
                         text: "",
-                        end: index + 1,
+                        end: (index + 1) as u32,
+                        span: (to - from - 1) as u32,
                     });
                     if !empty {
                         stack.push((index, to));
@@ -79,22 +85,23 @@ impl<'a> Xml<'a> {
                 Event::End(_) => {
                     let (index, to) = stack.pop().ok_or(OpenError::Damaged)?;
                     let end = elements.len();
-                    if index + 1 == end {
-                        let name = local(&elements[index].tag[..elements[index].name_len]);
-                        if matches!(name, "t" | "instrText" | "delText") {
-                            elements[index].text =
-                                source.get(to..from).ok_or(OpenError::Damaged)?;
-                        }
+                    let e = &mut elements[index];
+                    let name = local(&e.tag[..e.name_len]);
+                    if mixed || index + 1 == end && matches!(name, "t" | "instrText" | "delText") {
+                        e.text = source.get(to..from).ok_or(OpenError::Damaged)?;
                     }
-                    elements[index].end = end;
+                    if mixed {
+                        e.span = (r.buffer_position() as usize - (to - 1 - e.tag.len())) as u32;
+                    }
+                    e.end = end as u32;
                     if prefix
                         && from >= PREVIEW_TARGET_BYTES
                         && let [(root, _), (body, _)] = stack.as_slice()
                         && local(&elements[*root].tag[..elements[*root].name_len]) == "document"
                         && local(&elements[*body].tag[..elements[*body].name_len]) == "body"
                     {
-                        elements[*root].end = end;
-                        elements[*body].end = end;
+                        elements[*root].end = end as u32;
+                        elements[*body].end = end as u32;
                         return Ok(Some(Self(elements)));
                     }
                 }
@@ -122,7 +129,7 @@ impl<'a> Xml<'a> {
         }
     }
 
-    pub(super) fn root(&self) -> Node<'_> {
+    pub(in crate::document::flow) fn root(&self) -> Node<'_> {
         Node {
             elements: &self.0,
             index: 0,
@@ -135,12 +142,12 @@ impl<'a> Node<'a> {
         &self.elements[self.index]
     }
 
-    pub(super) fn name(self) -> &'a str {
+    pub(in crate::document::flow) fn name(self) -> &'a str {
         let e = self.element();
         local(&e.tag[..e.name_len])
     }
 
-    pub(super) fn attr(self, name: &str) -> Option<&'a str> {
+    pub(in crate::document::flow) fn attr(self, name: &str) -> Option<&'a str> {
         let e = self.element();
         Attributes::new(e.tag, e.name_len)
             .with_checks(false)
@@ -177,24 +184,45 @@ impl<'a> Node<'a> {
         unescape(text).unwrap_or(Cow::Borrowed(""))
     }
 
-    pub(super) fn children(self) -> impl Iterator<Item = Self> {
-        let end = self.element().end;
+    pub(in crate::document::flow) fn children(self) -> impl Iterator<Item = Self> {
+        let end = self.element().end as usize;
         successors(
             (self.index + 1 < end).then_some(self.index + 1),
             move |&i| {
-                let next = self.elements[i].end;
+                let next = self.elements[i].end as usize;
                 (next < end).then_some(next)
             },
         )
         .map(move |index| Self { index, ..self })
     }
 
-    pub(super) fn child(self, name: &str) -> Option<Self> {
+    pub(in crate::document::flow) fn child(self, name: &str) -> Option<Self> {
         self.children().find(|x| x.name() == name)
     }
 
-    pub(super) fn descendants(self) -> impl Iterator<Item = Self> {
-        (self.index + 1..self.element().end).map(move |index| Self { index, ..self })
+    pub(in crate::document::flow) fn descendants(self) -> impl Iterator<Item = Self> {
+        (self.index + 1..self.element().end as usize).map(move |index| Self { index, ..self })
+    }
+
+    pub(in crate::document::flow) fn mixed_children(
+        self,
+    ) -> impl Iterator<Item = (&'a str, Option<Self>)> {
+        let raw = self.element().text;
+        let mut at = 0;
+        self.children()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .map(move |child| {
+                if let Some(child) = child {
+                    let e = child.element();
+                    let tag = e.tag.as_ptr() as usize - raw.as_ptr() as usize;
+                    let text = &raw[at..tag - 1];
+                    at = tag + e.span as usize;
+                    (text, Some(child))
+                } else {
+                    (&raw[at..], None)
+                }
+            })
     }
 }
 

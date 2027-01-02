@@ -165,6 +165,11 @@ def write_notices(resources, packages, standard_library_notices=rust_notices):
             asset, label, path = EMBEDDED[name]
             source = Path(package["manifest_path"]).parent / path
             add(asset, label, f"{name}-{version}-assets", [source.read_text(encoding="utf-8")])
+    fonts = Path(__file__).parent.parent / "assets/fonts"
+    add("JetBrains Mono", "SIL OFL 1.1", "jetbrains-mono",
+        [(fonts / "JetBrainsMono-OFL.txt").read_text(encoding="utf-8")])
+    add("STIX Two Math", "SIL OFL 1.1", "stix-two-math",
+        [(fonts / "STIXTwoMath-OFL.txt").read_text(encoding="utf-8")])
     rust_version, rust_texts = standard_library_notices()
     add("Rust standard library", "MIT or Apache 2.0", "rust-std", rust_texts, rust_version)
     entries.sort(key=lambda entry: (entry["Name"] != "Griffo", entry["Name"].casefold()))

@@ -7,7 +7,7 @@ use std::{
 
 use crate::document::flow::{FlowDoc, Format};
 use crate::document::{
-    FixedPdf, Glyph, OpenError, OutlineEntry, Page, PageContentBounds, Raster, SaveError,
+    FixedPdf, Glyph, OpenError, OutlineEntry, Page, PageContentBounds, Raster, SaveError, SaveGate,
     SearchHit, Theme,
 };
 
@@ -27,7 +27,7 @@ pub(crate) enum Request {
     SearchPage(u64, usize, String),
     CheckEditability(u64),
     SaveCopy(u64, PathBuf, Vec<usize>),
-    SaveInPlace(u64, Vec<usize>),
+    SaveInPlace(u64, Vec<usize>, SaveGate),
 }
 
 pub(crate) enum Response {
@@ -200,9 +200,11 @@ pub(crate) fn start(send: impl FnMut(Response) + Send + 'static) -> Sender<Reque
                             pdf.save_copy(&path, &keep)
                         }),
                     ),
-                    Request::SaveInPlace(token, keep) => Response::SavedInPlace(
+                    Request::SaveInPlace(token, keep, gate) => Response::SavedInPlace(
                         token,
-                        save(document.as_ref(), damaged, |pdf| pdf.save_in_place(&keep)),
+                        save(document.as_ref(), damaged, |pdf| {
+                            pdf.replace_original(&keep, &gate)
+                        }),
                     ),
                 };
                 send(response);

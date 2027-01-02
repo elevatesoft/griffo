@@ -19,7 +19,6 @@ use std::{
     cell::RefCell,
     ffi::OsString,
     mem::size_of,
-    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
@@ -37,16 +36,17 @@ use windows::{
             },
             Gdi::{
                 BeginPaint, EndPaint, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect,
-                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
-                PAINTSTRUCT, ScreenToClient, UpdateWindow,
+                MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+                MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, ScreenToClient, UpdateWindow,
             },
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{
                 Dialogs::{
-                    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-                    OPENFILENAMEW,
+                    CommDlgExtendedError, FNERR_BUFFERTOOSMALL, GetOpenFileNameW,
+                    OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+                    OFN_PATHMUSTEXIST, OPENFILENAMEW,
                 },
                 WM_MOUSELEAVE,
             },
@@ -77,7 +77,7 @@ use crate::{
     colors::Appearance,
     document::{
         OpenError, OutlineEntry, SaveError, Theme,
-        flow::{Block, FlowDoc},
+        flow::{FlowDoc, Format},
     },
     find::Find,
     reader::{
@@ -200,7 +200,7 @@ enum Sheet {
     Empty,
     Loading,
     Pdf(Pdf),
-    Flow(FlowDoc, bool),
+    Flow(FlowDoc, bool, flow::Kind),
     Unreadable(opening::Failure),
     Panel(Panel),
 }
@@ -212,6 +212,7 @@ struct State {
     document_token: u64,
     find: Option<find::Bar>,
     menu: Option<menu::Menu>,
+    cascade: Option<opening::Cascade>,
     search_token: u64,
     selection: Option<selection::Selection>,
     drag_origin: Option<POINT>,
@@ -224,6 +225,7 @@ struct State {
     path: Option<PathBuf>,
     unlock: Option<OpenError>,
     saves: Saves<editing::Leave>,
+    close_save: editing::CloseSave,
     editable: Option<std::result::Result<(), SaveError>>,
     restore: Option<editing::Restore>,
     alert: Option<(&'static str, String)>,
@@ -260,6 +262,7 @@ impl State {
             document_token: 0,
             find: None,
             menu: None,
+            cascade: None,
             search_token: 0,
             selection: None,
             drag_origin: None,
@@ -272,6 +275,7 @@ impl State {
             path: None,
             unlock: None,
             saves: Saves::default(),
+            close_save: editing::CloseSave::default(),
             editable: None,
             restore: None,
             alert: None,
@@ -463,11 +467,17 @@ impl State {
                     return;
                 }
                 self.name = opening::file_name(&path);
+                self.sheet = Sheet::flow(doc, &path);
                 self.path = Some(path);
-                self.sheet = Sheet::flow(doc);
                 if !unsafe { IsZoomed(hwnd).as_bool() } {
                     let (width, height) = self.initial_size();
-                    resize_window(hwnd, Grid::read(hwnd), width, height);
+                    resize_placed_window(
+                        hwnd,
+                        Grid::read(hwnd),
+                        width,
+                        height,
+                        self.cascade.take(),
+                    );
                 }
                 invalidate(hwnd);
             }
@@ -485,7 +495,7 @@ impl State {
                         }
                         self.reset_document(hwnd);
                     }
-                    let preview = if let Sheet::Flow(doc, _) = &mut self.sheet {
+                    let preview = if let Sheet::Flow(doc, ..) = &mut self.sheet {
                         Some(std::mem::take(&mut doc.blocks))
                     } else {
                         None
@@ -522,7 +532,7 @@ impl State {
                             let mut blocks = preview.unwrap_or_default();
                             blocks.append(&mut doc.blocks);
                             doc.blocks = blocks;
-                            Sheet::flow(doc)
+                            Sheet::flow(doc, &path)
                         }
                         Err(error @ (OpenError::Password | OpenError::WrongPassword)) => {
                             self.unlock = Some(error);
@@ -533,7 +543,7 @@ impl State {
                     };
                     self.path = Some(path);
                     if extended {
-                        self.painter.reset_document();
+                        self.painter.reset_flow();
                         self.sidebar.forget_outline();
                         let scroll = self.scroll;
                         let current = self
@@ -561,7 +571,7 @@ impl State {
                     }
                     if !keep_frame && !unsafe { IsZoomed(hwnd).as_bool() } {
                         let (width, height) = self.initial_size();
-                        resize_window(hwnd, grid, width, height);
+                        resize_placed_window(hwnd, grid, width, height, self.cascade.take());
                     }
                     invalidate(hwnd);
                 }
@@ -1006,24 +1016,39 @@ impl State {
                     return;
                 };
                 if !self.sidebar.outline_known() {
-                    let entries = flow
-                        .paragraphs
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, paragraph)| {
-                            Some(OutlineEntry {
-                                page: Some(index),
-                                title: String::from_utf16_lossy(&paragraph.text),
-                                depth: usize::from(paragraph.heading?.saturating_sub(1)),
+                    let mut entries: Vec<_> = if flow.code {
+                        flow.names.iter().map(|(entry, _)| entry.clone()).collect()
+                    } else if flow.kind == flow::Kind::Book {
+                        flow.book_contents().cloned().collect()
+                    } else {
+                        flow.paragraphs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, paragraph)| {
+                                Some(OutlineEntry {
+                                    page: Some(index),
+                                    title: String::from_utf16_lossy(&paragraph.text),
+                                    depth: usize::from(paragraph.heading?.saturating_sub(1)),
+                                })
                             })
-                        })
-                        .collect();
+                            .collect()
+                    };
+                    if !flow.code {
+                        flow::nest_outline(&mut entries);
+                    }
                     self.sidebar.set_outline(entries);
                 }
-                let slot = flow
-                    .paragraphs
-                    .partition_point(|paragraph| paragraph.y <= self.scroll)
-                    .saturating_sub(1);
+                let slot = if flow.code {
+                    flow.names
+                        .partition_point(|(_, y)| *y <= self.scroll + 0.01)
+                        .saturating_sub(1)
+                } else if flow.kind == flow::Kind::Book {
+                    flow.book_position(self.scroll)
+                } else {
+                    flow.paragraphs
+                        .partition_point(|paragraph| paragraph.y <= self.scroll)
+                        .saturating_sub(1)
+                };
                 self.painter
                     .prepare_outline(&mut self.sidebar, grid, slot, false, Some);
             }
@@ -1245,14 +1270,25 @@ impl State {
         let target = match &self.sheet {
             Sheet::Pdf(pdf) if slot < pdf.layout.len() => pdf.layout.frame(slot).y as f32,
             Sheet::Flow(..) => {
-                let Some(paragraph) = self
-                    .painter
-                    .flow()
-                    .and_then(|flow| flow.paragraphs.get(slot))
-                else {
+                let Some(flow) = self.painter.flow() else {
                     return;
                 };
-                paragraph.y + 64.0
+                if flow.code {
+                    let Some((_, y)) = flow.names.get(slot) else {
+                        return;
+                    };
+                    *y
+                } else {
+                    let Some(paragraph) = flow.paragraphs.get(slot) else {
+                        return;
+                    };
+                    paragraph.y
+                        + if flow.kind == flow::Kind::Book {
+                            0.0
+                        } else {
+                            flow.padding()
+                        }
+                }
             }
             _ => return,
         };
@@ -1268,6 +1304,18 @@ impl State {
         bar.select_all();
         self.sidebar.focused = false;
         invalidate(hwnd);
+    }
+
+    fn blur_find(&mut self, hwnd: HWND) {
+        let had_focus = self.find.as_ref().is_some_and(|bar| bar.focused);
+        if find::blur(&mut self.find) {
+            self.show_title = true;
+            self.start_chrome_motion(hwnd);
+            unsafe { SetTimer(Some(hwnd), TITLE_TIMER, 1500, None) };
+        }
+        if had_focus {
+            invalidate(hwnd);
+        }
     }
 
     fn search(&mut self, hwnd: HWND) {
@@ -1303,10 +1351,8 @@ impl State {
                     .painter
                     .prepare_flow(&self.sheet, self.sidebar.body_grid(grid));
                 if let Some(flow) = self.painter.flow() {
-                    let top = (self.scroll - 64.0).max(0.0);
-                    let from = flow
-                        .paragraphs
-                        .partition_point(|paragraph| paragraph.y + paragraph.height <= top);
+                    let top = (self.scroll - flow.padding()).max(0.0);
+                    let from = flow.paragraph_at(0.0, top).unwrap_or_default();
                     bar.search_flow(flow, from);
                     self.reveal_match(hwnd);
                 }
@@ -1354,13 +1400,9 @@ impl State {
             Sheet::Flow(..) => (|| {
                 let find = bar.flow.as_ref()?;
                 let hit = find.hits.get(find.current)?;
-                let paragraph = self.painter.flow()?.paragraphs.get(hit.paragraph)?;
-                let marks = text_hit::rects(
-                    &paragraph.layout,
-                    hit.start..hit.end,
-                    0.0,
-                    paragraph.y + 64.0,
-                );
+                let flow = self.painter.flow()?;
+                let paragraph = flow.paragraphs.get(hit.paragraph)?;
+                let marks = paragraph.rects(hit.start..hit.end, 0.0, paragraph.y + flow.padding());
                 let mark = marks.first()?;
                 Some((mark.top, mark.top + mark.height))
             })(),
@@ -1450,24 +1492,27 @@ impl State {
             }
             Sheet::Flow(..) => {
                 let flow = self.painter.flow()?;
-                let y = y - 64.0;
-                let index = flow
-                    .paragraphs
-                    .partition_point(|paragraph| paragraph.y + paragraph.height <= y)
-                    .min(flow.paragraphs.len().saturating_sub(1));
+                let y = y - flow.padding();
+                let x = x - flow.margin(self.sidebar.body_grid(grid));
+                let index = flow.paragraph_at(x, y)?;
                 let paragraph = flow.paragraphs.get(index)?;
-                let offset = text_hit::position(
-                    &paragraph.layout,
-                    x - paint::flow_margin(self.sidebar.body_grid(grid)) - paragraph.x,
-                    y - paragraph.y,
-                )?;
-                Some(selection::Point::Flow(
-                    index,
-                    offset.min(paragraph.text.len()),
-                ))
+                let offset = paragraph.position(x - paragraph.x, y - paragraph.y)?;
+                Some(selection::Point::Flow(index, offset))
             }
             _ => None,
         }
+    }
+
+    fn flow_destination(&self, grid: Grid, point: POINT) -> Option<usize> {
+        let flow = self.painter.flow()?;
+        if flow.kind != flow::Kind::Book {
+            return None;
+        }
+        let body = self.sidebar.body_grid(grid);
+        let x = grid.dip(point.x) - self.sidebar.width(grid) - flow.margin(body);
+        let y = grid.dip(point.y) + self.scroll - 32.0 - flow.padding();
+        let at = flow.paragraph_at(x, y)?;
+        flow.destination(flow.paragraphs.get(at)?.link(x, y)?)
     }
 
     fn drag_document(&mut self, hwnd: HWND, grid: Grid, point: POINT) {
@@ -1484,18 +1529,20 @@ impl State {
 }
 
 impl Sheet {
-    fn flow(doc: FlowDoc) -> Self {
-        let headings = doc
-            .blocks
-            .iter()
-            .any(|block| matches!(block, Block::Paragraph(p) if p.heading.is_some()));
-        Self::Flow(doc, headings)
+    fn flow(doc: FlowDoc, path: &Path) -> Self {
+        let headings = flow::has_outline(&doc.blocks);
+        let kind = match Format::for_path(path) {
+            Some(Format::Markdown) => flow::Kind::Markdown,
+            Some(Format::Html | Format::Epub | Format::Odt) => flow::Kind::Book,
+            _ => flow::Kind::Text,
+        };
+        Self::Flow(doc, headings, kind)
     }
 
     fn has_sidebar(&self) -> bool {
         match self {
             Self::Pdf(_) => true,
-            Self::Flow(_, headings) => *headings,
+            Self::Flow(_, headings, _) => *headings,
             _ => false,
         }
     }
@@ -1513,24 +1560,47 @@ pub(crate) fn run() {
 }
 
 fn run_window() -> Result<()> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let cascade = opening::Cascade::from_args(&args);
     unsafe {
         let state = Box::new(RefCell::new(State::new()?));
         let hwnd = create_window(&state)?;
         {
             let mut state = state.borrow_mut();
             state.persist = true;
+            state.cascade = cascade;
             state.update_values(hwnd, settings::Values::read_registry());
         }
+        if let Some(step) = cascade
+            && monitor_work_rect(MonitorFromPoint(step.anchor, MONITOR_DEFAULTTONULL)).is_some()
+        {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                step.anchor.x,
+                step.anchor.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
         let grid = Grid::read(hwnd);
-        if let Some(path) = std::env::args_os().nth(1) {
-            state.borrow_mut().load(hwnd, Path::new(&path).to_owned());
+        if let Some(path) = opening::first_in_batch(hwnd, crate::arguments::files(args)) {
+            state.borrow_mut().load(hwnd, path);
         }
         let (width, height) = state.borrow().initial_size();
-        resize_window(hwnd, grid, width, height);
+        resize_placed_window(hwnd, grid, width, height, cascade);
         let (theme, contrast) = (state.borrow().shown(), state.borrow().contrast);
         set_border(hwnd, theme, contrast);
         state.borrow_mut().border = Some(theme);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(
+            hwnd,
+            if cascade.is_some() {
+                SW_SHOWNOACTIVATE
+            } else {
+                SW_SHOW
+            },
+        );
         invalidate(hwnd);
         let _ = UpdateWindow(hwnd);
         let mut msg = MSG::default();
@@ -1642,6 +1712,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     | WM_TIMER
                     | access::FOCUS
                     | access::INVOKE
+                    | access::TYPE
+                    | WM_CHAR
+                    | WM_IME_COMPOSITION
             ) {
                 access::refresh(hwnd, state);
             }
@@ -1666,6 +1739,12 @@ fn dispatch(
     if msg == access::FOCUS {
         if let Ok(mut state) = state.try_borrow_mut() {
             focus_control(hwnd, &mut state, wp.0 as i32);
+        }
+        return Some(LRESULT(0));
+    }
+    if msg == access::TYPE {
+        if let Ok(mut state) = state.try_borrow_mut() {
+            access::type_text(hwnd, &mut state);
         }
         return Some(LRESULT(0));
     }
@@ -1893,6 +1972,9 @@ fn dispatch(
         }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONUP => {
             if let Ok(mut state) = state.try_borrow_mut() {
+                if msg == WM_NCLBUTTONDOWN {
+                    state.blur_find(hwnd);
+                }
                 state.pressed = msg == WM_NCLBUTTONDOWN && wp.0 == HTCLOSE as usize;
                 invalidate(hwnd);
             }
@@ -1985,7 +2067,12 @@ fn dispatch(
             let mut popup = false;
             let mut failure_action = None;
             if let Ok(mut state) = state.try_borrow_mut() {
+                let in_find = state.in_find(grid, point);
+                let title = state.title_hit(grid, point);
                 state.access.focus = 0;
+                if !in_find || state.sidebar.pressed.is_some() || state.drag_origin.is_some() {
+                    state.blur_find(hwnd);
+                }
                 if let Some((slot, _)) = state.sidebar.pressed.take() {
                     unsafe {
                         let _ = ReleaseCapture();
@@ -1999,18 +2086,22 @@ fn dispatch(
                         state.delete_pages(hwnd, &pages);
                     }
                     invalidate(hwnd);
-                } else if state.drag_origin.is_some() {
+                } else if let Some(start) = state.drag_origin {
+                    let close =
+                        (point.x - start.x).abs().max((point.y - start.y).abs()) < grid.px(2.0);
+                    let link = close.then(|| state.flow_destination(grid, point)).flatten();
                     state.drag_document(hwnd, grid, point);
                     state.drag_origin = None;
                     state.leave_sidebar();
-                    if let Some(bar) = &mut state.find {
-                        bar.focused = false;
-                    }
                     unsafe {
                         let _ = ReleaseCapture();
                     }
+                    if let Some(slot) = link {
+                        state.selection = None;
+                        state.jump_to(hwnd, slot);
+                    }
                     invalidate(hwnd);
-                } else if state.in_find(grid, point) {
+                } else if in_find {
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
                     state.find.as_mut().unwrap().composing.clear();
                     let bar = state.find.as_ref().unwrap();
@@ -2026,15 +2117,10 @@ fn dispatch(
                     state.toggle_sidebar(hwnd);
                 } else if let Some(hit) = state.sidebar_hit(grid, point) {
                     state.follow_sidebar(hwnd, hit);
-                } else if state.title_hit(grid, point) {
+                } else if title {
                     popup = true;
                 } else {
                     state.leave_sidebar();
-                    if let Some(bar) = &mut state.find {
-                        bar.focused = false;
-                        bar.composing.clear();
-                        invalidate(hwnd);
-                    }
                     if state.open_link(grid, point) {
                         match &state.sheet {
                             Sheet::Empty => open = true,
@@ -2057,9 +2143,9 @@ fn dispatch(
             }
         }
         WM_DROPFILES => {
-            let path = opening::dropped_file(HDROP(wp.0 as *mut _));
-            if let Some(path) = path
-                && state.try_borrow().is_ok_and(|state| state.owner.is_none())
+            let paths = opening::dropped_files(HDROP(wp.0 as *mut _));
+            if state.try_borrow().is_ok_and(|state| state.owner.is_none())
+                && let Some(path) = opening::first_in_batch(hwnd, paths)
             {
                 editing::open(hwnd, state, path);
             }
@@ -2125,6 +2211,7 @@ fn dispatch(
                 .try_borrow()
                 .is_ok_and(|state| state.unsaved() || state.saves.busy()) => {}
         ALERT => editing::show_alert(hwnd, state),
+        WM_TIMER if wp.0 == editing::CLOSE_TIMER => editing::offer_close(hwnd, state),
         WM_TIMER if wp.0 == FOOTER_TIMER => {
             if let Ok(mut state) = state.try_borrow_mut() {
                 state.show_footer(hwnd, false);
@@ -2411,11 +2498,10 @@ fn focus_control(hwnd: HWND, state: &mut State, id: i32) {
         return;
     }
     state.access.focus = id;
-    if let Some(find) = &mut state.find {
-        find.focused = id == access::FIND;
-        if !find.focused {
-            find.composing.clear();
-        }
+    if id != access::FIND {
+        state.blur_find(hwnd);
+    } else if let Some(find) = &mut state.find {
+        find.focused = true;
     }
     state.sidebar.focused = access::sidebar_hit(id, state).is_some();
     if id == access::FILE {
@@ -2435,6 +2521,9 @@ fn invoke_control(hwnd: HWND, state: &RefCell<State>, id: i32) {
         let Ok(mut state) = state.try_borrow_mut() else {
             return;
         };
+        if id != access::FIND {
+            state.blur_find(hwnd);
+        }
         let zoom = menu::ZOOMS.get((id - access::ZOOM_BASE) as usize);
         if let (true, Some((_, factor, ..))) = (state.menu.is_some(), zoom) {
             state.zoom(hwnd, *factor, None);
@@ -2561,33 +2650,64 @@ fn in_open_link(grid: Grid, point: POINT) -> bool {
 }
 
 fn open_document(hwnd: HWND, state: &RefCell<State>) {
-    let mut path = vec![0u16; 32_768];
+    let mut paths = vec![0u16; 65_536];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
-        lpstrFilter: w!("Documents\0*.pdf;*.docx;*.rtf;*.md;*.markdown;*.txt\0All files\0*.*\0"),
-        lpstrFile: PWSTR(path.as_mut_ptr()),
-        nMaxFile: path.len() as u32,
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
+        lpstrFilter: w!(
+            "All files\0*.*\0Documents\0*.pdf;*.docx;*.rtf;*.md;*.markdown;*.txt;*.html;*.htm;*.xhtml;*.epub;*.odt\0"
+        ),
+        lpstrFile: PWSTR(paths.as_mut_ptr()),
+        nMaxFile: paths.len() as u32,
+        Flags: OFN_ALLOWMULTISELECT
+            | OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST,
         ..Default::default()
     };
     if unsafe { !GetOpenFileNameW(&mut dialog).as_bool() } {
+        if unsafe { CommDlgExtendedError() } == FNERR_BUFFERTOOSMALL {
+            editing::dialog(
+                hwnd,
+                "Too many files selected",
+                "Select fewer files and try again.",
+                &[(IDOK.0, "OK")],
+            );
+        }
         return;
     }
-    let length = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-    let path = PathBuf::from(OsString::from_wide(&path[..length]));
-    editing::open(hwnd, state, path);
+    if let Some(path) = opening::first_in_batch(hwnd, opening::dialog_files(&paths)) {
+        editing::open(hwnd, state, path);
+    }
 }
 
 fn resize_window(hwnd: HWND, grid: Grid, width: f32, height: f32) {
+    resize_placed_window(hwnd, grid, width, height, None);
+}
+
+fn resize_placed_window(
+    hwnd: HWND,
+    grid: Grid,
+    width: f32,
+    height: f32,
+    cascade: Option<opening::Cascade>,
+) {
     if let Some(work) = work_area(hwnd) {
         let width = grid.px(width).min(work.right - work.left);
         let height = grid.px(height).min(work.bottom - work.top);
         let mut bounds = RECT::default();
         unsafe {
             let _ = GetWindowRect(hwnd, &mut bounds);
-            let left = bounds.left.clamp(work.left, work.right - width);
-            let top = bounds.top.clamp(work.top, work.bottom - height);
+            let (left, top) = cascade.map_or_else(
+                || {
+                    (
+                        bounds.left.clamp(work.left, work.right - width),
+                        bounds.top.clamp(work.top, work.bottom - height),
+                    )
+                },
+                |step| step.position(work, width, height, grid.px(22.0)),
+            );
             let _ = SetWindowPos(
                 hwnd,
                 None,

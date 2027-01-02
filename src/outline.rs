@@ -13,10 +13,20 @@ pub(crate) struct Outline {
     entries: Vec<OutlineEntry>,
     parents: Vec<Option<usize>>,
     chapter_depth: usize,
+    names: bool,
 }
 
 impl Outline {
     pub fn new(entries: Vec<OutlineEntry>) -> Self {
+        Self::build(entries, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn names(entries: Vec<OutlineEntry>) -> Self {
+        Self::build(entries, true)
+    }
+
+    fn build(entries: Vec<OutlineEntry>, names: bool) -> Self {
         let mut open: Vec<usize> = Vec::new();
         let mut parents = Vec::with_capacity(entries.len());
         for (index, entry) in entries.iter().enumerate() {
@@ -42,11 +52,12 @@ impl Outline {
                     })
             })
             .count();
-        let chapter_depth = usize::from(parts > 0);
+        let chapter_depth = usize::from(!names && parts > 0);
         Self {
             entries,
             parents,
             chapter_depth,
+            names,
         }
     }
 
@@ -55,15 +66,17 @@ impl Outline {
     }
 
     pub fn at_page(&self, slot: usize, slot_of: impl Fn(usize) -> Option<usize>) -> Option<usize> {
-        let mut before = None;
+        let mut before = None::<(usize, usize)>;
         for (index, entry) in self.entries.iter().enumerate() {
             match entry.page.and_then(&slot_of) {
                 Some(at) if at == slot => return Some(index),
-                Some(at) if at < slot => before = Some(index),
+                Some(at) if at < slot && before.is_none_or(|(last, _)| last <= at) => {
+                    before = Some((at, index));
+                }
                 _ => {}
             }
         }
-        before
+        before.map(|(_, index)| index)
     }
 
     pub fn rows(
@@ -89,7 +102,11 @@ impl Outline {
                 if entry.page.is_some() && slot.is_none() {
                     return None;
                 }
-                let (number, title) = split_number(&entry.title);
+                let (number, title) = if self.names {
+                    (None, entry.title.clone())
+                } else {
+                    split_number(&entry.title)
+                };
                 Some(Row {
                     entry: index,
                     slot,
@@ -183,6 +200,23 @@ mod tests {
         );
         assert_eq!(titles(1).len(), 4);
         assert_eq!(titles(23).last().unwrap(), "Types are higher groupoids");
+    }
+
+    #[test]
+    fn following_uses_document_position_not_contents_order() {
+        let outline = Outline::new(
+            [("Chapter two", 20), ("Chapter one", 10)]
+                .map(|(title, at)| OutlineEntry {
+                    title: title.into(),
+                    page: Some(at),
+                    depth: 0,
+                })
+                .into(),
+        );
+        assert_eq!(outline.at_page(9, Some), None);
+        assert_eq!(outline.at_page(15, Some), Some(1));
+        assert_eq!(outline.at_page(25, Some), Some(0));
+        assert_eq!(outline.rows(Some(1), Some)[0].title, "Chapter two");
     }
 
     #[test]

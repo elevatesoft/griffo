@@ -5,7 +5,10 @@ mod pdf;
 pub(crate) use pdf::file_save::{copy_unedited, replace_existing};
 pub(crate) use pdf::{FixedPdf, raster_bytes};
 
-use std::{fmt, io};
+use std::{
+    fmt, io,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Page {
@@ -64,6 +67,31 @@ pub(crate) struct SearchHit {
     pub rects: Vec<PageRect>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct SaveGate(Arc<OnceLock<Claim>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    Replacing,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+    Abandoned,
+}
+
+impl SaveGate {
+    pub fn replace(&self) -> Result<(), SaveError> {
+        if *self.0.get_or_init(|| Claim::Replacing) == Claim::Replacing {
+            Ok(())
+        } else {
+            Err(SaveError::Io(io::ErrorKind::Interrupted.into()))
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+    pub fn abandon(&self) -> bool {
+        *self.0.get_or_init(|| Claim::Abandoned) == Claim::Abandoned
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum SaveError {
     InvalidPages,
@@ -118,6 +146,7 @@ pub(crate) enum OpenError {
     Password,
     WrongPassword,
     Unsupported,
+    Protected,
     Damaged,
     TooLarge,
     Io(io::Error),
@@ -129,6 +158,7 @@ impl fmt::Display for OpenError {
             Self::Password => f.write_str("This PDF requires a password."),
             Self::WrongPassword => f.write_str("That password didn’t unlock the PDF."),
             Self::Unsupported => f.write_str("This file or feature isn’t supported."),
+            Self::Protected => f.write_str("This book is copy-protected, so Griffo can’t open it."),
             Self::Damaged => f.write_str("This document is damaged or incomplete."),
             Self::TooLarge => f.write_str("This document exceeds Griffo’s size limit."),
             Self::Io(error) => write!(f, "The file couldn’t be read: {error}"),

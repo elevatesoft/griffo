@@ -489,11 +489,20 @@ impl Sidebar {
     }
 
     pub unsafe fn set_outline(&self, entries: Vec<OutlineEntry>) {
+        unsafe { self.set_flow_outline(entries, false) }
+    }
+
+    pub unsafe fn set_flow_outline(&self, entries: Vec<OutlineEntry>, names: bool) {
         unsafe {
             self.stale.set(false);
             self.clear_headings();
-            self.outline
-                .replace((!entries.is_empty()).then(|| Outline::new(entries)));
+            self.outline.replace((!entries.is_empty()).then(|| {
+                if names {
+                    Outline::names(entries)
+                } else {
+                    Outline::new(entries)
+                }
+            }));
             self.heading.set(None);
             self.place();
             self.sync();

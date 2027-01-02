@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-use super::{FixedPdf, OpenError, OutlineEntry, SaveError, Theme, file_save};
+use super::{FixedPdf, OpenError, OutlineEntry, SaveError, SaveGate, Theme, file_save};
 use crate::document::PageRect;
 use hayro::hayro_syntax::object::{Name, Object};
 
@@ -506,6 +506,30 @@ fn in_place_save_preserves_mode_and_xattrs_and_refuses_external_edits() {
     fs::remove_file(source).unwrap();
     fs::remove_file(moved).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn an_abandoned_save_leaves_the_original_and_no_other_file() {
+    let dir = std::env::temp_dir().join(format!("griffo-abandon-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("original.pdf");
+    let bytes = bookmarked_pdf_with_invisible_text();
+    fs::write(&source, &bytes).unwrap();
+    let document = FixedPdf::open(&source, None).unwrap();
+    let gate = SaveGate::default();
+    assert!(gate.abandon());
+    assert!(matches!(
+        document.replace_original(&[1], &gate),
+        Err(SaveError::Io(_))
+    ));
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+    let gate = SaveGate::default();
+    document.replace_original(&[1], &gate).unwrap();
+    assert!(!gate.abandon());
+    assert_eq!(FixedPdf::open(&source, None).unwrap().pages().len(), 1);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

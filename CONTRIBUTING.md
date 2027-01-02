@@ -22,7 +22,7 @@ They need an Apple silicon Mac in a logged-in desktop session, with the Xcode Co
 
 ## Staying small
 
-[`ci/budgets.env`](ci/budgets.env) caps the size of the stripped arm64 executable and the number of external crates in the macOS normal and build graph. A change that goes over either cap fails the checks.
+[`ci/budgets.env`](ci/budgets.env) caps the release executable at 10,485,760 bytes (10 MiB) on Mac, Windows and Linux. Keep each target’s normal and build graph within 110 external crates; `scripts/ci.sh policy` checks the macOS graph. Report what each feature adds; the size limit is a ceiling, not a target.
 
 ## Hayro
 
@@ -40,7 +40,7 @@ cargo test --locked --target x86_64-pc-windows-msvc
 ```
 
 The build embeds the icon and notices from the locked Windows runtime graph.
-It uses the size-optimized `windows-release` profile and enforces an 8 MiB
+It uses the size-optimized `windows-release` profile and enforces a 10 MiB
 executable limit. The executable is at
 `target\x86_64-pc-windows-msvc\windows-release\griffo.exe`. On Windows,
 Griffo opens every supported format, deletes PDF pages and saves the result.
@@ -52,7 +52,7 @@ build on Windows:
 
 ```sh
 rustup target add x86_64-pc-windows-msvc
-RC=/usr/bin/true cargo check --locked --target x86_64-pc-windows-msvc
+RC=/usr/bin/true cargo check --locked --target x86_64-pc-windows-msvc --all-targets
 ```
 
 ## Package a Windows build
@@ -65,7 +65,9 @@ Set the version as described for macOS below, then run:
 
 It runs `build-windows.ps1`, checks that the version in the file properties
 matches `Cargo.toml`, and writes `Griffo-<version>-windows-x64.zip` under
-`target\dist` with `Griffo.exe` and the license. It prints the ZIP’s size,
+`target\dist` with `Griffo.exe`, `Register-OpenWith.ps1` and the license. The
+registration script adds Griffo to the current user’s Explorer **Open with**
+list without changing file defaults. The release script prints the ZIP’s size,
 SHA-256 checksum and path. The other notices are in the app, under **About >
 Licenses**. The app isn’t signed, and the script doesn’t publish anything.
 
@@ -77,7 +79,7 @@ Python 3, GTK 4.14 or newer development files, and the Rust version in
 system build tools with:
 
 ```sh
-sudo apt install build-essential pkg-config python3 libgtk-4-dev
+sudo apt install build-essential pkg-config python3 libgtk-4-dev libfontconfig1-dev
 ```
 
 From the repository root, run:
@@ -88,7 +90,7 @@ bash scripts/package-linux.sh
 ```
 
 The package script uses the size-optimized `linux-release` profile, rejects
-executables over 8 MiB, and writes `target/Griffo-<version>-linux-x86_64.tar.gz`
+executables over 10 MiB, and writes `target/Griffo-<version>-linux-x86_64.tar.gz`
 with the executable, desktop entry, icons, licenses and a `README.txt`. Extract
 the archive and run `bin/griffo` inside it. The public build needs glibc 2.35
 or newer and GTK 4.14 or newer to run.

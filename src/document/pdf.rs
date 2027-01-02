@@ -42,7 +42,7 @@ use hayro::{
     vello_cpu::color::{AlphaColor, palette::css::WHITE},
 };
 
-use super::{Glyph, OpenError, OutlineEntry, Page, Raster, SaveError, SearchHit, Theme};
+use super::{Glyph, OpenError, OutlineEntry, Page, Raster, SaveError, SaveGate, SearchHit, Theme};
 
 const FILE_LIMIT: u64 = 256 * 1024 * 1024;
 const PAGE_LIMIT: usize = 20_000;
@@ -76,6 +76,12 @@ impl VerifiedCopy {
     }
 }
 
+fn has_header(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(1024)]
+        .windows(5)
+        .any(|prefix| prefix == b"%PDF-")
+}
+
 impl FixedPdf {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, OpenError> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -101,6 +107,13 @@ impl FixedPdf {
             .map_err(OpenError::Io)?;
         if bytes.len() as u64 > FILE_LIMIT {
             return Err(OpenError::TooLarge);
+        }
+        if !has_header(&bytes)
+            && path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+        {
+            return Err(OpenError::Damaged);
         }
         #[cfg(target_os = "macos")]
         {
@@ -130,10 +143,7 @@ impl FixedPdf {
     }
 
     fn from_bytes(bytes: Vec<u8>, password: Option<&str>) -> Result<Self, OpenError> {
-        if !bytes[..bytes.len().min(1024)]
-            .windows(5)
-            .any(|prefix| prefix == b"%PDF-")
-        {
+        if !has_header(&bytes) {
             return Err(OpenError::Unsupported);
         }
         let pdf =
@@ -240,7 +250,7 @@ impl FixedPdf {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    pub fn save_in_place(&self, _keep: &[usize]) -> Result<(), SaveError> {
+    pub fn replace_original(&self, _keep: &[usize], _gate: &SaveGate) -> Result<(), SaveError> {
         Err(SaveError::Unsupported)
     }
 
@@ -312,13 +322,13 @@ impl FixedPdf {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
+    pub fn replace_original(&self, keep: &[usize], gate: &SaveGate) -> Result<(), SaveError> {
         let source = self.source.as_ref().ok_or(SaveError::Unsupported)?;
         source.check()?;
         self.check_save(keep)?;
         let original = self.pdf.data().as_ref();
         let bytes = self.rewrite(keep)?;
-        source.replace(original, &bytes)
+        source.replace(original, &bytes, gate)
     }
 
     #[cfg(target_os = "linux")]
@@ -333,11 +343,11 @@ impl FixedPdf {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
+    pub fn replace_original(&self, keep: &[usize], gate: &SaveGate) -> Result<(), SaveError> {
         let source = self.source.as_ref().ok_or(SaveError::SourceChanged)?;
         source.check()?;
         let copy = self.verified_copy(keep)?;
-        source.replace(copy.original(), copy.bytes())
+        source.replace(copy.original(), copy.bytes(), gate)
     }
 
     #[cfg(windows)]
@@ -347,10 +357,16 @@ impl FixedPdf {
     }
 
     #[cfg(windows)]
-    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
+    pub fn replace_original(&self, keep: &[usize], gate: &SaveGate) -> Result<(), SaveError> {
         let source = self.source.as_ref().ok_or(SaveError::SourceChanged)?;
         source.check()?;
-        source.replace(&self.verified_copy(keep)?)
+        let copy = self.verified_copy(keep)?;
+        source.replace(&copy, gate)
+    }
+
+    #[cfg(test)]
+    pub fn save_in_place(&self, keep: &[usize]) -> Result<(), SaveError> {
+        self.replace_original(keep, &SaveGate::default())
     }
 
     #[cfg(any(not(target_os = "macos"), test))]
@@ -783,6 +799,18 @@ mod tests {
             FixedPdf::from_bytes(b"%PDF-1.7\nbroken".to_vec(), None),
             Err(OpenError::Damaged)
         ));
+    }
+
+    #[test]
+    fn only_a_file_named_pdf_is_damaged_without_a_pdf_header() {
+        for (name, damaged) in [("page.pdf", true), ("page.PDF", true), ("page.pptx", false)] {
+            let path = std::env::temp_dir().join(format!("griffo-{}-{name}", std::process::id()));
+            std::fs::write(&path, "<html>Sign in to download</html>").unwrap();
+            let error = FixedPdf::open(&path, None).err();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(matches!(error, Some(OpenError::Damaged)), damaged);
+            assert_eq!(matches!(error, Some(OpenError::Unsupported)), !damaged);
+        }
     }
 
     #[test]

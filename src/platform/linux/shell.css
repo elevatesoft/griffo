@@ -366,6 +366,17 @@ window.griffo.solid-csd { margin: 0; padding: 0; border: 0; box-shadow: none; }
 .griffo .settings-panel .licenses > scrollbar > range > trough > slider { margin-top: 8px; margin-bottom: 8px; }
 .griffo .scene .flow-paper,
 .griffo .scene .flow-paper text { background: #fff; color: #000; font-family: serif; font-size: 16px; line-height: normal; }
+.griffo .scene .markdown-paper,
+.griffo .scene .markdown-paper text { font-family: sans-serif; }
+.griffo .scene .code-paper,
+.griffo .scene .code-paper text { font-family: "JetBrains Mono", monospace; font-size: 13px; }
+.griffo .scene .flow-table { border-top: 1px solid #d4d4d4; border-left: 1px solid #d4d4d4; }
+.griffo .scene .flow-cell { padding: 4px 6px; border-right: 1px solid #d4d4d4; border-bottom: 1px solid #d4d4d4; }
+.griffo .scene.dark .flow-table, .griffo .scene.dark .flow-cell { border-color: #4f4f4f; }
+.griffo .scene .flow-table.found { background-color: #f0f0f0; }
+.griffo .scene.dark .flow-table.found { background-color: #333; }
+.griffo .scene .flow-table.current { outline: 2px solid #1f5fcc; outline-offset: -2px; }
+.griffo .scene.dark .flow-table.current { outline-color: #86b4ff; }
 .griffo .scene.dark .flow-paper,
 .griffo .scene.dark .flow-paper text { background: #1a1a1a; color: #e6e6e6; }
 .griffo .scene .flow-paper text selection { background: #d4d4d4; color: #000; }

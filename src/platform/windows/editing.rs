@@ -5,6 +5,7 @@ use std::{
     mem::size_of,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use windows::{
@@ -20,23 +21,38 @@ use windows::{
                     GetSaveFileNameW, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
                     OFN_PATHMUSTEXIST, OPENFILENAMEW,
                 },
-                TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDF_ALLOW_DIALOG_CANCELLATION,
-                TDF_POSITION_RELATIVE_TO_WINDOW, TDF_SIZE_TO_CONTENT, TaskDialogIndirect,
+                TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG,
+                TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW,
+                TDF_SIZE_TO_CONTENT, TDM_CLICK_BUTTON, TDN_CREATED, TaskDialogIndirect,
             },
             WindowsAndMessaging::{
-                IDCANCEL, IDOK, KillTimer, MB_OK, PostMessageW, SetTimer, WM_CLOSE,
+                DestroyWindow, IDCANCEL, IDOK, KillTimer, MB_OK, PostMessageW, SW_HIDE, SW_SHOW,
+                SetTimer, ShowWindow, WM_CLOSE,
             },
         },
     },
-    core::{HSTRING, PCWSTR, PWSTR, w},
+    core::{HRESULT, HSTRING, PCWSTR, PWSTR, w},
 };
 
 use crate::{
     document::{Page, SaveError, copy_unedited, replace_existing},
-    reader::save::{Finished, reason, refusal},
+    reader::save::{Finished, SLOW_SAVE, reason, refusal},
 };
 
 use super::{ALERT, FOOTER_TIMER, Grid, Sheet, State, invalidate, opening, sidebar::FOOTER};
+
+pub(super) const CLOSE_TIMER: usize = 6;
+const KEEP_WAITING: i32 = 101;
+const CLOSE_ANYWAY: i32 = 102;
+
+#[derive(Default)]
+pub(super) enum CloseSave {
+    #[default]
+    Idle,
+    Prompt(HWND),
+    Complete,
+    Hidden,
+}
 
 pub(super) enum Leave {
     Close,
@@ -204,6 +220,12 @@ impl State {
     }
 
     pub(super) fn saved(&mut self, hwnd: HWND, result: Result<(), SaveError>) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), CLOSE_TIMER);
+        }
+        if let CloseSave::Prompt(dialog) = self.close_save {
+            dismiss_close_dialog(dialog);
+        }
         let Finished {
             path,
             leave,
@@ -227,6 +249,11 @@ impl State {
         }
         self.saves.edits.clear();
         self.show_footer(hwnd, false);
+        if matches!(leave, Some(Leave::Close)) && matches!(self.close_save, CloseSave::Prompt(_)) {
+            self.close_save = CloseSave::Complete;
+            return;
+        }
+        self.close_save = CloseSave::Idle;
         match (leave, path, &self.sheet) {
             (Some(leave), ..) => self.leave(hwnd, leave),
             (None, Some(path), Sheet::Pdf(pdf)) => {
@@ -277,8 +304,17 @@ pub(super) fn may_leave(hwnd: HWND, cell: &RefCell<State>, leave: impl FnOnce() 
         let Ok(mut state) = cell.try_borrow_mut() else {
             return false;
         };
+        if !matches!(state.close_save, CloseSave::Idle) {
+            return false;
+        }
         if state.busy() {
-            state.saves.after_save = Some(leave());
+            let leave = leave();
+            let closing = matches!(leave, Leave::Close);
+            state.saves.after_save = Some(leave);
+            drop(state);
+            if closing {
+                offer_close(hwnd, cell);
+            }
             return false;
         }
         (
@@ -312,10 +348,116 @@ pub(super) fn may_leave(hwnd: HWND, cell: &RefCell<State>, leave: impl FnOnce() 
         return true;
     }
     if answer == SAVE {
-        state.saves.after_save = Some(leave());
+        let leave = leave();
+        let closing = matches!(leave, Leave::Close);
+        state.saves.after_save = Some(leave);
         state.save(hwnd);
+        drop(state);
+        if closing {
+            offer_close(hwnd, cell);
+        }
     }
     false
+}
+
+pub(super) fn offer_close(hwnd: HWND, cell: &RefCell<State>) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), CLOSE_TIMER);
+    }
+    let name = {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        if !matches!(state.close_save, CloseSave::Idle)
+            || !matches!(state.saves.after_save, Some(Leave::Close))
+        {
+            return;
+        }
+        let Some(wait) = state.saves.close_wait(Instant::now()) else {
+            return;
+        };
+        if !wait.is_zero() {
+            unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    CLOSE_TIMER,
+                    wait.as_millis().max(1) as u32,
+                    None,
+                );
+            }
+            return;
+        }
+        state.close_save = CloseSave::Prompt(HWND::default());
+        state.name.clone()
+    };
+    let answer = show_dialog(
+        hwnd,
+        &format!("Griffo is still saving {name}"),
+        SLOW_SAVE,
+        &[
+            (KEEP_WAITING, "Keep waiting"),
+            (CLOSE_ANYWAY, "Close anyway"),
+        ],
+        Some(cell),
+    );
+    let close = {
+        let mut state = cell.borrow_mut();
+        match std::mem::take(&mut state.close_save) {
+            CloseSave::Complete => Some(true),
+            _ if answer == CLOSE_ANYWAY
+                && matches!(state.saves.after_save, Some(Leave::Close))
+                && state.saves.busy() =>
+            {
+                let abandon = state.saves.abandon();
+                if !abandon {
+                    state.close_save = CloseSave::Hidden;
+                }
+                Some(abandon)
+            }
+            _ => None,
+        }
+    };
+    match close {
+        Some(true) => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+        Some(false) => unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        },
+        None => show_alert(hwnd, cell),
+    }
+}
+
+unsafe extern "system" fn close_dialog_event(
+    hwnd: HWND,
+    event: TASKDIALOG_NOTIFICATIONS,
+    _: WPARAM,
+    _: LPARAM,
+    data: isize,
+) -> HRESULT {
+    if event == TDN_CREATED {
+        let cell = unsafe { &*(data as *const RefCell<State>) };
+        let mut state = cell.borrow_mut();
+        if matches!(state.close_save, CloseSave::Prompt(_)) && state.saves.busy() {
+            state.close_save = CloseSave::Prompt(hwnd);
+        } else {
+            dismiss_close_dialog(hwnd);
+        }
+    }
+    HRESULT(0)
+}
+
+fn dismiss_close_dialog(hwnd: HWND) {
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                TDM_CLICK_BUTTON.0 as u32,
+                WPARAM(KEEP_WAITING as usize),
+                LPARAM(0),
+            );
+        }
+    }
 }
 
 pub(super) fn save_as(hwnd: HWND, cell: &RefCell<State>) {
@@ -356,16 +498,39 @@ pub(super) fn save_as(hwnd: HWND, cell: &RefCell<State>) {
 }
 
 pub(super) fn show_alert(hwnd: HWND, cell: &RefCell<State>) {
-    let alert = cell
-        .try_borrow_mut()
-        .ok()
-        .and_then(|mut state| state.alert.take());
-    if let Some((title, text)) = alert {
-        dialog(hwnd, title, &text, &[(IDOK.0, "OK")]);
+    let (title, text, hidden) = {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        if matches!(state.close_save, CloseSave::Prompt(_) | CloseSave::Complete) {
+            return;
+        }
+        let Some((title, text)) = state.alert.take() else {
+            return;
+        };
+        let hidden = matches!(state.close_save, CloseSave::Hidden);
+        state.close_save = CloseSave::Idle;
+        (title, text, hidden)
+    };
+    if hidden {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
     }
+    dialog(hwnd, title, &text, &[(IDOK.0, "OK")]);
 }
 
-fn dialog(hwnd: HWND, title: &str, text: &str, buttons: &[(i32, &str)]) -> i32 {
+pub(super) fn dialog(hwnd: HWND, title: &str, text: &str, buttons: &[(i32, &str)]) -> i32 {
+    show_dialog(hwnd, title, text, buttons, None)
+}
+
+fn show_dialog(
+    hwnd: HWND,
+    title: &str,
+    text: &str,
+    buttons: &[(i32, &str)],
+    close: Option<&RefCell<State>>,
+) -> i32 {
     let (title, text) = (HSTRING::from(title), HSTRING::from(text));
     let words: Vec<_> = buttons
         .iter()
@@ -391,6 +556,8 @@ fn dialog(hwnd: HWND, title: &str, text: &str, buttons: &[(i32, &str)]) -> i32 {
         cButtons: rows.len() as u32,
         pButtons: rows.as_ptr(),
         nDefaultButton: buttons[0].0,
+        pfCallback: close.map(|_| close_dialog_event as _),
+        lpCallbackData: close.map_or(0, |cell| std::ptr::from_ref(cell) as isize),
         ..Default::default()
     };
     let mut answer = IDCANCEL.0;

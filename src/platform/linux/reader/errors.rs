@@ -277,6 +277,10 @@ fn explain(path: &Path, error: &OpenError) -> String {
         Some(Format::Rtf) => "RTF file",
         Some(Format::Markdown) => "Markdown file",
         Some(Format::Text) => "text file",
+        Some(Format::Code(_)) => "source file",
+        Some(Format::Html) => "HTML file",
+        Some(Format::Epub) => "EPUB book",
+        Some(Format::Odt) => "ODT file",
         None if pdf => "PDF",
         None => "file",
     };
@@ -318,6 +322,25 @@ fn pdf_ends_early(path: &Path) -> bool {
         std::io::Result::Ok(!tail.windows(5).any(|word| word == b"%%EOF"))
     };
     read().unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_pdf_header_can_lead_to_the_missing_end_message() {
+    let root = std::env::temp_dir().join(format!("griffo-signature-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("download.pdf");
+    let mut results = Vec::new();
+    for contents in [
+        &b"<!DOCTYPE html><p>A web page, not a PDF.</p>"[..],
+        &b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\n"[..],
+        &b"%PDF-1.7\nstartxref\n0\n%%EOF\n"[..],
+    ] {
+        std::fs::write(&path, contents).unwrap();
+        results.push(pdf_ends_early(&path));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(results, [false, true, false]);
 }
 
 /// The torn edge of the damaged file design, every 4 px across 480, in half pixels.

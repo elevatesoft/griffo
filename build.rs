@@ -37,7 +37,7 @@ fn main() {
     assert!(status.success(), "Windows icon resource compilation failed");
     println!("cargo:rustc-link-arg={}", compiled.display());
 
-    let notice = out.join("notices.zip");
+    let notice = out.join("notices.z");
     if let Some(path) = env::var_os("GRIFFO_WINDOWS_NOTICES").map(PathBuf::from) {
         println!("cargo:rerun-if-changed={}", path.display());
         fs::copy(path, notice).expect("copy locked Windows license archive");

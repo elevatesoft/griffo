@@ -1,4 +1,7 @@
-use std::mem::{ManuallyDrop, size_of};
+use std::{
+    cell::RefCell,
+    mem::{ManuallyDrop, size_of},
+};
 
 use windows::{
     Win32::{
@@ -12,13 +15,13 @@ use windows::{
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         UI::WindowsAndMessaging::{HTCLOSE, HTMAXBUTTON, HTMINBUTTON},
     },
-    core::{Interface, PCWSTR, Result, w},
+    core::{IUnknown, Interface, PCWSTR, Result, w},
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{
     colors::{Marks, Prefs, Rgb, ink, paper},
-    document::{PageRect, Raster, Theme},
+    document::{PageRect, Raster, Theme, flow::Token},
     reader::{selection::line_rects, worker::RenderKey},
 };
 
@@ -34,7 +37,9 @@ use super::{
 };
 
 mod commands;
+mod math;
 mod open_error;
+mod picture;
 
 pub(super) struct Scene<'a> {
     pub sheet: &'a Sheet,
@@ -69,6 +74,8 @@ pub(super) struct Painter {
     rounded: ID2D1StrokeStyle,
     target: Option<Target>,
     flow: Option<(f32, FlowLayout)>,
+    code_font: Option<flow::CodeFont>,
+    math_glyphs: RefCell<Vec<Option<ID2D1PathGeometry>>>,
 }
 
 struct Target {
@@ -77,6 +84,7 @@ struct Target {
     layer: ID2D1Layer,
     pdf: Vec<(RenderKey, ID2D1Bitmap)>,
     thumbs: Vec<(RenderKey, ID2D1Bitmap)>,
+    pictures: RefCell<picture::Cache>,
     size: D2D_SIZE_U,
 }
 
@@ -104,16 +112,23 @@ impl Painter {
                 rounded,
                 target: None,
                 flow: None,
+                code_font: None,
+                math_glyphs: RefCell::default(),
             })
         }
     }
 
     pub fn reset_document(&mut self) {
-        self.flow = None;
+        self.reset_flow();
         if let Some(target) = self.target.as_mut() {
             target.pdf.clear();
             target.thumbs.clear();
+            *target.pictures.get_mut() = picture::Cache::default();
         }
+    }
+
+    pub fn reset_flow(&mut self) {
+        self.flow = None;
     }
 
     pub fn reset_target(&mut self) {
@@ -238,15 +253,26 @@ impl Painter {
     }
 
     pub fn prepare_flow(&mut self, sheet: &Sheet, grid: Grid) -> Result<()> {
-        let width = grid.dip(grid.width);
-        let flow_width = (width - 2.0 * flow_margin(grid)).max(1.0);
-        if let Sheet::Flow(doc, _) = sheet
-            && self
+        if let Sheet::Flow(doc, _, kind) = sheet {
+            let margin = if doc.code {
+                grid.snap(flow::CODE_MARGIN)
+            } else {
+                flow_margin(grid)
+            };
+            let width = (grid.dip(grid.width) - 2.0 * margin).max(1.0);
+            if self
                 .flow
                 .as_ref()
-                .is_none_or(|(width, _)| *width != flow_width)
-        {
-            self.flow = Some((flow_width, flow::layout(&self.text, doc, flow_width)?));
+                .is_none_or(|(before, _)| *before != width)
+            {
+                if (doc.code || *kind == flow::Kind::Markdown) && self.code_font.is_none() {
+                    self.code_font = flow::CodeFont::new(&self.text).ok();
+                }
+                self.flow = Some((
+                    width,
+                    flow::layout(&self.text, doc, width, self.code_font.as_ref(), *kind)?,
+                ));
+            }
         }
         Ok(())
     }
@@ -321,6 +347,7 @@ impl Painter {
                 layer: &target.layer,
                 pdf: &target.pdf,
                 thumbs: &target.thumbs,
+                pictures: &target.pictures,
             };
             self.render(surface, grid, scene, theme, phase)
         }
@@ -368,6 +395,7 @@ impl Painter {
                     layer: &layer,
                     pdf: &pdf,
                     thumbs: &thumbs,
+                    pictures: &RefCell::default(),
                 },
                 grid,
                 scene,
@@ -390,16 +418,18 @@ impl Painter {
         let flow = self.flow.as_ref().map(|(_, flow)| flow);
         let content_height = match scene.sheet {
             Sheet::Pdf(pdf) => grid.snap(pdf.layout.height as f32),
-            Sheet::Flow(..) => flow.map_or(0.0, |flow| flow.height + 128.0),
+            Sheet::Flow(..) => flow.map_or(0.0, |flow| flow.height + 2.0 * flow.padding()),
             _ => 0.0,
         };
         let max_scroll = (content_height - (bounds.bottom - grid.snap(32.0))).max(0.0);
+        let max_scroll = flow.map_or(max_scroll, |flow| max_scroll.max(flow.last_destination()));
         scene.scroll = scene.scroll.min(max_scroll);
         let paper = SheetPaint {
             device: surface.device,
             brush: surface.brush,
             pdf: surface.pdf,
             thumbs: surface.thumbs,
+            pictures: surface.pictures,
             text: &self.text,
             label: &self.label,
             body: &self.body,
@@ -409,7 +439,8 @@ impl Painter {
             contrast: scene.contrast,
             bounds,
             flow,
-            flow_margin: flow_margin(scene.sidebar.body_grid(grid)),
+            math_glyphs: &self.math_glyphs,
+            flow_margin: flow.map_or(0.0, |flow| flow.margin(scene.sidebar.body_grid(grid))),
             max_scroll,
         };
         paper.frame(&self.factory, surface.layer, &scene, theme, phase)?;
@@ -440,6 +471,7 @@ impl Target {
                 hwnd,
                 pdf: Vec::new(),
                 thumbs: Vec::new(),
+                pictures: RefCell::default(),
                 size,
             })
         }
@@ -574,6 +606,7 @@ struct Surface<'a> {
     layer: &'a ID2D1Layer,
     pdf: &'a [(RenderKey, ID2D1Bitmap)],
     thumbs: &'a [(RenderKey, ID2D1Bitmap)],
+    pictures: &'a RefCell<picture::Cache>,
 }
 
 struct SheetPaint<'a> {
@@ -581,6 +614,7 @@ struct SheetPaint<'a> {
     brush: &'a ID2D1SolidColorBrush,
     pdf: &'a [(RenderKey, ID2D1Bitmap)],
     thumbs: &'a [(RenderKey, ID2D1Bitmap)],
+    pictures: &'a RefCell<picture::Cache>,
     text: &'a IDWriteFactory,
     label: &'a IDWriteTextFormat,
     body: &'a IDWriteTextFormat,
@@ -590,6 +624,7 @@ struct SheetPaint<'a> {
     contrast: Option<Contrast>,
     bounds: D2D_RECT_F,
     flow: Option<&'a FlowLayout>,
+    math_glyphs: &'a RefCell<Vec<Option<ID2D1PathGeometry>>>,
     flow_margin: f32,
     max_scroll: f32,
 }
@@ -844,68 +879,197 @@ impl SheetPaint<'_> {
                 }
                 Sheet::Flow(..) => {
                     if let Some(flow) = self.flow {
+                        let markdown = flow.kind == flow::Kind::Markdown;
+                        let palette = if self.contrast.is_none() && (flow.code || markdown) {
+                            [
+                                Token::Text,
+                                Token::Comment,
+                                Token::String,
+                                Token::Number,
+                                Token::Keyword,
+                                Token::Name,
+                            ]
+                            .into_iter()
+                            .map(|token| {
+                                self.device.CreateSolidColorBrush(
+                                    &color(crate::colors::code(token, theme)),
+                                    None,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()
+                            .ok()
+                        } else {
+                            None
+                        };
+                        let muted = if markdown {
+                            self.device
+                                .CreateSolidColorBrush(&color(secondary), None)
+                                .ok()
+                        } else {
+                            None
+                        };
                         self.clip_paper(strip);
-                        self.set(self.ink(theme));
-                        let top = strip + 64.0 - self.grid.snap(scene.scroll);
-                        for (index, paragraph) in flow.paragraphs.iter().enumerate() {
-                            let y = top + paragraph.y;
-                            if y + paragraph.height >= strip && y < self.bounds.bottom {
-                                let x = self.grid.snap(body_left + self.flow_margin + paragraph.x);
-                                let y = self.grid.snap(y);
-                                self.device.DrawTextLayout(
-                                    point(x, y),
-                                    &paragraph.layout,
-                                    self.brush,
-                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                );
-                                let recolor = |range, current| {
-                                    for mark in text_hit::rects(&paragraph.layout, range, x, y) {
-                                        let bounds = rect(
-                                            mark.left,
-                                            mark.top,
-                                            mark.left + mark.width,
-                                            mark.top + mark.height,
-                                        );
-                                        let back =
-                                            if current { marks.accent } else { marks.select };
-                                        let fore = if current {
-                                            self.paper(theme)
-                                        } else {
-                                            marks.select_ink
-                                        };
-                                        self.fill(bounds, back);
-                                        self.device.PushAxisAlignedClip(
-                                            &bounds,
-                                            D2D1_ANTIALIAS_MODE_ALIASED,
-                                        );
-                                        self.set(fore);
-                                        self.device.DrawTextLayout(
-                                            point(x, y),
-                                            &paragraph.layout,
-                                            self.brush,
-                                            D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                        );
-                                        self.device.PopAxisAlignedClip();
-                                    }
-                                    self.set(self.ink(theme));
-                                };
-                                if let Some(range) = scene.selection.and_then(|selection| {
-                                    selection.flow_range(index, paragraph.text.len())
-                                }) {
-                                    recolor(range, false);
+                        let top = strip + flow.padding() - self.grid.snap(scene.scroll);
+                        let origin = body_left + self.flow_margin;
+                        if !flow.cells.is_empty() {
+                            self.set(self.tone(theme, Role::Text, 0xD4, 0x4F));
+                            for cell in &flow.cells {
+                                let (y, bottom) = (top + cell.y, top + cell.y + cell.height);
+                                if bottom >= strip && y < self.bounds.bottom {
+                                    let x = origin + cell.x;
+                                    self.device.DrawRectangle(
+                                        &rect(x, y, x + cell.width, bottom),
+                                        self.brush,
+                                        self.grid.stroke(1.0),
+                                        None::<&ID2D1StrokeStyle>,
+                                    );
                                 }
-                                if let Some(find) = scene.find.and_then(|bar| bar.flow.as_ref()) {
-                                    let first =
-                                        find.hits.partition_point(|hit| hit.paragraph < index);
-                                    for (hit_index, hit) in find
-                                        .hits
-                                        .iter()
-                                        .enumerate()
-                                        .skip(first)
-                                        .take_while(|(_, hit)| hit.paragraph == index)
-                                    {
-                                        recolor(hit.start..hit.end, hit_index == find.current);
+                            }
+                        }
+                        for index in flow.visible(strip - top, self.bounds.bottom - top) {
+                            let paragraph = &flow.paragraphs[index];
+                            let y = top + paragraph.y;
+                            if y + paragraph.height < strip {
+                                continue;
+                            }
+                            let x = self.grid.snap(origin + paragraph.x);
+                            let y = self.grid.snap(y);
+                            let normal = if palette.is_some() && paragraph.code {
+                                crate::colors::code(Token::Text, theme)
+                            } else {
+                                self.ink(theme)
+                            };
+                            self.set(normal);
+                            if let Some(brushes) = &palette {
+                                for &(range, token) in &paragraph.tokens {
+                                    let _ = paragraph
+                                        .layout
+                                        .SetDrawingEffect(&brushes[token as usize], range);
+                                }
+                            }
+                            if let Some(brush) = &muted {
+                                for &range in &paragraph.muted {
+                                    let _ = paragraph.layout.SetDrawingEffect(brush, range);
+                                }
+                            }
+                            self.device.DrawTextLayout(
+                                point(x, y),
+                                &paragraph.layout,
+                                self.brush,
+                                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            );
+                            for formula in &paragraph.formulas {
+                                self.draw_formula(factory, formula, x, y, theme, None);
+                            }
+                            for picture in &paragraph.pictures {
+                                let left = x + picture.x;
+                                let top = y + picture.y;
+                                let bounds =
+                                    rect(left, top, left + picture.width, top + picture.height);
+                                if bounds.bottom <= strip
+                                    || top >= self.bounds.bottom
+                                    || bounds.right <= body_left
+                                    || left >= self.bounds.right
+                                {
+                                    continue;
+                                }
+                                if let Some(bitmap) = self.pictures.borrow_mut().get(
+                                    self.device,
+                                    picture,
+                                    self.grid.scale(),
+                                ) {
+                                    self.device.DrawBitmap(
+                                        &bitmap,
+                                        Some(&bounds),
+                                        1.0,
+                                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                        None,
+                                    );
+                                } else {
+                                    self.set(secondary);
+                                    self.device.DrawText(
+                                        &paragraph.text[picture.source.clone()],
+                                        self.body,
+                                        &bounds,
+                                        self.brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                        DWRITE_MEASURING_MODE_NATURAL,
+                                    );
+                                }
+                            }
+                            if !paragraph.tokens.is_empty() || !paragraph.muted.is_empty() {
+                                let _ = paragraph.layout.SetDrawingEffect(
+                                    None::<&IUnknown>,
+                                    DWRITE_TEXT_RANGE {
+                                        startPosition: 0,
+                                        length: paragraph.display_length(),
+                                    },
+                                );
+                            }
+                            let recolor = |range: std::ops::Range<usize>, current| {
+                                for mark in paragraph.rects(range.clone(), x, y) {
+                                    let bounds = rect(
+                                        mark.left,
+                                        mark.top,
+                                        mark.left + mark.width,
+                                        mark.top + mark.height,
+                                    );
+                                    let back = if current { marks.accent } else { marks.select };
+                                    let fore = if current {
+                                        self.paper(theme)
+                                    } else if paragraph.code && palette.is_some() {
+                                        normal
+                                    } else {
+                                        marks.select_ink
+                                    };
+                                    if !mark.isText.as_bool() && !paragraph.pictures.is_empty() {
+                                        self.brush.SetOpacity(0.38);
+                                        self.fill(bounds, back);
+                                        self.brush.SetOpacity(1.0);
+                                    } else {
+                                        self.fill(bounds, back);
                                     }
+                                    self.device
+                                        .PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+                                    self.set(fore);
+                                    self.device.DrawTextLayout(
+                                        point(x, y),
+                                        &paragraph.layout,
+                                        self.brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                    );
+                                    for formula in paragraph.formulas.iter().filter(|formula| {
+                                        range.start < formula.source.end
+                                            && formula.source.start < range.end
+                                    }) {
+                                        self.draw_formula(
+                                            factory,
+                                            formula,
+                                            x,
+                                            y,
+                                            theme,
+                                            Some(fore),
+                                        );
+                                    }
+                                    self.device.PopAxisAlignedClip();
+                                }
+                                self.set(normal);
+                            };
+                            if let Some(range) = scene.selection.and_then(|selection| {
+                                selection.flow_range(index, paragraph.text.len())
+                            }) {
+                                recolor(range, false);
+                            }
+                            if let Some(find) = scene.find.and_then(|bar| bar.flow.as_ref()) {
+                                let first = find.hits.partition_point(|hit| hit.paragraph < index);
+                                for (hit_index, hit) in find
+                                    .hits
+                                    .iter()
+                                    .enumerate()
+                                    .skip(first)
+                                    .take_while(|(_, hit)| hit.paragraph == index)
+                                {
+                                    recolor(hit.start..hit.end, hit_index == find.current);
                                 }
                             }
                         }
@@ -1883,6 +2047,177 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires a Windows desktop slot and synthetic book fixtures"]
+    fn windows_renders_only_visible_book_pictures() {
+        use super::super::State;
+        use std::path::PathBuf;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let directory = PathBuf::from(std::env::var_os("GRIFFO_BOOK_FIXTURES").unwrap());
+        let state = RefCell::new(State::new().unwrap());
+        state.borrow_mut().reduce_motion = true;
+        state.borrow_mut().contrast = None;
+        let hwnd = test_window(&state);
+        let grid = Grid {
+            width: 1000,
+            height: 912,
+            dpi: 96,
+        };
+        state
+            .borrow_mut()
+            .load(hwnd, directory.join("Pictures.HTML"));
+        wait_for_reader(&state, hwnd);
+        state.borrow_mut().paint(hwnd, grid, false);
+        let samples = {
+            let state = state.borrow();
+            let flow = state.painter.flow().unwrap();
+            let usage = state
+                .painter
+                .target
+                .as_ref()
+                .unwrap()
+                .pictures
+                .borrow()
+                .usage();
+            assert_eq!(usage.0, 2, "the offscreen picture must not decode");
+            flow.paragraphs
+                .iter()
+                .flat_map(|p| p.pictures.iter().map(move |image| (p, image)))
+                .take(2)
+                .map(|(p, image)| {
+                    (
+                        (flow.margin(grid) + p.x + image.x + image.width / 2.0) as usize,
+                        (32.0 + flow.padding() + p.y + image.y + image.height / 2.0) as usize,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(samples.len(), 2);
+        let canvas = Canvas::new(grid);
+        let len = (grid.width * grid.height) as usize;
+        for theme in [Theme::Light, Theme::Dark] {
+            state.borrow_mut().theme = theme;
+            state.borrow().print(canvas.dc, grid, false).unwrap();
+            let pixels = canvas.pixels(len);
+            for (&(x, y), expected) in samples.iter().zip([[211, 31, 59], [21, 124, 191]]) {
+                let pixel = pixels[y * grid.width as usize + x];
+                for (shift, value) in [16, 8, 0].into_iter().zip(expected) {
+                    assert!((((pixel >> shift) & 255) as i32 - value).abs() <= 3);
+                }
+            }
+            std::fs::write(
+                directory.join(format!("pictures-{theme:?}.bmp")),
+                path_bmp(pixels, grid),
+            )
+            .unwrap();
+        }
+
+        state
+            .borrow_mut()
+            .load(hwnd, directory.join("illustrated-128.epub"));
+        wait_for_reader(&state, hwnd);
+        for scroll in (0..12_000).step_by(220) {
+            let mut state = state.borrow_mut();
+            state.scroll = scroll as f32;
+            state.paint(hwnd, grid, false);
+            let (count, bytes) = state
+                .painter
+                .target
+                .as_ref()
+                .unwrap()
+                .pictures
+                .borrow()
+                .usage();
+            assert!(count <= 12 && bytes <= 16 * 1024 * 1024);
+            assert!(
+                count != 0 && bytes != 0,
+                "must decode visible EPUB pictures"
+            );
+        }
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop slot and synthetic Paper reference files"]
+    fn windows_captures_code_and_math_paper_states() {
+        use super::super::State;
+        use std::path::PathBuf;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let directory = PathBuf::from(std::env::var_os("GRIFFO_BOOK_FIXTURES").unwrap());
+        let state = RefCell::new(State::new().unwrap());
+        {
+            let mut state = state.borrow_mut();
+            state.reduce_motion = true;
+            state.contrast = None;
+        }
+        let hwnd = test_window(&state);
+        let capture = |name: &str, width| {
+            let grid = Grid {
+                width,
+                height: 912,
+                dpi: 96,
+            };
+            let canvas = Canvas::new(grid);
+            for theme in [Theme::Light, Theme::Dark] {
+                let mut state = state.borrow_mut();
+                state.theme = theme;
+                state.paint(hwnd, grid, false);
+                state.print(canvas.dc, grid, false).unwrap();
+                let pixels = canvas.pixels((grid.width * grid.height) as usize);
+                let background = pixels[(grid.width * 899 + grid.width - 10) as usize] & 0xFF_FFFF;
+                assert_eq!(
+                    background,
+                    if theme == Theme::Light {
+                        0xFF_FFFF
+                    } else {
+                        0x1A_1A1A
+                    }
+                );
+                assert!(
+                    pixels[(grid.width * 38) as usize..]
+                        .iter()
+                        .any(|&candidate| candidate & 0xFF_FFFF != background)
+                );
+                std::fs::write(
+                    directory.join(format!("paper-{name}-{theme:?}.bmp")),
+                    path_bmp(pixels, grid),
+                )
+                .unwrap();
+            }
+        };
+        state
+            .borrow_mut()
+            .load(hwnd, directory.join("paper-lexer.rs"));
+        wait_for_reader(&state, hwnd);
+        capture("code", 760);
+        state.borrow_mut().toggle_sidebar(hwnd);
+        capture("code-names", 1000);
+        {
+            let mut state = state.borrow_mut();
+            state.toggle_sidebar(hwnd);
+            state.open_find(hwnd);
+            state
+                .find
+                .as_mut()
+                .unwrap()
+                .replace("Iterator".encode_utf16());
+            state.search(hwnd);
+        }
+        capture("code-find", 760);
+        for (file, name) in [
+            ("paper-heat.md", "math"),
+            ("paper-complex.md", "math-complex"),
+            ("paper-fallback.md", "math-fallback"),
+        ] {
+            state.borrow_mut().load(hwnd, directory.join(file));
+            wait_for_reader(&state, hwnd);
+            capture(name, 760);
+        }
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
     fn large_word_file(path: &std::path::Path, damaged: bool) -> Vec<String> {
         use std::io::Write;
 
@@ -2059,6 +2394,124 @@ mod tests {
             assert_eq!(state.borrow().name, "Small.txt");
             assert_eq!(blocks(), ["A small file."]);
         }
+        unsafe {
+            DestroyWindow(hwnd).unwrap();
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop slot"]
+    fn windows_text_fields_are_readable_by_screen_readers() {
+        use super::super::State;
+        use super::super::access::Listener;
+        use super::super::settings::{ColorRow, Panel, Values};
+        use std::cell::RefCell;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let folder = std::env::temp_dir().join(format!("griffo-fields-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let large = folder.join("Large.docx");
+        large_word_file(&large, false);
+        let state = RefCell::new(State::new().unwrap());
+        state.borrow_mut().reduce_motion = true;
+        let hwnd = test_window(&state);
+        let paint = || state.borrow_mut().paint(hwnd, Grid::read(hwnd), false);
+        state.borrow_mut().load(hwnd, large);
+        wait_for_reader(&state, hwnd);
+        paint();
+        let listener = Listener::new(hwnd, &state);
+        let value = |name: &str| unsafe { listener.field(name).Value() }.unwrap().to_string();
+
+        state.borrow_mut().open_find(hwnd);
+        assert_eq!(listener.spoken(), None);
+        assert_eq!(value("Find"), "");
+        assert!(
+            !unsafe { listener.field("Find").IsReadOnly() }
+                .unwrap()
+                .as_bool()
+        );
+
+        let typed = |text: &str| {
+            let mut state = state.borrow_mut();
+            let bar = state.find.as_mut().unwrap();
+            bar.select_all();
+            bar.replace(text.encode_utf16());
+            state.search(hwnd);
+        };
+        typed("paragraph 004");
+        assert_eq!(listener.values(), [(String::new(), "paragraph 004".into())]);
+        assert_eq!(value("Find"), "paragraph 004");
+
+        typed("paragraph 1199");
+        let only = "1 of 1, in Section 60: Paragraph 1199. This made-up sentence makes the file";
+        assert_eq!(listener.spoken().as_deref(), Some(only));
+        assert_eq!(listener.spoken(), None);
+        assert!(listener.has(only));
+
+        typed("paragraph 002");
+        let first = "1 of 9, in Section 1: Paragraph 0020. This made-up sentence makes the file";
+        assert_eq!(listener.spoken().as_deref(), Some(first));
+        state.borrow_mut().step_find(hwnd, true);
+        assert!(
+            listener
+                .spoken()
+                .unwrap()
+                .starts_with("2 of 9, in Section 2: Paragraph 0022.")
+        );
+
+        typed("paragraph 120");
+        assert!(
+            listener
+                .spoken()
+                .unwrap()
+                .starts_with("1 of 1, in Section 60: ")
+        );
+        typed("paragraph 1200");
+        assert_eq!(listener.spoken(), None);
+
+        typed("section 7");
+        assert_eq!(listener.spoken().as_deref(), Some("1 of 1, Section 7"));
+        typed("no such words");
+        assert_eq!(listener.spoken().as_deref(), Some("Not found"));
+        typed("");
+        assert_eq!(listener.spoken(), None);
+        assert!(!listener.has("Not found"));
+
+        listener.enter("Find", "paragraph 1200").unwrap();
+        assert!(
+            listener
+                .spoken()
+                .unwrap()
+                .starts_with("1 of 1, in Section 60: Paragraph 1200.")
+        );
+        assert_eq!(value("Find"), "paragraph 1200");
+
+        {
+            let mut state = state.borrow_mut();
+            state.find = None;
+            state.theme = Theme::Light;
+            state.contrast = None;
+            state.owner = Some(hwnd);
+            let mut values = Values::default();
+            values.colors.appearance = crate::colors::Appearance::Light;
+            state.sheet = Sheet::Panel(Panel::new(values));
+        }
+        listener.spoken();
+        assert_eq!(value("Accent hex color"), "#000000");
+        assert_eq!(value("Selection hex color"), "#D4D4D4");
+        if let Sheet::Panel(panel) = &mut state.borrow_mut().sheet {
+            panel.hex_input = Some((ColorRow::Accent, "#0B".into()));
+        }
+        assert_eq!(listener.values(), [("#000000".into(), "#0B".into())]);
+        assert_eq!(value("Accent hex color"), "#0B");
+        assert!(listener.enter("Accent hex color", "blue").is_err());
+        listener.enter("Accent hex color", "0b7a75").unwrap();
+        listener.spoken();
+        assert_eq!(value("Accent hex color"), "#0B7A75");
+        assert_eq!(value("Selection hex color"), "#D4D4D4");
+
+        state.borrow_mut().owner = None;
         unsafe {
             DestroyWindow(hwnd).unwrap();
         }
@@ -2482,6 +2935,7 @@ mod tests {
             state.contrast = None;
             state.painter.reset_target();
         }
+        let listener = super::super::access::Listener::new(hwnd, &state);
         {
             let mut state = state.borrow_mut();
             state.toggle_sidebar(hwnd);
@@ -2493,7 +2947,9 @@ mod tests {
                 .replace("type theory".encode_utf16());
             state.search(hwnd);
         }
+        assert_eq!(listener.spoken(), None);
         wait_for_reader(&state, hwnd);
+        assert!(listener.spoken().unwrap().ends_with(", page 29"));
         {
             let mut state = state.borrow_mut();
             let bar = state.find.as_ref().unwrap();
@@ -3196,6 +3652,7 @@ mod tests {
                 brush: &brush,
                 pdf: &[],
                 thumbs: &[],
+                pictures: &RefCell::default(),
                 text: &painter.text,
                 label: &painter.label,
                 body: &painter.body,
@@ -3205,6 +3662,7 @@ mod tests {
                 grid,
                 bounds,
                 flow: None,
+                math_glyphs: &RefCell::default(),
                 flow_margin: 0.0,
                 max_scroll: 0.0,
             };

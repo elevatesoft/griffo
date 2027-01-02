@@ -63,10 +63,18 @@ pub(super) fn latin(byte: u8) -> char {
     }
 }
 
+pub(super) fn normalize(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 pub(super) fn parse(data: &[u8]) -> Result<FlowDoc, OpenError> {
     let mut doc = FlowDoc::default();
     let decoded = decode(data);
-    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize(&decoded);
     for line in normalized.split_terminator('\n') {
         if doc.blocks.len() >= MAX_BLOCKS {
             return Err(OpenError::TooLarge);

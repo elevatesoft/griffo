@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Griffo
-Exec=griffo %f
+Exec=griffo %F
 Icon=com.elevatesoft.Griffo
 Terminal=false
 Categories=Office;Viewer;
-MimeType=application/pdf;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/rtf;text/rtf;text/markdown;text/plain;
+MimeType=application/pdf;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/rtf;text/rtf;text/markdown;text/plain;text/html;application/xhtml+xml;application/epub+zip;application/vnd.oasis.opendocument.text;text/x-python;text/x-rust;text/x-makefile;application/json;

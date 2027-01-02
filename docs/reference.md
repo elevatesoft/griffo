@@ -1,5 +1,20 @@
 # Griffo documentation reference
 
+## Griffo 1.1
+
+This section describes the 1.1 source and supersedes the historical snapshot below where they differ. It does not certify a package or a native test result.
+
+| Topic | 1.1 behavior |
+| --- | --- |
+| Platforms and packages | macOS 14+ on Apple silicon (`Griffo-1.1.0-macos-arm64.zip`, build 7), Windows 11 x64 (`Griffo-1.1.0-windows-x64.zip`), and x86_64 Linux with GTK 4.14+ and glibc 2.35+ (`Griffo-1.1.0-linux-x86_64.tar.gz`). See [Get Griffo](../README.md#get-griffo) and [packaging instructions](../CONTRIBUTING.md). |
+| Opening | The native Open dialog and drop support multiple files in one process. The first uses the current window when possible, subject to its unsaved-changes prompt; later files get separate windows. Larger batches ask first. Supported OS file-activation routes are in `src/platform/`. PDF signature checks distinguish a renamed non-PDF from an incomplete PDF. |
+| Flow formats | PDF is fixed layout. Word, RTF, Markdown, plain text, code, local HTML/XHTML, EPUB and ODT are read-only flowing documents. HTML/EPUB are not browser views: they do not execute scripts or fetch remote images. EPUB can use book-supplied Contents and internal destinations; pictures in the EPUB archive are decoded on demand. See `src/document/flow/`. |
+| Code and Markdown | Supported source/config formats are listed in `src/document/flow/code/languages.rs`. Code uses JetBrains Mono, syntax colors, soft wraps and a declaration sidebar when names are available. Markdown inline and display math uses the shared layout and outlines; Copy and Find use source. See [math support](markdown-math.md). |
+| Saving and sizing | Original PDF replacement is gated when the user closes during a slow save. Closing before replacement is claimed leaves the original untouched; a claimed replacement is allowed to finish and failures remain visible. On X11, opening a document sizes the floating window to the monitor’s usable work area when the normal size would not fit. |
+| Budgets | Each stripped executable is capped at 10,485,760 bytes, with a 110-external-crate ceiling for each target’s normal/build graph. `ci/budgets.env` defines the size cap; `scripts/ci.sh policy` checks macOS dependencies. |
+
+## Historical reference (December 30, 2026)
+
 Source snapshot: `elevatesoft/griffo` `main` at [`98319524d0087411c54ff5ee095dca2b37f58042`](https://github.com/elevatesoft/griffo/tree/98319524d0087411c54ff5ee095dca2b37f58042), which merged [elevatesoft/griffo#32](https://github.com/elevatesoft/griffo/pull/32) with no source changes from the verified PR head `929e129ee7dbd97032d7fb507454741d71780c8d`. Source citations use repository paths and inclusive line numbers at `9831952` unless marked otherwise. GitHub state was checked on December 30, 2026. Runtime observations are attributed to their PR or revision; no app was built, tested or launched for this refresh.
 
 - **Works today**: implemented on `main`; not a claim that a binary has been published or that every path has been tested.
@@ -268,7 +283,7 @@ open -a "$PWD/target/bundle/Griffo.app" /path/to/document.pdf
 
 | Status / system | Exact checks and scope |
 | --- | --- |
-| **Works today — macOS arm64** | `bash scripts/ci.sh` or `bash scripts/ci.sh all`; `bash scripts/ci.sh policy` for rustfmt + locked dependency count/advisories/licenses; `bash scripts/ci.sh checks` for `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo test --locked --workspace --all-features`; `bash scripts/ci.sh bundle` for native package check and a live PDF draw from a synthetic fixture. Script uses `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`. Bundle guard requires arm64, ≤8,388,608 executable bytes, valid version/icon metadata, nonempty indexed license files, and PDF Viewer declaration, draw within 20 seconds and a surviving process 1 second after draw; advertises time but does not enforce a speed budget. Policy allows ≤110 external macOS normal/build crates. `scripts/ci.sh:1-15`, `scripts/ci.sh:17-185`, `ci/budgets.env:1-2`, `deny.toml:1-6` |
+| **Works today — macOS arm64** | `bash scripts/ci.sh` or `bash scripts/ci.sh all`; `bash scripts/ci.sh policy` for rustfmt + locked dependency count/advisories/licenses; `bash scripts/ci.sh checks` for `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo test --locked --workspace --all-features`; `bash scripts/ci.sh bundle` for native package check and a live PDF draw from a synthetic fixture. Script uses `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`. Bundle guard requires arm64, ≤10,485,760 executable bytes, valid version/icon metadata, nonempty indexed license files, and PDF Viewer declaration, draw within 20 seconds and a surviving process 1 second after draw; advertises time but does not enforce a speed budget. Policy allows ≤110 external macOS normal/build crates. `scripts/ci.sh:1-15`, `scripts/ci.sh:17-185`, `ci/budgets.env:1-2`, `deny.toml:1-6` |
 | **Partly built — Linux x86‑64** | `bash scripts/ci.sh policy` has a pinned x86‑64 musl cargo-deny binary path and runs lockfile/format/license/advisory checks against the macOS graph. No Linux packaging or supported viewer execution/test path. `scripts/ci.sh:13-49`, `scripts/ci.sh:54-80`, `scripts/ci.sh:179-185`, `scripts/bundle-macos.sh:4-7`, `src/main.rs:17-20` |
 | **Not built — Windows** | No Windows build/package command for a viewer; no pinned cargo-deny binary for that platform in this Bash script. The cross-platform Rust target root can only compile the non-macOS stub, subject to toolchain availability. `src/main.rs:17-20`, `scripts/ci.sh:17-31`, `scripts/bundle-macos.sh:4-7` |
 | **Partly built — hosted CI** | YAML includes Ubuntu policy, `macos-26` checks/bundle, Ubuntu summary; GitHub reported `disabled_manually` at the state check. Do not infer CI state from tracked YAML. Tests live in Rust modules (for example, render/outline/search, DOCX parser fixtures, RTF cases, Markdown cases, theme marks and sidebar layout); no standalone harness for Windows/Linux UI. `.github/workflows/ci.yml:18-69`, `src/document/pdf/engine_tests.rs:41-599`, `src/document/flow/docx/tests.rs:1-191`, `src/document/flow/rtf.rs:1038-1112`, `src/document/flow/markdown.rs:328-365`, `src/colors.rs:263-358`, `src/platform/macos.rs:2156-2209` |
@@ -318,7 +333,7 @@ Script errors are diagnostic, not viewer notices: `CI: This check requires Apple
 
 ## 19. Release-build measurements
 
-**Reported measurements, not guarantees.** No measurements were taken for this refresh. Each result applies to its own revision, fixture and machine; there is no comparable Windows or Linux build. The source guards cap the arm64 executable at 8,388,608 bytes and the external normal/build graph at 110 crates. The CI PDF draw time is informational (20 s hang guard, not a launch performance budget). `src/main.rs:7-20`, `ci/budgets.env:1-2`, `scripts/ci.sh:53-79`, `scripts/ci.sh:129-164`.
+**Reported measurements, not guarantees.** No measurements were taken for this refresh. Each result applies to its own revision, fixture and machine; there is no comparable Windows or Linux build. The Mac, Windows and Linux packaging scripts cap the release executable at 10,485,760 bytes; the macOS external normal/build graph remains capped at 110 crates. The CI PDF draw time is informational (20 s hang guard, not a launch performance budget). `src/main.rs:7-20`, `ci/budgets.env:1-2`, `scripts/ci.sh:53-79`, `scripts/ci.sh:129-164`.
 
 | Source revision / report | What was reported | What not to infer |
 | --- | --- | --- |

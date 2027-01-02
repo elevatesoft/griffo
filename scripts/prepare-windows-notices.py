@@ -4,10 +4,11 @@ import os
 import plistlib
 import re
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
-import zipfile
+import zlib
 from pathlib import Path
 
 
@@ -28,6 +29,27 @@ def rust_notices():
     return version, texts
 
 
+def packed_notices(entries, notices):
+    texts = {}
+    lines = []
+    for entry in entries:
+        name, license, filename = (entry[key] for key in ("Name", "License", "File"))
+        if any(set(field) & {"\t", "\r", "\n"} for field in (name, license, filename)):
+            raise ValueError(f"Invalid Windows notice metadata: {name!r}")
+        text = (notices / filename).read_bytes()
+        text.decode("utf-8")
+        number = texts.setdefault(text, len(texts))
+        lines.append(f"{name}\t{license}\t{filename}\t{number}")
+
+    def record(data):
+        return struct.pack("<I", len(data)) + data
+
+    raw = record("\n".join(lines).encode("utf-8")) + b"".join(map(record, texts))
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError("Windows notice data exceeds its decompression limit")
+    return zlib.compress(raw, 9), len(texts)
+
+
 def main(target, output):
     shared = runpy.run_path(str(Path(__file__).with_name("prepare-macos-bundle.py")))
     metadata = json.loads(subprocess.check_output(
@@ -41,18 +63,9 @@ def main(target, output):
         shared["write_notices"](root, packages, rust_notices)
         notices = root / "Licenses"
         entries = plistlib.loads((notices / "Index.plist").read_bytes())
-        lines = []
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            def add(filename, data):
-                info = zipfile.ZipInfo(filename)
-                archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
-
-            for entry in entries:
-                filename = entry["File"]
-                lines.append("\t".join((entry["Name"], entry["License"], filename)))
-                add(filename, (notices / filename).read_bytes())
-            add("index.tsv", "\n".join(lines).encode("utf-8"))
-    print(f"Embedded notices: {len(entries)} entries")
+        packed, unique = packed_notices(entries, notices)
+        output.write_bytes(packed)
+    print(f"Embedded notices: {len(entries)} entries, {unique} distinct texts ({len(packed)} bytes)")
 
 
 if __name__ == "__main__":
