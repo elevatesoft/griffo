@@ -16,6 +16,11 @@ unsafe extern "C" {
     fn FcConfigAppFontAddFile(config: *mut c_void, file: *const u8) -> i32;
 }
 
+#[link(name = "pangoft2-1.0")]
+unsafe extern "C" {
+    fn pango_fc_font_map_config_changed(map: *mut pango::PangoFontMap);
+}
+
 unsafe extern "C" {
     fn memfd_create(name: *const c_char, flags: u32) -> i32;
 }
@@ -45,7 +50,9 @@ pub(super) unsafe fn family(view: *mut gtk::GtkTextView) -> &'static std::ffi::C
         if added {
             unsafe {
                 let context = gtk::gtk_widget_get_pango_context(view.cast());
-                pango::pango_font_map_changed(pango::pango_context_get_font_map(context));
+                // Pango lists the fonts once, when the window first draws text. Only this
+                // call makes it read the list again and find the font just added.
+                pango_fc_font_map_config_changed(pango::pango_context_get_font_map(context));
             }
         }
         c"JetBrains Mono"
