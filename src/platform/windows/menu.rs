@@ -167,6 +167,7 @@ pub(super) fn show(hwnd: HWND, state: &RefCell<State>, at: Option<POINT>, keyboa
     let Ok(mut state) = state.try_borrow_mut() else {
         return;
     };
+    state.blur_find(hwnd);
     let grid = Grid::read(hwnd);
     state.menu = Some(Menu {
         delete: None,
@@ -184,6 +185,7 @@ pub(super) fn show_delete(
     label: String,
     pages: BTreeSet<usize>,
 ) {
+    state.blur_find(hwnd);
     let grid = Grid::read(hwnd);
     state.menu = Some(Menu {
         delete: Some((label, pages)),
