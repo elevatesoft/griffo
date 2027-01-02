@@ -40,6 +40,17 @@ pub(super) struct Bar {
     pub status: String,
 }
 
+pub(super) fn blur(slot: &mut Option<Bar>) -> bool {
+    let Some(bar) = slot else { return false };
+    bar.composing.clear();
+    if std::mem::take(&mut bar.focused) && bar.query.is_empty() {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
 impl Bar {
     pub fn selection(&self) -> Range<usize> {
         self.caret.min(self.anchor)..self.caret.max(self.anchor)
@@ -168,8 +179,25 @@ impl Bar {
 
 #[cfg(test)]
 mod tests {
-    use super::Bar;
+    use super::*;
 
+    #[test]
+    fn blurring_closes_an_emptied_find_field_but_preserves_a_query() {
+        let mut find = Some(Bar {
+            focused: true,
+            ..Bar::default()
+        });
+        find.as_mut().unwrap().replace("needle".encode_utf16());
+        assert!(!blur(&mut find));
+        let bar = find.as_mut().unwrap();
+        assert!(!bar.focused);
+        assert_eq!(String::from_utf16(&bar.query).unwrap(), "needle");
+        bar.focused = true;
+        bar.select_all();
+        bar.delete(false);
+        assert!(blur(&mut find));
+        assert!(find.is_none());
+    }
     #[test]
     fn query_movement_and_deletion_keep_surrogate_pairs_together() {
         let mut bar = Bar::default();

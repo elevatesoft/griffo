@@ -1303,6 +1303,18 @@ impl State {
         invalidate(hwnd);
     }
 
+    fn blur_find(&mut self, hwnd: HWND) {
+        let had_focus = self.find.as_ref().is_some_and(|bar| bar.focused);
+        if find::blur(&mut self.find) {
+            self.show_title = true;
+            self.start_chrome_motion(hwnd);
+            unsafe { SetTimer(Some(hwnd), TITLE_TIMER, 1500, None) };
+        }
+        if had_focus {
+            invalidate(hwnd);
+        }
+    }
+
     fn search(&mut self, hwnd: HWND) {
         let Some(bar) = &mut self.find else { return };
         let grid = Grid::read(hwnd);
@@ -1957,6 +1969,9 @@ fn dispatch(
         }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONUP => {
             if let Ok(mut state) = state.try_borrow_mut() {
+                if msg == WM_NCLBUTTONDOWN {
+                    state.blur_find(hwnd);
+                }
                 state.pressed = msg == WM_NCLBUTTONDOWN && wp.0 == HTCLOSE as usize;
                 invalidate(hwnd);
             }
@@ -2049,7 +2064,12 @@ fn dispatch(
             let mut popup = false;
             let mut failure_action = None;
             if let Ok(mut state) = state.try_borrow_mut() {
+                let in_find = state.in_find(grid, point);
+                let title = state.title_hit(grid, point);
                 state.access.focus = 0;
+                if !in_find || state.sidebar.pressed.is_some() || state.drag_origin.is_some() {
+                    state.blur_find(hwnd);
+                }
                 if let Some((slot, _)) = state.sidebar.pressed.take() {
                     unsafe {
                         let _ = ReleaseCapture();
@@ -2070,9 +2090,6 @@ fn dispatch(
                     state.drag_document(hwnd, grid, point);
                     state.drag_origin = None;
                     state.leave_sidebar();
-                    if let Some(bar) = &mut state.find {
-                        bar.focused = false;
-                    }
                     unsafe {
                         let _ = ReleaseCapture();
                     }
@@ -2081,7 +2098,7 @@ fn dispatch(
                         state.jump_to(hwnd, slot);
                     }
                     invalidate(hwnd);
-                } else if state.in_find(grid, point) {
+                } else if in_find {
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
                     state.find.as_mut().unwrap().composing.clear();
                     let bar = state.find.as_ref().unwrap();
@@ -2097,15 +2114,10 @@ fn dispatch(
                     state.toggle_sidebar(hwnd);
                 } else if let Some(hit) = state.sidebar_hit(grid, point) {
                     state.follow_sidebar(hwnd, hit);
-                } else if state.title_hit(grid, point) {
+                } else if title {
                     popup = true;
                 } else {
                     state.leave_sidebar();
-                    if let Some(bar) = &mut state.find {
-                        bar.focused = false;
-                        bar.composing.clear();
-                        invalidate(hwnd);
-                    }
                     if state.open_link(grid, point) {
                         match &state.sheet {
                             Sheet::Empty => open = true,
@@ -2483,11 +2495,10 @@ fn focus_control(hwnd: HWND, state: &mut State, id: i32) {
         return;
     }
     state.access.focus = id;
-    if let Some(find) = &mut state.find {
-        find.focused = id == access::FIND;
-        if !find.focused {
-            find.composing.clear();
-        }
+    if id != access::FIND {
+        state.blur_find(hwnd);
+    } else if let Some(find) = &mut state.find {
+        find.focused = true;
     }
     state.sidebar.focused = access::sidebar_hit(id, state).is_some();
     if id == access::FILE {
@@ -2507,6 +2518,9 @@ fn invoke_control(hwnd: HWND, state: &RefCell<State>, id: i32) {
         let Ok(mut state) = state.try_borrow_mut() else {
             return;
         };
+        if id != access::FIND {
+            state.blur_find(hwnd);
+        }
         let zoom = menu::ZOOMS.get((id - access::ZOOM_BASE) as usize);
         if let (true, Some((_, factor, ..))) = (state.menu.is_some(), zoom) {
             state.zoom(hwnd, *factor, None);
