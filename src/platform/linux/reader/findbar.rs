@@ -80,7 +80,10 @@ unsafe extern "C" fn changed(entry: *mut gtk::GtkEditable, data: *mut c_void) {
 
 /// The field keeps Return for itself, so the key handler only sees it with Shift.
 unsafe extern "C" fn activated(_: *mut gtk::GtkEntry, data: *mut c_void) {
-    unsafe { (&*data.cast::<Shell>()).reader.step_find(true) }
+    unsafe {
+        let shell = &*data.cast::<Shell>();
+        shell.reader.step_find(shell, true);
+    }
 }
 
 unsafe extern "C" fn key(
@@ -96,7 +99,7 @@ unsafe extern "C" fn key(
             gdk4_sys::GDK_KEY_Escape => shell.reader.findbar.hide(shell),
             gdk4_sys::GDK_KEY_Return | gdk4_sys::GDK_KEY_KP_Enter => shell
                 .reader
-                .step_find(state & gdk4_sys::GDK_SHIFT_MASK == 0),
+                .step_find(shell, state & gdk4_sys::GDK_SHIFT_MASK == 0),
             _ => return 0,
         }
         1
