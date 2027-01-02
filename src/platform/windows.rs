@@ -77,7 +77,7 @@ use crate::{
     colors::Appearance,
     document::{
         OpenError, OutlineEntry, SaveError, Theme,
-        flow::{Block, FlowDoc},
+        flow::{FlowDoc, Format},
     },
     find::Find,
     reader::{
@@ -200,7 +200,7 @@ enum Sheet {
     Empty,
     Loading,
     Pdf(Pdf),
-    Flow(FlowDoc, bool, bool),
+    Flow(FlowDoc, bool, flow::Kind),
     Unreadable(opening::Failure),
     Panel(Panel),
 }
@@ -543,7 +543,7 @@ impl State {
                     };
                     self.path = Some(path);
                     if extended {
-                        self.painter.reset_document();
+                        self.painter.reset_flow();
                         self.sidebar.forget_outline();
                         let scroll = self.scroll;
                         let current = self
@@ -1018,6 +1018,8 @@ impl State {
                 if !self.sidebar.outline_known() {
                     let entries = if flow.code {
                         flow.names.iter().map(|(entry, _)| entry.clone()).collect()
+                    } else if flow.kind == flow::Kind::Book {
+                        flow.book_contents().cloned().collect()
                     } else {
                         flow.paragraphs
                             .iter()
@@ -1036,11 +1038,14 @@ impl State {
                 let slot = if flow.code {
                     flow.names
                         .partition_point(|(_, y)| *y <= self.scroll + 0.01)
+                        .saturating_sub(1)
+                } else if flow.kind == flow::Kind::Book {
+                    flow.book_position(self.scroll)
                 } else {
                     flow.paragraphs
                         .partition_point(|paragraph| paragraph.y <= self.scroll)
-                }
-                .saturating_sub(1);
+                        .saturating_sub(1)
+                };
                 self.painter
                     .prepare_outline(&mut self.sidebar, grid, slot, false, Some);
             }
@@ -1274,7 +1279,12 @@ impl State {
                     let Some(paragraph) = flow.paragraphs.get(slot) else {
                         return;
                     };
-                    paragraph.y + flow.padding()
+                    paragraph.y
+                        + if flow.kind == flow::Kind::Book {
+                            0.0
+                        } else {
+                            flow.padding()
+                        }
                 }
             }
             _ => return,
@@ -1327,9 +1337,7 @@ impl State {
                     .prepare_flow(&self.sheet, self.sidebar.body_grid(grid));
                 if let Some(flow) = self.painter.flow() {
                     let top = (self.scroll - flow.padding()).max(0.0);
-                    let from = flow
-                        .paragraphs
-                        .partition_point(|paragraph| paragraph.y + paragraph.height <= top);
+                    let from = flow.paragraph_at(0.0, top).unwrap_or_default();
                     bar.search_flow(flow, from);
                     self.reveal_match(hwnd);
                 }
@@ -1470,19 +1478,26 @@ impl State {
             Sheet::Flow(..) => {
                 let flow = self.painter.flow()?;
                 let y = y - flow.padding();
-                let index = flow
-                    .paragraphs
-                    .partition_point(|paragraph| paragraph.y + paragraph.height <= y)
-                    .min(flow.paragraphs.len().saturating_sub(1));
+                let x = x - flow.margin(self.sidebar.body_grid(grid));
+                let index = flow.paragraph_at(x, y)?;
                 let paragraph = flow.paragraphs.get(index)?;
-                let offset = paragraph.position(
-                    x - flow.margin(self.sidebar.body_grid(grid)) - paragraph.x,
-                    y - paragraph.y,
-                )?;
+                let offset = paragraph.position(x - paragraph.x, y - paragraph.y)?;
                 Some(selection::Point::Flow(index, offset))
             }
             _ => None,
         }
+    }
+
+    fn flow_destination(&self, grid: Grid, point: POINT) -> Option<usize> {
+        let flow = self.painter.flow()?;
+        if flow.kind != flow::Kind::Book {
+            return None;
+        }
+        let body = self.sidebar.body_grid(grid);
+        let x = grid.dip(point.x) - self.sidebar.width(grid) - flow.margin(body);
+        let y = grid.dip(point.y) + self.scroll - 32.0 - flow.padding();
+        let at = flow.paragraph_at(x, y)?;
+        flow.destination(flow.paragraphs.get(at)?.link(x, y)?)
     }
 
     fn drag_document(&mut self, hwnd: HWND, grid: Grid, point: POINT) {
@@ -1500,15 +1515,13 @@ impl State {
 
 impl Sheet {
     fn flow(doc: FlowDoc, path: &Path) -> Self {
-        let headings = doc
-            .blocks
-            .iter()
-            .any(|block| matches!(block, Block::Paragraph(p) if p.heading.is_some() || !p.names.is_empty()));
-        let markdown = matches!(
-            crate::document::flow::Format::for_path(path),
-            Some(crate::document::flow::Format::Markdown)
-        );
-        Self::Flow(doc, headings, markdown)
+        let headings = flow::has_outline(&doc.blocks);
+        let kind = match Format::for_path(path) {
+            Some(Format::Markdown) => flow::Kind::Markdown,
+            Some(Format::Html | Format::Epub | Format::Odt) => flow::Kind::Book,
+            _ => flow::Kind::Text,
+        };
+        Self::Flow(doc, headings, kind)
     }
 
     fn has_sidebar(&self) -> bool {
@@ -2050,7 +2063,10 @@ fn dispatch(
                         state.delete_pages(hwnd, &pages);
                     }
                     invalidate(hwnd);
-                } else if state.drag_origin.is_some() {
+                } else if let Some(start) = state.drag_origin {
+                    let close =
+                        (point.x - start.x).abs().max((point.y - start.y).abs()) < grid.px(2.0);
+                    let link = close.then(|| state.flow_destination(grid, point)).flatten();
                     state.drag_document(hwnd, grid, point);
                     state.drag_origin = None;
                     state.leave_sidebar();
@@ -2059,6 +2075,10 @@ fn dispatch(
                     }
                     unsafe {
                         let _ = ReleaseCapture();
+                    }
+                    if let Some(slot) = link {
+                        state.selection = None;
+                        state.jump_to(hwnd, slot);
                     }
                     invalidate(hwnd);
                 } else if state.in_find(grid, point) {
@@ -2617,7 +2637,9 @@ fn open_document(hwnd: HWND, state: &RefCell<State>) {
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
-        lpstrFilter: w!("All files\0*.*\0Documents\0*.pdf;*.docx;*.rtf;*.md;*.markdown;*.txt\0"),
+        lpstrFilter: w!(
+            "All files\0*.*\0Documents\0*.pdf;*.docx;*.rtf;*.md;*.markdown;*.txt;*.html;*.htm;*.xhtml;*.epub;*.odt\0"
+        ),
         lpstrFile: PWSTR(paths.as_mut_ptr()),
         nMaxFile: paths.len() as u32,
         Flags: OFN_ALLOWMULTISELECT

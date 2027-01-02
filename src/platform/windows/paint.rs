@@ -39,6 +39,7 @@ use super::{
 mod commands;
 mod math;
 mod open_error;
+mod picture;
 
 pub(super) struct Scene<'a> {
     pub sheet: &'a Sheet,
@@ -83,6 +84,7 @@ struct Target {
     layer: ID2D1Layer,
     pdf: Vec<(RenderKey, ID2D1Bitmap)>,
     thumbs: Vec<(RenderKey, ID2D1Bitmap)>,
+    pictures: RefCell<picture::Cache>,
     size: D2D_SIZE_U,
 }
 
@@ -117,11 +119,16 @@ impl Painter {
     }
 
     pub fn reset_document(&mut self) {
-        self.flow = None;
+        self.reset_flow();
         if let Some(target) = self.target.as_mut() {
             target.pdf.clear();
             target.thumbs.clear();
+            *target.pictures.get_mut() = picture::Cache::default();
         }
+    }
+
+    pub fn reset_flow(&mut self) {
+        self.flow = None;
     }
 
     pub fn reset_target(&mut self) {
@@ -246,7 +253,7 @@ impl Painter {
     }
 
     pub fn prepare_flow(&mut self, sheet: &Sheet, grid: Grid) -> Result<()> {
-        if let Sheet::Flow(doc, _, markdown) = sheet {
+        if let Sheet::Flow(doc, _, kind) = sheet {
             let margin = if doc.code {
                 grid.snap(flow::CODE_MARGIN)
             } else {
@@ -258,12 +265,12 @@ impl Painter {
                 .as_ref()
                 .is_none_or(|(before, _)| *before != width)
             {
-                if (doc.code || *markdown) && self.code_font.is_none() {
+                if (doc.code || *kind == flow::Kind::Markdown) && self.code_font.is_none() {
                     self.code_font = flow::CodeFont::new(&self.text).ok();
                 }
                 self.flow = Some((
                     width,
-                    flow::layout(&self.text, doc, width, self.code_font.as_ref(), *markdown)?,
+                    flow::layout(&self.text, doc, width, self.code_font.as_ref(), *kind)?,
                 ));
             }
         }
@@ -340,6 +347,7 @@ impl Painter {
                 layer: &target.layer,
                 pdf: &target.pdf,
                 thumbs: &target.thumbs,
+                pictures: &target.pictures,
             };
             self.render(surface, grid, scene, theme, phase)
         }
@@ -387,6 +395,7 @@ impl Painter {
                     layer: &layer,
                     pdf: &pdf,
                     thumbs: &thumbs,
+                    pictures: &RefCell::default(),
                 },
                 grid,
                 scene,
@@ -413,15 +422,14 @@ impl Painter {
             _ => 0.0,
         };
         let max_scroll = (content_height - (bounds.bottom - grid.snap(32.0))).max(0.0);
-        let max_scroll = flow
-            .and_then(|flow| flow.names.last())
-            .map_or(max_scroll, |(_, y)| max_scroll.max(*y));
+        let max_scroll = flow.map_or(max_scroll, |flow| max_scroll.max(flow.last_destination()));
         scene.scroll = scene.scroll.min(max_scroll);
         let paper = SheetPaint {
             device: surface.device,
             brush: surface.brush,
             pdf: surface.pdf,
             thumbs: surface.thumbs,
+            pictures: surface.pictures,
             text: &self.text,
             label: &self.label,
             body: &self.body,
@@ -463,6 +471,7 @@ impl Target {
                 hwnd,
                 pdf: Vec::new(),
                 thumbs: Vec::new(),
+                pictures: RefCell::default(),
                 size,
             })
         }
@@ -597,6 +606,7 @@ struct Surface<'a> {
     layer: &'a ID2D1Layer,
     pdf: &'a [(RenderKey, ID2D1Bitmap)],
     thumbs: &'a [(RenderKey, ID2D1Bitmap)],
+    pictures: &'a RefCell<picture::Cache>,
 }
 
 struct SheetPaint<'a> {
@@ -604,6 +614,7 @@ struct SheetPaint<'a> {
     brush: &'a ID2D1SolidColorBrush,
     pdf: &'a [(RenderKey, ID2D1Bitmap)],
     thumbs: &'a [(RenderKey, ID2D1Bitmap)],
+    pictures: &'a RefCell<picture::Cache>,
     text: &'a IDWriteFactory,
     label: &'a IDWriteTextFormat,
     body: &'a IDWriteTextFormat,
@@ -868,7 +879,8 @@ impl SheetPaint<'_> {
                 }
                 Sheet::Flow(..) => {
                     if let Some(flow) = self.flow {
-                        let palette = if self.contrast.is_none() && (flow.code || flow.markdown) {
+                        let markdown = flow.kind == flow::Kind::Markdown;
+                        let palette = if self.contrast.is_none() && (flow.code || markdown) {
                             [
                                 Token::Text,
                                 Token::Comment,
@@ -889,7 +901,7 @@ impl SheetPaint<'_> {
                         } else {
                             None
                         };
-                        let muted = if flow.markdown {
+                        let muted = if markdown {
                             self.device
                                 .CreateSolidColorBrush(&color(secondary), None)
                                 .ok()
@@ -898,15 +910,29 @@ impl SheetPaint<'_> {
                         };
                         self.clip_paper(strip);
                         let top = strip + flow.padding() - self.grid.snap(scene.scroll);
-                        let first = flow
-                            .paragraphs
-                            .partition_point(|p| p.y + p.height < strip - top);
-                        for (index, paragraph) in flow.paragraphs.iter().enumerate().skip(first) {
-                            let y = top + paragraph.y;
-                            if y >= self.bounds.bottom {
-                                break;
+                        let origin = body_left + self.flow_margin;
+                        if !flow.cells.is_empty() {
+                            self.set(self.tone(theme, Role::Text, 0xD4, 0x4F));
+                            for cell in &flow.cells {
+                                let (y, bottom) = (top + cell.y, top + cell.y + cell.height);
+                                if bottom >= strip && y < self.bounds.bottom {
+                                    let x = origin + cell.x;
+                                    self.device.DrawRectangle(
+                                        &rect(x, y, x + cell.width, bottom),
+                                        self.brush,
+                                        self.grid.stroke(1.0),
+                                        None::<&ID2D1StrokeStyle>,
+                                    );
+                                }
                             }
-                            let x = self.grid.snap(body_left + self.flow_margin + paragraph.x);
+                        }
+                        for index in flow.visible(strip - top, self.bounds.bottom - top) {
+                            let paragraph = &flow.paragraphs[index];
+                            let y = top + paragraph.y;
+                            if y + paragraph.height < strip {
+                                continue;
+                            }
+                            let x = self.grid.snap(origin + paragraph.x);
                             let y = self.grid.snap(y);
                             let normal = if palette.is_some() && paragraph.code {
                                 crate::colors::code(Token::Text, theme)
@@ -935,6 +961,42 @@ impl SheetPaint<'_> {
                             for formula in &paragraph.formulas {
                                 self.draw_formula(factory, formula, x, y, theme, None);
                             }
+                            for picture in &paragraph.pictures {
+                                let left = x + picture.x;
+                                let top = y + picture.y;
+                                let bounds =
+                                    rect(left, top, left + picture.width, top + picture.height);
+                                if bounds.bottom <= strip
+                                    || top >= self.bounds.bottom
+                                    || bounds.right <= body_left
+                                    || left >= self.bounds.right
+                                {
+                                    continue;
+                                }
+                                if let Some(bitmap) = self.pictures.borrow_mut().get(
+                                    self.device,
+                                    picture,
+                                    self.grid.scale(),
+                                ) {
+                                    self.device.DrawBitmap(
+                                        &bitmap,
+                                        Some(&bounds),
+                                        1.0,
+                                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                        None,
+                                    );
+                                } else {
+                                    self.set(secondary);
+                                    self.device.DrawText(
+                                        &paragraph.text[picture.source.clone()],
+                                        self.body,
+                                        &bounds,
+                                        self.brush,
+                                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                        DWRITE_MEASURING_MODE_NATURAL,
+                                    );
+                                }
+                            }
                             if !paragraph.tokens.is_empty() || !paragraph.muted.is_empty() {
                                 let _ = paragraph.layout.SetDrawingEffect(
                                     None::<&IUnknown>,
@@ -960,7 +1022,13 @@ impl SheetPaint<'_> {
                                     } else {
                                         marks.select_ink
                                     };
-                                    self.fill(bounds, back);
+                                    if !mark.isText.as_bool() && !paragraph.pictures.is_empty() {
+                                        self.brush.SetOpacity(0.38);
+                                        self.fill(bounds, back);
+                                        self.brush.SetOpacity(1.0);
+                                    } else {
+                                        self.fill(bounds, back);
+                                    }
                                     self.device
                                         .PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
                                     self.set(fore);
@@ -1977,6 +2045,97 @@ mod tests {
             };
             state.borrow_mut().receive(hwnd, response);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop slot and synthetic book fixtures"]
+    fn windows_renders_only_visible_book_pictures() {
+        use super::super::State;
+        use std::path::PathBuf;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let directory = PathBuf::from(std::env::var_os("GRIFFO_BOOK_FIXTURES").unwrap());
+        let state = RefCell::new(State::new().unwrap());
+        state.borrow_mut().reduce_motion = true;
+        state.borrow_mut().contrast = None;
+        let hwnd = test_window(&state);
+        let grid = Grid {
+            width: 1000,
+            height: 912,
+            dpi: 96,
+        };
+        state
+            .borrow_mut()
+            .load(hwnd, directory.join("Pictures.HTML"));
+        wait_for_reader(&state, hwnd);
+        state.borrow_mut().paint(hwnd, grid, false);
+        let samples = {
+            let state = state.borrow();
+            let flow = state.painter.flow().unwrap();
+            let usage = state
+                .painter
+                .target
+                .as_ref()
+                .unwrap()
+                .pictures
+                .borrow()
+                .usage();
+            assert_eq!(usage.0, 2, "the offscreen picture must not decode");
+            flow.paragraphs
+                .iter()
+                .flat_map(|p| p.pictures.iter().map(move |image| (p, image)))
+                .take(2)
+                .map(|(p, image)| {
+                    (
+                        (flow.margin(grid) + p.x + image.x + image.width / 2.0) as usize,
+                        (32.0 + flow.padding() + p.y + image.y + image.height / 2.0) as usize,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(samples.len(), 2);
+        let canvas = Canvas::new(grid);
+        let len = (grid.width * grid.height) as usize;
+        for theme in [Theme::Light, Theme::Dark] {
+            state.borrow_mut().theme = theme;
+            state.borrow().print(canvas.dc, grid, false).unwrap();
+            let pixels = canvas.pixels(len);
+            for (&(x, y), expected) in samples.iter().zip([[211, 31, 59], [21, 124, 191]]) {
+                let pixel = pixels[y * grid.width as usize + x];
+                for (shift, value) in [16, 8, 0].into_iter().zip(expected) {
+                    assert!((((pixel >> shift) & 255) as i32 - value).abs() <= 3);
+                }
+            }
+            std::fs::write(
+                directory.join(format!("pictures-{theme:?}.bmp")),
+                path_bmp(pixels, grid),
+            )
+            .unwrap();
+        }
+
+        state
+            .borrow_mut()
+            .load(hwnd, directory.join("illustrated-128.epub"));
+        wait_for_reader(&state, hwnd);
+        for scroll in (0..12_000).step_by(220) {
+            let mut state = state.borrow_mut();
+            state.scroll = scroll as f32;
+            state.paint(hwnd, grid, false);
+            let (count, bytes) = state
+                .painter
+                .target
+                .as_ref()
+                .unwrap()
+                .pictures
+                .borrow()
+                .usage();
+            assert!(count <= 12 && bytes <= 16 * 1024 * 1024);
+            assert!(
+                count != 0 && bytes != 0,
+                "must decode visible EPUB pictures"
+            );
+        }
+        unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
     fn large_word_file(path: &std::path::Path, damaged: bool) -> Vec<String> {
@@ -3413,6 +3572,7 @@ mod tests {
                 brush: &brush,
                 pdf: &[],
                 thumbs: &[],
+                pictures: &RefCell::default(),
                 text: &painter.text,
                 label: &painter.label,
                 body: &painter.body,

@@ -78,19 +78,12 @@ pub(super) fn place(layout: &IDWriteTextLayout, formulas: &mut [Formula]) -> Res
             } else {
                 (drawing.ascent.max(18.0), drawing.descent.max(6.0))
             };
-            let space: IDWriteInlineObject = Space(DWRITE_INLINE_OBJECT_METRICS {
-                width: drawing.width as f32,
-                height: (ascent + descent) as f32,
-                baseline: ascent as f32,
-                supportsSideways: false.into(),
-            })
-            .into();
-            layout.SetInlineObject(
-                &space,
-                DWRITE_TEXT_RANGE {
-                    startPosition: formula.source.start as u32,
-                    length: formula.source.len() as u32,
-                },
+            attach(
+                layout,
+                &formula.source,
+                drawing.width as f32,
+                (ascent + descent) as f32,
+                ascent as f32,
             )?;
         }
         let mut count = 0;
@@ -121,4 +114,29 @@ pub(super) fn place(layout: &IDWriteTextLayout, formulas: &mut [Formula]) -> Res
         }
     }
     Ok(())
+}
+
+pub(super) unsafe fn attach(
+    layout: &IDWriteTextLayout,
+    range: &Range<usize>,
+    width: f32,
+    height: f32,
+    baseline: f32,
+) -> Result<()> {
+    let space: IDWriteInlineObject = Space(DWRITE_INLINE_OBJECT_METRICS {
+        width,
+        height,
+        baseline,
+        supportsSideways: false.into(),
+    })
+    .into();
+    unsafe {
+        layout.SetInlineObject(
+            &space,
+            DWRITE_TEXT_RANGE {
+                startPosition: range.start as u32,
+                length: range.len() as u32,
+            },
+        )
+    }
 }
