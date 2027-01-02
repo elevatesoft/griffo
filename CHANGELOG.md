@@ -10,7 +10,9 @@ On Mac, Windows and Linux:
 - Read source and configuration files with syntax colors, wrapped lines and a sidebar for named declarations. Markdown renders inline and display equations; Find and Copy use their original source.
 - Open or drop several files at once, with one document per window and independent edits. Large batches ask before opening.
 - If closing during a slow PDF save, choose whether to keep waiting or close anyway. A replacement already underway is allowed to finish; a failure is shown rather than silently discarding pending edits.
-- Distinguish a non-PDF named `.pdf` from an incomplete PDF. On Linux, fit the initial X11 document window to the monitor’s usable area.
+- Distinguish a non-PDF named `.pdf` from an incomplete PDF. Empty Find closes when focus moves inside the window, without taking focus back.
+- On Linux, fit new document windows to the usable area on X11 and Wayland. Wide tables, pictures and formulas no longer force the window wider, and Markdown formulas no longer trigger a GTK layout crash.
+- On Linux, load the bundled code font and show the declaration sidebar correctly. Open filenames beginning with a dash after `--`.
 
 ## [1.0.4] - 2027-01-02
 
