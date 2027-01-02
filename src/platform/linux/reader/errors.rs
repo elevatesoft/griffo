@@ -277,8 +277,12 @@ fn explain(path: &Path, error: &OpenError) -> String {
         Some(Format::Rtf) => "RTF file",
         Some(Format::Markdown) => "Markdown file",
         Some(Format::Text) => "text file",
-        _ if pdf => "PDF",
-        _ => "file",
+        Some(Format::Code(_)) => "source file",
+        Some(Format::Html) => "HTML file",
+        Some(Format::Epub) => "EPUB book",
+        Some(Format::Odt) => "ODT file",
+        None if pdf => "PDF",
+        None => "file",
     };
     match error {
         OpenError::Damaged if pdf && pdf_ends_early(path) => "This PDF can’t be read. The end of the file is missing, which usually means a download stopped early.".into(),

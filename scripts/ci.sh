@@ -76,7 +76,7 @@ bundle() {
     [[ -x "$exe" && "$(lipo -archs "$exe")" == arm64 ]] || fail "Expected an executable arm64 Mach-O."
     bytes="$(stat -f %z "$exe")"
     printf 'Release executable: %s / %s bytes\n' "$bytes" "$MAX_BINARY_BYTES"
-    (( bytes <= MAX_BINARY_BYTES )) || fail "Release binary budget exceeded."
+    (( bytes <= MAX_BINARY_BYTES )) || fail "Release executable exceeds $MAX_BINARY_BYTES bytes."
 
     python3 - "$app" "$exe" <<'PY'
 import json
